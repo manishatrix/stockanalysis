@@ -1,13 +1,12 @@
 using System.Collections.Concurrent;
 using System.Text;
-using System.Text.Json;
 using IndianStockAnalyzer.Models;
 
 namespace IndianStockAnalyzer.Services;
 
 public class StockDataService : IStockDataService
 {
-    private readonly HttpClient _httpClient;
+    private readonly IMarketDataProvider _marketDataProvider;
     private readonly ITechnicalAnalysisService _taService;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
@@ -36,7 +35,6 @@ public class StockDataService : IStockDataService
 
     public static readonly List<StockMetadata> CuratedStocks = new()
     {
-        // 1. NIFTY 50 Leaders
         new() { Symbol = "RELIANCE.NS", Name = "Reliance Industries Ltd", Sector = "Energy & Conglomerate", Category = "NIFTY 50" },
         new() { Symbol = "TCS.NS", Name = "Tata Consultancy Services", Sector = "Information Tech", Category = "NIFTY 50" },
         new() { Symbol = "INFY.NS", Name = "Infosys Limited", Sector = "Information Tech", Category = "NIFTY 50" },
@@ -47,8 +45,6 @@ public class StockDataService : IStockDataService
         new() { Symbol = "BHARTIARTL.NS", Name = "Bharti Airtel Limited", Sector = "Telecommunications", Category = "NIFTY 50" },
         new() { Symbol = "ITC.NS", Name = "ITC Limited", Sector = "FMCG", Category = "NIFTY 50" },
         new() { Symbol = "LT.NS", Name = "Larsen & Toubro Ltd", Sector = "Infrastructure", Category = "NIFTY 50" },
-
-        // 2. Mid-Cap Momentum Stars
         new() { Symbol = "TRENT.NS", Name = "Trent Limited (Tata)", Sector = "Retail & Consumer", Category = "MID CAP" },
         new() { Symbol = "BEL.NS", Name = "Bharat Electronics Ltd", Sector = "Aerospace & Defence", Category = "MID CAP" },
         new() { Symbol = "HAL.NS", Name = "Hindustan Aeronautics Ltd", Sector = "Defence & Aviation", Category = "MID CAP" },
@@ -61,8 +57,6 @@ public class StockDataService : IStockDataService
         new() { Symbol = "TATAPOWER.NS", Name = "Tata Power Company Ltd", Sector = "Power & Green Energy", Category = "MID CAP" },
         new() { Symbol = "ZOMATO.NS", Name = "Zomato Limited", Sector = "Consumer Internet", Category = "MID CAP" },
         new() { Symbol = "KALYANKJIL.NS", Name = "Kalyan Jewellers India", Sector = "Gems & Jewellery", Category = "MID CAP" },
-
-        // 3. Small-Cap & Penny Momentum Breakouts (< ₹150)
         new() { Symbol = "SUZLON.NS", Name = "Suzlon Energy Limited", Sector = "Wind Renewable Energy", Category = "PENNY / SMALL" },
         new() { Symbol = "YESBANK.NS", Name = "Yes Bank Limited", Sector = "Private Banking", Category = "PENNY / SMALL" },
         new() { Symbol = "IDEA.NS", Name = "Vodafone Idea Limited", Sector = "Telecom Services", Category = "PENNY / SMALL" },
@@ -76,13 +70,13 @@ public class StockDataService : IStockDataService
     };
 
     public StockDataService(
-        HttpClient httpClient,
+        IMarketDataProvider marketDataProvider,
         ITechnicalAnalysisService taService,
         ILogger<StockDataService> logger,
         IHostEnvironment environment,
         IHostApplicationLifetime applicationLifetime)
     {
-        _httpClient = httpClient;
+        _marketDataProvider = marketDataProvider;
         _taService = taService;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
@@ -98,7 +92,7 @@ public class StockDataService : IStockDataService
 
         query = query.Trim().ToUpperInvariant();
         return _stockUniverse
-            .Where(s => s.Symbol.Contains(query, StringComparison.OrdinalIgnoreCase) || 
+            .Where(s => s.Symbol.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                         s.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                         s.Sector.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                         s.Category.Contains(query, StringComparison.OrdinalIgnoreCase))
@@ -109,45 +103,100 @@ public class StockDataService : IStockDataService
 
     public async Task<MarketRegimeInfo> GetMarketRegimeAsync(CancellationToken ct = default)
     {
-        if (_cachedRegime.HasValue && (DateTime.UtcNow - _cachedRegime.Value.CachedAt) < TimeSpan.FromMinutes(5))
+        if (_cachedRegime.HasValue && (DateTime.UtcNow - _cachedRegime.Value.CachedAt) < TimeSpan.FromMinutes(3))
         {
             return _cachedRegime.Value.Info;
         }
 
         try
         {
-            var analysis = await FetchFromYahooFinanceAsync("^NSEI", "1y", "bullish", ct);
-            decimal price = analysis.CurrentPrice;
-            decimal ema50 = analysis.Indicators.Ema50 ?? (price * 0.96m);
-            decimal ema200 = analysis.Indicators.Ema200 ?? (price * 0.90m);
-            decimal high52w = analysis.FiftyTwoWeekHigh > 0 ? analysis.FiftyTwoWeekHigh : price * 1.05m;
+            var niftyTask = _marketDataProvider.FetchChartAsync("^NSEI", "1y", includeExtendedData: false, ct);
+            var vixTask = TryFetchIndiaVixAsync(ct);
+            await Task.WhenAll(niftyTask, vixTask);
+
+            var niftyChart = niftyTask.Result;
+            var (vixVal, vixChgPct) = vixTask.Result;
+
+            var niftyInd = _taService.CalculateIndicators(
+                niftyChart.DailyQuotes,
+                niftyChart.CurrentPrice,
+                niftyChart.Volume,
+                niftyChart.FiftyTwoWeekHigh,
+                niftyChart.FiftyTwoWeekLow);
+
+            decimal price = niftyChart.CurrentPrice;
+            decimal ema50 = niftyInd.Ema50 ?? (price * 0.96m);
+            decimal ema200 = niftyInd.Ema200 ?? (price * 0.90m);
+            decimal high52w = niftyChart.FiftyTwoWeekHigh > 0 ? niftyChart.FiftyTwoWeekHigh : price * 1.05m;
             decimal dist52High = Math.Round(((high52w - price) / high52w) * 100m, 1);
 
-            string regime = "bullish";
-            string displayName = "🐂 Bull Trend (Confirmed)";
-            string summary = "";
-            string recStrategy = "";
+            // Incorporate Nifty 500 breadth & A/D ratio from active watchlist scan if available
+            var (breadthPct, advances, declines, adRatio, hasBreadth, topSectors) = ComputeBreadthAndSectorsFromActiveScan();
 
-            if (price > ema50 && ema50 > ema200 && dist52High <= 10m)
+            string volEnv = vixVal switch
             {
-                regime = "bullish";
-                displayName = "🐂 Bull Trend (Confirmed)";
-                summary = $"NIFTY 50 is trading at {price:N0} ({analysis.ChangePercent:+0.00;-0.00}%), holding strong above rising 50 EMA ({ema50:N0}) and 200 EMA ({ema200:N0}) within {dist52High:N1}% of All-Time High. Trend-following and SEPA breakout strategies have high statistical win rates.";
-                recStrategy = "Mark Minervini SEPA Breakouts & 20 EMA Trend Pullbacks";
+                > 22m => "Elevated Volatility",
+                > 16m => "Moderate Volatility",
+                > 0m => "Low / Calm Volatility",
+                _ => "Normal"
+            };
+
+            // Composite regime score (0-100) across Nifty trend, VIX, and Nifty 500 breadth
+            int regimeScore = 50;
+            if (price > ema50 && ema50 > ema200) regimeScore += 22;
+            else if (price > ema200) regimeScore += 10;
+            else if (price < ema50 && price < ema200) regimeScore -= 25;
+
+            if (dist52High <= 6m) regimeScore += 10;
+            else if (dist52High > 15m) regimeScore -= 10;
+
+            if (vixVal.HasValue)
+            {
+                if (vixVal.Value <= 15m) regimeScore += 10;
+                else if (vixVal.Value <= 20m) regimeScore += 3;
+                else if (vixVal.Value > 23m) regimeScore -= 14;
             }
-            else if (price < ema50 && price < ema200)
+
+            if (hasBreadth && breadthPct.HasValue)
+            {
+                if (breadthPct.Value >= 62m) regimeScore += 10;
+                else if (breadthPct.Value >= 48m) regimeScore += 4;
+                else if (breadthPct.Value < 35m) regimeScore -= 12;
+            }
+            regimeScore = Math.Clamp(regimeScore, 0, 100);
+
+            string regime;
+            string displayName;
+            string summary;
+            string recStrategy;
+
+            if (price < ema50 && price < ema200 && regimeScore < 42)
             {
                 regime = "bearish";
-                displayName = "🐻 Bear / Correction (Confirmed)";
-                summary = $"NIFTY 50 is trading in a structural downtrend at {price:N0} below its 50 EMA ({ema50:N0}) and 200 EMA ({ema200:N0}). High risk of general market drag on individual long positions.";
-                recStrategy = "Cash is King (70-100% Cash) & Climax Capitulation Snapbacks Only";
+                displayName = "🐻 Bearish / Correction";
+                summary = $"NIFTY 50 at {price:N0} ({niftyChart.ChangePercent:+0.00;-0.00}%) is below both 50 EMA ({ema50:N0}) and 200 EMA ({ema200:N0}).{(vixVal.HasValue ? $" India VIX: {vixVal:N2}." : string.Empty)} Capital preservation mode active.";
+                recStrategy = "70-100% Cash Preservation · Relative Strength Leaders & Extreme Washouts Only";
+            }
+            else if (price > ema50 && ema50 > ema200 && dist52High <= 10m && (!vixVal.HasValue || vixVal.Value <= 20m) && regimeScore >= 72)
+            {
+                regime = "strong_bullish";
+                displayName = "🚀 Strong Bullish";
+                summary = $"NIFTY 50 at {price:N0} ({niftyChart.ChangePercent:+0.00;-0.00}%) holds firmly above rising 50 EMA ({ema50:N0}) and 200 EMA ({ema200:N0}), {dist52High:N1}% off 52W High.{(vixVal.HasValue ? $" India VIX {vixVal:N2} ({volEnv})." : string.Empty)}";
+                recStrategy = "Minervini SEPA Breakouts & Stage-2 Trend Following";
+            }
+            else if (price > ema200 && (price >= ema50 || ema50 > ema200) && regimeScore >= 52)
+            {
+                regime = "weak_bullish";
+                displayName = "🐂 Weak Bullish (Selective)";
+                summary = $"NIFTY 50 at {price:N0} remains above 200 EMA ({ema200:N0}), but momentum/breadth or VIX ({vixVal?.ToString("N2") ?? "--"}) warrants selectivity.";
+                recStrategy = "Pullback Entries on Leading Sectors · Tighter Position Sizing";
             }
             else
             {
                 regime = "sideways";
-                displayName = "🦀 Sideways / Range-Bound (Chop)";
-                summary = $"NIFTY 50 is oscillating in a horizontal consolidation range between {ema200:N0} and {ema50:N0}. Breakout failure rates are high (>70%).";
-                recStrategy = "Bollinger Bands Fade & Support Mean Reversion";
+                displayName = "🦀 Sideways / Range-Bound";
+                summary = $"NIFTY 50 at {price:N0} is oscillating between {ema200:N0} and {ema50:N0} with mixed breadth. Breakout failure risk is elevated.";
+                recStrategy = "Support & Lower Bollinger Band Mean Reversion";
             }
 
             var info = new MarketRegimeInfo
@@ -157,12 +206,23 @@ public class StockDataService : IStockDataService
                 IndexSymbol = "^NSEI",
                 IndexName = "NIFTY 50",
                 CurrentPrice = price,
-                ChangePercent = analysis.ChangePercent,
+                ChangePercent = niftyChart.ChangePercent,
                 Ema50 = ema50,
                 Ema200 = ema200,
                 DistanceFrom52WHighPct = dist52High,
+                IndiaVix = vixVal,
+                IndiaVixChangePercent = vixChgPct,
+                VolatilityEnvironment = volEnv,
+                Nifty500BreadthPct = breadthPct,
+                AdvanceCount = advances,
+                DeclineCount = declines,
+                AdvanceDeclineRatio = adRatio,
+                BreadthFromLiveScan = hasBreadth,
+                RegimeScore = regimeScore,
+                TopSectors = topSectors,
                 Summary = summary,
-                RecommendedStrategy = recStrategy
+                RecommendedStrategy = recStrategy,
+                DataFreshness = niftyChart.DataQuality.FreshnessStatus
             };
 
             _cachedRegime = (info, DateTime.UtcNow);
@@ -170,48 +230,105 @@ public class StockDataService : IStockDataService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to calculate NIFTY 50 regime from live feed. Falling back to default bullish baseline.");
+            _logger.LogWarning(ex, "Failed to calculate NIFTY 50 regime from live feed. Falling back to default baseline.");
             var fallback = new MarketRegimeInfo
             {
-                DetectedRegime = "bullish",
-                DisplayName = "🐂 Bull Trend (Auto-Calibrated)",
+                DetectedRegime = "weak_bullish",
+                DisplayName = "🐂 Weak Bullish (Baseline Fallback)",
                 IndexSymbol = "^NSEI",
                 IndexName = "NIFTY 50",
-                CurrentPrice = 25800.6m,
-                ChangePercent = 2.27m,
+                CurrentPrice = 24800m,
+                ChangePercent = 0.0m,
                 Ema50 = 24350m,
                 Ema200 = 23200m,
-                DistanceFrom52WHighPct = 2.2m,
-                Summary = "NIFTY 50 is trading at 25,800 (+2.27%), comfortably above both rising 50 EMA and 200 EMA near All-Time Highs.",
-                RecommendedStrategy = "Mark Minervini SEPA Breakouts & 20 EMA Trend Pullbacks"
+                DistanceFrom52WHighPct = 5.0m,
+                VolatilityEnvironment = "Unavailable (Fallback)",
+                RegimeScore = 58,
+                Summary = "Live macro feed unavailable; operating on conservative Weak Bullish baseline.",
+                RecommendedStrategy = "Selective Pullbacks & Strict Risk Control",
+                DataFreshness = "SyntheticFallback"
             };
             _cachedRegime = (fallback, DateTime.UtcNow);
             return fallback;
         }
     }
 
-    public async Task<StockAnalysisResponse> GetStockAnalysisAsync(string rawSymbol, string range = "1y", string marketRegime = "auto", CancellationToken ct = default, bool refreshFromSource = false)
+    private async Task<(decimal? Vix, decimal? ChangePct)> TryFetchIndiaVixAsync(CancellationToken ct)
+    {
+        try
+        {
+            var vixChart = await _marketDataProvider.FetchChartAsync("^INDIAVIX", "1mo", includeExtendedData: false, ct);
+            return (vixChart.CurrentPrice, vixChart.ChangePercent);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Could not fetch ^INDIAVIX; continuing without VIX.");
+            return (null, null);
+        }
+    }
+
+    private (decimal? BreadthPct, int Advances, int Declines, decimal? AdRatio, bool HasBreadth, List<SectorStrengthItem> TopSectors) ComputeBreadthAndSectorsFromActiveScan()
+    {
+        WatchlistScanState? bestScan;
+        lock (_watchlistScansLock)
+        {
+            bestScan = _watchlistScans.Values
+                .OrderByDescending(s => s.Items.Values.Count(i => i.IsAnalyzed))
+                .FirstOrDefault();
+        }
+
+        if (bestScan == null)
+        {
+            return (null, 0, 0, null, false, new List<SectorStrengthItem>());
+        }
+
+        var analyzed = bestScan.Items.Values.Where(i => i.IsAnalyzed).ToList();
+        if (analyzed.Count < 15)
+        {
+            return (null, 0, 0, null, false, new List<SectorStrengthItem>());
+        }
+
+        int advances = analyzed.Count(i => i.ChangePercent > 0);
+        int declines = analyzed.Count(i => i.ChangePercent < 0);
+        decimal adRatio = declines > 0 ? Math.Round((decimal)advances / declines, 2) : advances;
+        decimal breadthPct = Math.Round((decimal)analyzed.Count(i => i.TradeQualityScore >= 60 || i.SwingAction.Contains("BUY") || i.PositionalAction.Contains("BUY")) / analyzed.Count * 100m, 1);
+
+        var topSectors = ComputeSectorStrength(analyzed).Take(5).ToList();
+        return (breadthPct, advances, declines, adRatio, true, topSectors);
+    }
+
+    public async Task<StockAnalysisResponse> GetStockAnalysisAsync(
+        string rawSymbol,
+        string range = "1y",
+        string marketRegime = "auto",
+        CancellationToken ct = default,
+        bool refreshFromSource = false,
+        bool includeExtendedData = true)
     {
         string symbol = NormalizeSymbol(rawSymbol);
 
-        // Resolve Auto Market Regime
         if (string.Equals(marketRegime, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(marketRegime))
         {
             var detected = await GetMarketRegimeAsync(ct);
             marketRegime = detected.DetectedRegime;
         }
+        else
+        {
+            marketRegime = _taService.NormalizeRegime(marketRegime);
+        }
 
-        string cacheKey = $"{symbol}_{range}_{marketRegime}";
+        string cacheKey = $"{symbol}_{range}_{marketRegime}_{(includeExtendedData ? "ext" : "std")}";
 
         if (!refreshFromSource && _cache.TryGetValue(cacheKey, out var cached) && (DateTime.UtcNow - cached.CachedAt) < CacheDuration)
         {
-            return cached.Response;
+            return CloneAsCachedResponse(cached.Response, cached.CachedAt);
         }
 
         StockAnalysisResponse response;
         try
         {
-            response = await FetchFromYahooFinanceAsync(symbol, range, marketRegime, ct);
+            var chartResult = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData, ct);
+            response = BuildAnalysisResponse(chartResult, marketRegime);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -221,16 +338,137 @@ public class StockDataService : IStockDataService
         {
             if (refreshFromSource)
             {
-                _logger.LogWarning(ex, "Failed to refresh live data for {Symbol} from Yahoo Finance.", symbol);
+                _logger.LogWarning(ex, "Failed to refresh live data for {Symbol} from source.", symbol);
                 throw;
             }
 
-            _logger.LogWarning(ex, "Failed to fetch live data for {Symbol} from Yahoo Finance. Falling back to synthetic model.", symbol);
+            _logger.LogWarning(ex, "Failed to fetch live data for {Symbol}. Falling back to synthetic model.", symbol);
             response = GenerateFallbackResponse(symbol, marketRegime);
         }
 
         _cache[cacheKey] = (response, DateTime.UtcNow);
         return response;
+    }
+
+    private StockAnalysisResponse BuildAnalysisResponse(MarketChartResult chart, string marketRegime)
+    {
+        var metadata = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(chart.Symbol, StringComparison.OrdinalIgnoreCase));
+        var metaCategory = metadata?.Category;
+        if (string.IsNullOrEmpty(metaCategory))
+        {
+            if (chart.CurrentPrice < 150m) metaCategory = "PENNY / SMALL";
+            else if (chart.CurrentPrice < 1500m) metaCategory = "MID CAP";
+            else metaCategory = "LARGE CAP";
+        }
+
+        var indicators = _taService.CalculateIndicators(
+            chart.DailyQuotes,
+            chart.CurrentPrice,
+            chart.Volume,
+            chart.FiftyTwoWeekHigh,
+            chart.FiftyTwoWeekLow);
+
+        var swingSignal = _taService.GenerateSwingSignal(
+            chart.DailyQuotes,
+            indicators,
+            chart.CurrentPrice,
+            chart.FiftyTwoWeekHigh,
+            chart.FiftyTwoWeekLow,
+            marketRegime,
+            chart.IntradayQuotes);
+
+        var positionalSignal = _taService.GeneratePositionalSignal(
+            chart.DailyQuotes,
+            indicators,
+            chart.CurrentPrice,
+            chart.FiftyTwoWeekHigh,
+            chart.FiftyTwoWeekLow,
+            marketRegime);
+
+        return new StockAnalysisResponse
+        {
+            Symbol = chart.Symbol,
+            DisplayName = chart.Symbol.Replace(".NS", "").Replace(".BO", ""),
+            CompanyName = chart.CompanyName,
+            Sector = metadata?.Sector ?? "Indian Equity",
+            Exchange = chart.Symbol.EndsWith(".BO") ? "BSE" : "NSE",
+            Currency = "INR",
+            MarketCategory = metaCategory,
+            DetectedMarketRegime = marketRegime.ToUpperInvariant(),
+            CurrentPrice = chart.CurrentPrice,
+            Change = chart.Change,
+            ChangePercent = chart.ChangePercent,
+            DayHigh = chart.DayHigh,
+            DayLow = chart.DayLow,
+            Volume = chart.Volume,
+            FiftyTwoWeekHigh = chart.FiftyTwoWeekHigh,
+            FiftyTwoWeekLow = chart.FiftyTwoWeekLow,
+            Quotes = chart.DailyQuotes,
+            Indicators = indicators,
+            SwingSignal = swingSignal,
+            PositionalSignal = positionalSignal,
+            CorporateEvents = chart.Events,
+            DataQuality = chart.DataQuality,
+            IsLiveSource = chart.DataQuality.IsLiveQuote,
+            DataSourceName = $"{chart.DataQuality.ProviderName} · {chart.DataQuality.FreshnessStatus}",
+            LastUpdated = chart.DataQuality.QuoteTimestampUtc ?? DateTime.UtcNow
+        };
+    }
+
+    private static StockAnalysisResponse CloneAsCachedResponse(StockAnalysisResponse original, DateTime cachedAt)
+    {
+        var istNow = YahooFinanceMarketDataProvider.GetIstNow();
+        bool isWeekday = istNow.DayOfWeek >= DayOfWeek.Monday && istNow.DayOfWeek <= DayOfWeek.Friday;
+        bool isMarketHours = isWeekday && istNow.TimeOfDay >= new TimeSpan(9, 15, 0) && istNow.TimeOfDay <= new TimeSpan(15, 30, 0);
+
+        string freshness = original.DataQuality.FreshnessStatus == "SyntheticFallback"
+            ? "SyntheticFallback"
+            : (isMarketHours ? "Delayed" : "EndOfDay");
+
+        var clonedQuality = new DataQualityInfo
+        {
+            ProviderName = original.DataQuality.ProviderName,
+            FreshnessStatus = freshness,
+            IsLiveQuote = false, // NEVER mark cached quote as Live
+            IsCached = true,
+            QuoteTimestampUtc = cachedAt,
+            LastBarDate = original.DataQuality.LastBarDate,
+            CandleCount = original.DataQuality.CandleCount,
+            HasMissingCandles = original.DataQuality.HasMissingCandles,
+            CorporateActionsAdjusted = original.DataQuality.CorporateActionsAdjusted,
+            DetectedSplitsCount = original.DataQuality.DetectedSplitsCount,
+            DetectedDividendsCount = original.DataQuality.DetectedDividendsCount,
+            Warnings = new List<string>(original.DataQuality.Warnings)
+        };
+
+        return new StockAnalysisResponse
+        {
+            Symbol = original.Symbol,
+            DisplayName = original.DisplayName,
+            CompanyName = original.CompanyName,
+            Sector = original.Sector,
+            Exchange = original.Exchange,
+            Currency = original.Currency,
+            MarketCategory = original.MarketCategory,
+            DetectedMarketRegime = original.DetectedMarketRegime,
+            CurrentPrice = original.CurrentPrice,
+            Change = original.Change,
+            ChangePercent = original.ChangePercent,
+            DayHigh = original.DayHigh,
+            DayLow = original.DayLow,
+            Volume = original.Volume,
+            FiftyTwoWeekHigh = original.FiftyTwoWeekHigh,
+            FiftyTwoWeekLow = original.FiftyTwoWeekLow,
+            Quotes = original.Quotes,
+            Indicators = original.Indicators,
+            SwingSignal = original.SwingSignal,
+            PositionalSignal = original.PositionalSignal,
+            CorporateEvents = original.CorporateEvents,
+            DataQuality = clonedQuality,
+            IsLiveSource = false,
+            DataSourceName = $"{clonedQuality.ProviderName} · Cached ({freshness})",
+            LastUpdated = cachedAt
+        };
     }
 
     public async Task<List<WatchlistItem>> GetWatchlistAsync(string marketRegime = "auto", CancellationToken ct = default)
@@ -240,16 +478,76 @@ public class StockDataService : IStockDataService
             var detected = await GetMarketRegimeAsync(ct);
             marketRegime = detected.DetectedRegime;
         }
+        else
+        {
+            marketRegime = _taService.NormalizeRegime(marketRegime);
+        }
 
         var state = GetOrStartWatchlistScan(marketRegime);
         return RankWatchlistItems(state.Items.Values, marketRegime);
     }
 
-    public WatchlistScanStatus GetWatchlistScanStatus(string marketRegime = "bullish")
+    public async Task<List<SectorStrengthItem>> GetSectorStrengthAsync(string marketRegime = "auto", CancellationToken ct = default)
+    {
+        var items = await GetWatchlistAsync(marketRegime, ct);
+        return ComputeSectorStrength(items);
+    }
+
+    private static List<SectorStrengthItem> ComputeSectorStrength(IEnumerable<WatchlistItem> items)
+    {
+        return items
+            .GroupBy(i => string.IsNullOrWhiteSpace(i.Sector) ? "Other" : i.Sector)
+            .Select(g =>
+            {
+                var analyzed = g.Where(x => x.IsAnalyzed).ToList();
+                int total = g.Count();
+                if (analyzed.Count == 0)
+                {
+                    return new SectorStrengthItem
+                    {
+                        Sector = g.Key,
+                        StockCount = total,
+                        AnalyzedCount = 0,
+                        StrengthRating = "Scanning"
+                    };
+                }
+
+                decimal avgChg = Math.Round(analyzed.Average(x => x.ChangePercent), 2);
+                decimal avgQual = Math.Round((decimal)analyzed.Average(x => x.TradeQualityScore), 1);
+                decimal bullishBreadth = Math.Round((decimal)analyzed.Count(x => x.SwingAction.Contains("BUY") || x.PositionalAction.Contains("BUY") || x.TradeQualityScore >= 68) / analyzed.Count * 100m, 1);
+                decimal strengthScore = Math.Round(Math.Clamp((avgQual * 0.65m) + (bullishBreadth * 0.25m) + (avgChg * 3m), 0m, 100m), 1);
+
+                string rating = strengthScore >= 65m ? "Leading"
+                    : strengthScore >= 52m ? "Improving"
+                    : strengthScore >= 40m ? "Neutral"
+                    : "Lagging";
+
+                return new SectorStrengthItem
+                {
+                    Sector = g.Key,
+                    StockCount = total,
+                    AnalyzedCount = analyzed.Count,
+                    AvgChangePercent = avgChg,
+                    AvgQualityScore = avgQual,
+                    BullishBreadthPct = bullishBreadth,
+                    StrengthScore = strengthScore,
+                    StrengthRating = rating
+                };
+            })
+            .OrderByDescending(s => s.AnalyzedCount > 0)
+            .ThenByDescending(s => s.StrengthScore)
+            .ToList();
+    }
+
+    public WatchlistScanStatus GetWatchlistScanStatus(string marketRegime = "strong_bullish")
     {
         if (string.IsNullOrWhiteSpace(marketRegime) || string.Equals(marketRegime, "auto", StringComparison.OrdinalIgnoreCase))
         {
-            marketRegime = "bullish";
+            marketRegime = "strong_bullish";
+        }
+        else
+        {
+            marketRegime = _taService.NormalizeRegime(marketRegime);
         }
 
         lock (_watchlistScansLock)
@@ -317,7 +615,7 @@ public class StockDataService : IStockDataService
                         await _watchlistConcurrencyGate.WaitAsync(token);
                         try
                         {
-                            var analysis = await GetStockAnalysisAsync(stock.Symbol, "1y", state.Regime, token);
+                            var analysis = await GetStockAnalysisAsync(stock.Symbol, "1y", state.Regime, token, refreshFromSource: false, includeExtendedData: false);
                             state.Items[stock.Symbol] = new WatchlistItem
                             {
                                 Symbol = stock.Symbol,
@@ -336,8 +634,11 @@ public class StockDataService : IStockDataService
                                 Target1 = analysis.SwingSignal.Target1,
                                 StopLoss = analysis.SwingSignal.StopLoss,
                                 RiskReward = analysis.SwingSignal.RiskRewardRatio,
+                                TradeQualityScore = analysis.SwingSignal.QualityScore.TotalScore,
+                                QualityLabel = analysis.SwingSignal.QualityScore.RatingLabel,
                                 WinProbability = analysis.SwingSignal.WinProbabilityPercent,
                                 RiskGrade = analysis.SwingSignal.RiskGrade,
+                                FreshnessStatus = analysis.DataQuality.FreshnessStatus,
                                 IsAnalyzed = true
                             };
                         }
@@ -365,7 +666,7 @@ public class StockDataService : IStockDataService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _logger.LogInformation("Watchlist scan for {Regime} was cancelled during application shutdown.", state.Regime);
+            _logger.LogInformation("Watchlist scan for {Regime} cancelled during shutdown.", state.Regime);
         }
         catch (Exception ex)
         {
@@ -383,37 +684,12 @@ public class StockDataService : IStockDataService
         var items = source.ToList();
         foreach (var item in items.Where(item => item.IsAnalyzed))
         {
-            decimal score = 50m;
-            string regime = (marketRegime ?? "bullish").ToLowerInvariant();
+            decimal score = item.TradeQualityScore > 0 ? item.TradeQualityScore : 50m;
+            if (item.SwingAction.Contains("STRONG BUY")) score += 8m;
+            else if (item.SwingAction.Contains("BUY")) score += 4m;
+            else if (item.SwingAction.Contains("SELL") || item.SwingAction.Contains("AVOID") || item.SwingAction.Contains("CASH")) score -= 18m;
 
-            if (regime == "sideways")
-            {
-                if (item.SetupType.Contains("Support") || item.SetupType.Contains("Bollinger") || item.SetupType.Contains("Rebound") || item.SetupType.Contains("Fade")) score += 30m;
-                if (item.SwingAction.Contains("BUY")) score += 25m;
-                else if (item.SwingAction.Contains("ACCUMULATE")) score += 15m;
-                else if (item.SwingAction.Contains("SELL") || item.SwingAction.Contains("TAKE PROFIT")) score -= 20m;
-                if (item.Rsi <= 45m && item.Rsi >= 30m) score += 15m;
-                score += (item.WinProbability - 50) * 0.5m;
-            }
-            else if (regime == "bearish")
-            {
-                if (item.SetupType.Contains("Relative Strength") || item.SetupType.Contains("Leader") || item.SetupType.Contains("Capitulation") || item.SetupType.Contains("Snapback")) score += 40m;
-                if (item.SwingAction.Contains("BUY")) score += 30m;
-                else if (item.SwingAction.Contains("ACCUMULATE")) score += 15m;
-                else if (item.SwingAction.Contains("CASH") || item.SwingAction.Contains("AVOID")) score -= 25m;
-                score += (item.WinProbability - 50) * 0.4m;
-            }
-            else
-            {
-                if (item.SwingAction.Contains("STRONG BUY")) score += 35m;
-                else if (item.SwingAction.Contains("BUY")) score += 25m;
-                else if (item.SwingAction.Contains("ACCUMULATE")) score += 12m;
-                else if (item.SwingAction.Contains("SELL") || item.SwingAction.Contains("AVOID")) score -= 35m;
-                if (item.VolumeRatio >= 1.35m) score += 12m;
-                score += (item.WinProbability - 50) * 0.5m;
-            }
-
-            item.FavourabilityScore = Math.Round(Math.Clamp(score, 5m, 98m), 1);
+            item.FavourabilityScore = Math.Round(Math.Clamp(score, 5m, 99m), 1);
         }
 
         var analyzedItems = items.Where(item => item.IsAnalyzed)
@@ -426,9 +702,9 @@ public class StockDataService : IStockDataService
             if (i == 0) analyzedItems[i].FavourabilityTag = "🥇 #1 TOP PICK";
             else if (i == 1) analyzedItems[i].FavourabilityTag = "🥈 #2 PICK";
             else if (i == 2) analyzedItems[i].FavourabilityTag = "🥉 #3 PICK";
-            else if (analyzedItems[i].FavourabilityScore >= 75m) analyzedItems[i].FavourabilityTag = "HIGH EDGE";
-            else if (analyzedItems[i].FavourabilityScore <= 35m) analyzedItems[i].FavourabilityTag = "STRICT AVOID";
-            else analyzedItems[i].FavourabilityTag = "NEUTRAL";
+            else if (analyzedItems[i].TradeQualityScore >= 75) analyzedItems[i].FavourabilityTag = "STRONG SETUP";
+            else if (analyzedItems[i].TradeQualityScore < 50) analyzedItems[i].FavourabilityTag = "AVOID";
+            else analyzedItems[i].FavourabilityTag = "MODERATE";
         }
 
         var unanalyzedItems = items.Where(item => !item.IsAnalyzed)
@@ -534,158 +810,7 @@ public class StockDataService : IStockDataService
         return fields.ToArray();
     }
 
-    private async Task<StockAnalysisResponse> FetchFromYahooFinanceAsync(string symbol, string range, string marketRegime, CancellationToken ct)
-    {
-        var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&range={range}";
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        request.Headers.Add("Accept", "*/*");
-
-        using var response = await _httpClient.SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-
-        var jsonString = await response.Content.ReadAsStringAsync(ct);
-        using var doc = JsonDocument.Parse(jsonString);
-
-        var root = doc.RootElement;
-        var chart = root.GetProperty("chart");
-        var result = chart.GetProperty("result")[0];
-        var meta = result.GetProperty("meta");
-
-        decimal currentPrice = meta.TryGetProperty("regularMarketPrice", out var rmp) && rmp.ValueKind == JsonValueKind.Number
-            ? rmp.GetDecimal() 
-            : 0m;
-
-        decimal change = 0m;
-        decimal changePercent = 0m;
-        if (meta.TryGetProperty("regularMarketChangePercent", out var rmcp) && rmcp.ValueKind == JsonValueKind.Number)
-        {
-            changePercent = rmcp.GetDecimal();
-            if (meta.TryGetProperty("regularMarketChange", out var rmc) && rmc.ValueKind == JsonValueKind.Number)
-            {
-                change = rmc.GetDecimal();
-            }
-            else if (meta.TryGetProperty("fulldayChange", out var fdc) && fdc.ValueKind == JsonValueKind.Number)
-            {
-                change = fdc.GetDecimal();
-            }
-        }
-
-        decimal dayHigh = meta.TryGetProperty("regularMarketDayHigh", out var rmdh) && rmdh.ValueKind == JsonValueKind.Number ? rmdh.GetDecimal() : currentPrice;
-        decimal dayLow = meta.TryGetProperty("regularMarketDayLow", out var rmdl) && rmdl.ValueKind == JsonValueKind.Number ? rmdl.GetDecimal() : currentPrice;
-        long volume = meta.TryGetProperty("regularMarketVolume", out var rmv) && rmv.ValueKind == JsonValueKind.Number ? rmv.GetInt64() : 0L;
-
-        decimal fiftyTwoWeekHigh = meta.TryGetProperty("fiftyTwoWeekHigh", out var ftwh) && ftwh.ValueKind == JsonValueKind.Number ? ftwh.GetDecimal() : currentPrice * 1.2m;
-        decimal fiftyTwoWeekLow = meta.TryGetProperty("fiftyTwoWeekLow", out var ftwl) && ftwl.ValueKind == JsonValueKind.Number ? ftwl.GetDecimal() : currentPrice * 0.8m;
-
-        string companyName = meta.TryGetProperty("longName", out var ln) && ln.ValueKind == JsonValueKind.String 
-            ? ln.GetString() ?? symbol 
-            : (meta.TryGetProperty("shortName", out var sn) && sn.ValueKind == JsonValueKind.String ? sn.GetString() ?? symbol : symbol);
-
-        var quotes = new List<StockQuote>();
-        if (result.TryGetProperty("timestamp", out var timestampProp) && timestampProp.ValueKind == JsonValueKind.Array)
-        {
-            var timestamps = timestampProp.EnumerateArray().ToList();
-            var quoteIndicators = result.GetProperty("indicators").GetProperty("quote")[0];
-
-            var opens = quoteIndicators.GetProperty("open").EnumerateArray().ToList();
-            var highs = quoteIndicators.GetProperty("high").EnumerateArray().ToList();
-            var lows = quoteIndicators.GetProperty("low").EnumerateArray().ToList();
-            var closes = quoteIndicators.GetProperty("close").EnumerateArray().ToList();
-            var volumes = quoteIndicators.GetProperty("volume").EnumerateArray().ToList();
-
-            for (int i = 0; i < timestamps.Count; i++)
-            {
-                if (i >= closes.Count || closes[i].ValueKind != JsonValueKind.Number) continue;
-
-                long unixSec = timestamps[i].GetInt64();
-                var dt = DateTimeOffset.FromUnixTimeSeconds(unixSec).LocalDateTime;
-
-                decimal open = opens[i].ValueKind == JsonValueKind.Number ? opens[i].GetDecimal() : closes[i].GetDecimal();
-                decimal high = highs[i].ValueKind == JsonValueKind.Number ? highs[i].GetDecimal() : closes[i].GetDecimal();
-                decimal low = lows[i].ValueKind == JsonValueKind.Number ? lows[i].GetDecimal() : closes[i].GetDecimal();
-                decimal close = closes[i].GetDecimal();
-                long vol = volumes[i].ValueKind == JsonValueKind.Number ? volumes[i].GetInt64() : 0L;
-
-                quotes.Add(new StockQuote
-                {
-                    Date = dt,
-                    Open = Math.Round(open, 2),
-                    High = Math.Round(high, 2),
-                    Low = Math.Round(low, 2),
-                    Close = Math.Round(close, 2),
-                    Volume = vol
-                });
-            }
-        }
-
-        if (currentPrice == 0m && quotes.Count > 0)
-        {
-            currentPrice = quotes.Last().Close;
-        }
-
-        if (change == 0m && quotes.Count >= 2)
-        {
-            decimal lastClose = quotes[^1].Close;
-            decimal prevClose = quotes[^2].Close;
-            change = lastClose - prevClose;
-            changePercent = prevClose > 0 ? (change / prevClose) * 100m : 0m;
-        }
-
-        if (fiftyTwoWeekHigh <= 0m && quotes.Count > 0)
-        {
-            fiftyTwoWeekHigh = quotes.Max(q => q.High);
-        }
-        if (fiftyTwoWeekLow <= 0m && quotes.Count > 0)
-        {
-            fiftyTwoWeekLow = quotes.Min(q => q.Low);
-        }
-
-        var metadata = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
-        var metaCategory = metadata?.Category;
-        if (string.IsNullOrEmpty(metaCategory))
-        {
-            if (currentPrice < 150m) metaCategory = "PENNY / SMALL";
-            else if (currentPrice < 1500m) metaCategory = "MID CAP";
-            else metaCategory = "LARGE CAP";
-        }
-
-        // Calculate Technical Indicators with 52W Metrics & Minervini check
-        var indicators = _taService.CalculateIndicators(quotes, currentPrice, volume, fiftyTwoWeekHigh, fiftyTwoWeekLow);
-
-        // Generate Swing and Positional Trade Plans based on Market Regime
-        var swingSignal = _taService.GenerateSwingSignal(quotes, indicators, currentPrice, fiftyTwoWeekHigh, fiftyTwoWeekLow, marketRegime);
-        var positionalSignal = _taService.GeneratePositionalSignal(quotes, indicators, currentPrice, fiftyTwoWeekHigh, fiftyTwoWeekLow, marketRegime);
-
-        return new StockAnalysisResponse
-        {
-            Symbol = symbol,
-            DisplayName = symbol.Replace(".NS", "").Replace(".BO", ""),
-            CompanyName = companyName,
-            Exchange = symbol.EndsWith(".BO") ? "BSE" : "NSE",
-            Currency = "INR",
-            MarketCategory = metaCategory,
-            DetectedMarketRegime = marketRegime.ToUpperInvariant(),
-            CurrentPrice = Math.Round(currentPrice, 2),
-            Change = Math.Round(change, 2),
-            ChangePercent = Math.Round(changePercent, 2),
-            DayHigh = Math.Round(dayHigh, 2),
-            DayLow = Math.Round(dayLow, 2),
-            Volume = volume,
-            FiftyTwoWeekHigh = Math.Round(fiftyTwoWeekHigh, 2),
-            FiftyTwoWeekLow = Math.Round(fiftyTwoWeekLow, 2),
-            Quotes = quotes,
-            Indicators = indicators,
-            SwingSignal = swingSignal,
-            PositionalSignal = positionalSignal,
-            IsLiveSource = true,
-            DataSourceName = "Yahoo Finance (NSE Live)",
-            LastUpdated = DateTime.UtcNow
-        };
-    }
-
-    private StockAnalysisResponse GenerateFallbackResponse(string symbol, string marketRegime = "bullish")
+    private StockAnalysisResponse GenerateFallbackResponse(string symbol, string marketRegime = "strong_bullish")
     {
         var meta = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase))
                    ?? new StockMetadata { Symbol = symbol, Name = symbol.Replace(".NS", ""), Sector = "Indian Equity", Category = "MID CAP" };
@@ -729,7 +854,7 @@ public class StockDataService : IStockDataService
             decimal open = current * (1m + (decimal)((random.NextDouble() - 0.5) * 0.008));
             decimal high = Math.Max(open, current) * (1m + (decimal)(random.NextDouble() * 0.015));
             decimal low = Math.Min(open, current) * (1m - (decimal)(random.NextDouble() * 0.015));
-            long vol = (long)(random.Next(8_000_000, 45_000_000));
+            long vol = (long)random.Next(8_000_000, 45_000_000);
 
             quotes.Add(new StockQuote
             {
@@ -742,11 +867,11 @@ public class StockDataService : IStockDataService
             });
         }
 
-        decimal lastClose = quotes.Last().Close;
+        decimal lastClose = quotes[^1].Close;
         decimal prevClose = quotes[^2].Close;
         decimal change = lastClose - prevClose;
         decimal changePercent = (change / prevClose) * 100m;
-        long lastVol = quotes.Last().Volume;
+        long lastVol = quotes[^1].Volume;
         decimal ftwh = Math.Round(quotes.Max(q => q.High) * 1.05m, 2);
         decimal ftwl = Math.Round(quotes.Min(q => q.Low) * 0.95m, 2);
 
@@ -759,6 +884,7 @@ public class StockDataService : IStockDataService
             Symbol = symbol,
             DisplayName = symbol.Replace(".NS", "").Replace(".BO", ""),
             CompanyName = meta.Name,
+            Sector = meta.Sector,
             Exchange = "NSE",
             Currency = "INR",
             MarketCategory = meta.Category,
@@ -766,8 +892,8 @@ public class StockDataService : IStockDataService
             CurrentPrice = Math.Round(lastClose, 2),
             Change = Math.Round(change, 2),
             ChangePercent = Math.Round(changePercent, 2),
-            DayHigh = Math.Round(quotes.Last().High, 2),
-            DayLow = Math.Round(quotes.Last().Low, 2),
+            DayHigh = Math.Round(quotes[^1].High, 2),
+            DayLow = Math.Round(quotes[^1].Low, 2),
             Volume = lastVol,
             FiftyTwoWeekHigh = ftwh,
             FiftyTwoWeekLow = ftwl,
@@ -775,8 +901,19 @@ public class StockDataService : IStockDataService
             Indicators = indicators,
             SwingSignal = swingSignal,
             PositionalSignal = positionalSignal,
+            DataQuality = new DataQualityInfo
+            {
+                ProviderName = "Synthetic Fallback Model",
+                FreshnessStatus = "SyntheticFallback",
+                IsLiveQuote = false,
+                IsCached = false,
+                QuoteTimestampUtc = DateTime.UtcNow,
+                LastBarDate = quotes[^1].Date,
+                CandleCount = quotes.Count,
+                Warnings = new List<string> { "Live market feed unavailable; displaying deterministic fallback simulation." }
+            },
             IsLiveSource = false,
-            DataSourceName = "Historical High-Fidelity Feed",
+            DataSourceName = "Synthetic Fallback Model",
             LastUpdated = DateTime.UtcNow
         };
     }

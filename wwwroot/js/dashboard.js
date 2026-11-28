@@ -1,8 +1,9 @@
 // BharatStock AI Dashboard State
 let currentStockData = null;
 let currentTradingMode = 'swing'; // 'swing' or 'positional'
-let currentMarketRegime = 'bullish'; // 'bullish', 'sideways', 'bearish'
-let detectedMarketRegime = 'bullish';
+let currentMarketRegime = 'strong_bullish'; // 'strong_bullish', 'weak_bullish', 'sideways', 'bearish'
+let detectedMarketRegime = 'strong_bullish';
+let currentMarketRegimeInfo = null;
 let isManualRegimeOverride = false;
 let currentRange = '1y';
 let currentSymbol = 'RELIANCE.NS';
@@ -36,6 +37,9 @@ let ema200Series = null;
 let priceLines = [];
 
 document.addEventListener('DOMContentLoaded', async () => {
+  if (typeof initWorkbenchState === 'function') {
+    initWorkbenchState();
+  }
   loadPortfolioPositions();
   renderPortfolio();
   document.getElementById('portfolio-symbol')?.addEventListener('input', searchPortfolioSymbols);
@@ -46,19 +50,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadWatchlist();
 
   setInterval(loadMarketStatus, 60000);
-  setInterval(loadMarketRegime, 180000); // Check regime every 3 mins
+  setInterval(loadMarketRegime, 180000);
 });
 
 function switchDashboardTab(tab) {
-  const isPortfolio = tab === 'portfolio';
-  document.getElementById('analysis-panel').hidden = isPortfolio;
-  document.getElementById('portfolio-panel').hidden = !isPortfolio;
-  document.getElementById('quick-pills-bar').hidden = isPortfolio;
-  document.getElementById('tab-analysis').classList.toggle('active', !isPortfolio);
-  document.getElementById('tab-analysis').setAttribute('aria-selected', String(!isPortfolio));
-  document.getElementById('tab-portfolio').classList.toggle('active', isPortfolio);
-  document.getElementById('tab-portfolio').setAttribute('aria-selected', String(isPortfolio));
-  if (isPortfolio) refreshPortfolio();
+  const tabs = ['analysis', 'backtest', 'paper', 'portfolio', 'sectors'];
+  tabs.forEach(name => {
+    const panel = document.getElementById(`${name}-panel`);
+    const btn = document.getElementById(`tab-${name}`);
+    const active = name === tab;
+    if (panel) panel.hidden = !active;
+    if (btn) {
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+  });
+
+  const quickBar = document.getElementById('quick-pills-bar');
+  if (quickBar) quickBar.hidden = tab !== 'analysis';
+
+  if (tab === 'portfolio') refreshPortfolio();
+  if (tab === 'sectors' && typeof loadSectorStrength === 'function') loadSectorStrength();
+  if (tab === 'paper' && typeof renderPaperAndJournal === 'function') renderPaperAndJournal();
 }
 
 function loadPortfolioPositions() {
@@ -82,7 +95,7 @@ function loadPortfolioPositions() {
     }
   } catch (error) {
     console.error('Could not load saved portfolio:', error);
-    document.getElementById('portfolio-notice').textContent = 'Could not load saved positions from this browser. Check browser storage settings.';
+    document.getElementById('portfolio-notice').textContent = 'Could not load saved positions from this browser.';
   }
 }
 
@@ -156,15 +169,18 @@ async function addPortfolioPosition(event) {
 
     const symbol = match ? (match.symbol || match.Symbol) : (query.includes('.') ? query.toUpperCase() : `${query.toUpperCase()}.NS`);
     const name = match ? (match.name || match.Name || symbol) : symbol;
+    const sector = match ? (match.sector || match.Sector || 'Indian Equity') : 'Indian Equity';
     portfolioPositions.push({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       symbol,
       name,
+      sector,
       buyPrice,
       quantity
     });
-    portfolioQuotes.delete(portfolioPositions[portfolioPositions.length - 1].id);
-    portfolioErrors.delete(portfolioPositions[portfolioPositions.length - 1].id);
+    const added = portfolioPositions[portfolioPositions.length - 1];
+    portfolioQuotes.delete(added.id);
+    portfolioErrors.delete(added.id);
     savePortfolioPositions();
     document.getElementById('portfolio-form').reset();
     document.getElementById('portfolio-quantity').value = '1';
@@ -201,10 +217,12 @@ async function refreshPortfolio() {
         portfolioQuotes.set(position.id, analysis);
         portfolioErrors.delete(position.id);
         const companyName = analysis.companyName || analysis.displayName;
-        if (companyName && position.name !== companyName) {
-          position.name = companyName;
-          savePortfolioPositions();
-        }
+        const sectorName = analysis.sector;
+        let changed = false;
+        if (companyName && position.name !== companyName) { position.name = companyName; changed = true; }
+        if (sectorName && position.sector !== sectorName) { position.sector = sectorName; changed = true; }
+        if (changed) savePortfolioPositions();
+        if (typeof evaluateAlertsOnAnalysis === 'function') evaluateAlertsOnAnalysis(analysis);
       } catch (error) {
         console.error(`Could not refresh portfolio position ${position.symbol}:`, error);
         portfolioErrors.set(position.id, error.message);
@@ -220,6 +238,9 @@ async function refreshPortfolio() {
     portfolioRefreshInProgress = false;
     refreshButton.disabled = false;
     renderPortfolio();
+    if (typeof updatePositionSizingForCurrentSignal === 'function') {
+      updatePositionSizingForCurrentSignal();
+    }
   }
 }
 
@@ -229,6 +250,9 @@ function removePortfolioPosition(id) {
   portfolioErrors.delete(id);
   savePortfolioPositions();
   renderPortfolio();
+  if (typeof updatePositionSizingForCurrentSignal === 'function') {
+    updatePositionSizingForCurrentSignal();
+  }
 }
 
 function formatPortfolioCurrency(value) {
@@ -239,10 +263,16 @@ function renderPortfolio() {
   const tbody = document.getElementById('portfolio-tbody');
   if (!tbody) return;
 
+  const riskCfg = typeof getRiskSettings === 'function'
+    ? getRiskSettings()
+    : { capital: 500000, riskPerTradePercent: 1, maxPortfolioExposurePercent: 80, maxSectorExposurePercent: 25, maxConcurrentPositions: 10 };
+
   document.getElementById('portfolio-count').textContent = String(portfolioPositions.length);
   const invested = portfolioPositions.reduce((sum, position) => sum + Number(position.buyPrice) * Number(position.quantity), 0);
   let currentValue = 0;
   let unrealizedPnl = 0;
+  let openStopRisk = 0;
+  const sectorTotals = new Map();
 
   tbody.replaceChildren();
   if (portfolioPositions.length === 0) {
@@ -257,20 +287,32 @@ function renderPortfolio() {
 
   portfolioPositions.forEach(position => {
     const analysis = portfolioQuotes.get(position.id);
-    const price = analysis ? Number(analysis.currentPrice || analysis.CurrentPrice || 0) : null;
+    const price = analysis ? Number(analysis.currentPrice || 0) : null;
     const signal = analysis
-      ? (currentTradingMode === 'swing'
-        ? (analysis.swingSignal || analysis.SwingSignal)
-        : (analysis.positionalSignal || analysis.PositionalSignal))
+      ? (currentTradingMode === 'swing' ? analysis.swingSignal : analysis.positionalSignal)
       : null;
-    const stopLoss = signal ? Number(signal.stopLoss ?? signal.StopLoss ?? 0) : 0;
-    const target1 = signal ? Number(signal.target1 ?? signal.Target1 ?? 0) : 0;
-    const target2 = signal ? Number(signal.target2 ?? signal.Target2 ?? 0) : 0;
-    const action = signal ? (signal.action || signal.Action || 'Unavailable') : 'Unavailable';
-    const pnl = price === null ? null : (price - Number(position.buyPrice)) * Number(position.quantity);
-    const pnlPercent = price === null ? null : ((price - Number(position.buyPrice)) / Number(position.buyPrice)) * 100;
+    const stopLoss = signal ? Number(signal.stopLoss ?? 0) : 0;
+    const target1 = signal ? Number(signal.target1 ?? 0) : 0;
+    const target2 = signal ? Number(signal.target2 ?? 0) : 0;
+    const action = signal ? (signal.action || 'Unavailable') : 'Unavailable';
+    const dq = analysis?.dataQuality || {};
+    const freshness = dq.freshnessStatus || (analysis?.isLiveSource ? 'Live' : 'EndOfDay');
+
+    const qty = Number(position.quantity);
+    const buyPrice = Number(position.buyPrice);
+    const posValue = (price ?? buyPrice) * qty;
+    const sector = analysis?.sector || position.sector || 'Other';
+    sectorTotals.set(sector, (sectorTotals.get(sector) || 0) + posValue);
+
+    if (stopLoss > 0) {
+      const refPrice = price ?? buyPrice;
+      openStopRisk += Math.max(0, (refPrice - stopLoss) * qty);
+    }
+
+    const pnl = price === null ? null : (price - buyPrice) * qty;
+    const pnlPercent = price === null ? null : ((price - buyPrice) / buyPrice) * 100;
     if (price !== null) {
-      currentValue += price * Number(position.quantity);
+      currentValue += posValue;
       unrealizedPnl += pnl;
     }
 
@@ -287,15 +329,15 @@ function renderPortfolio() {
     const symbolText = document.createElement('strong');
     symbolText.textContent = position.symbol;
     const nameText = document.createElement('span');
-    nameText.textContent = position.name || position.symbol;
+    nameText.textContent = `${position.name || position.symbol} · ${sector}`;
     stockCell.append(symbolText, nameText);
-    addCell(Number(position.quantity).toLocaleString('en-IN', { maximumFractionDigits: 4 }));
-    addCell(formatPortfolioCurrency(position.buyPrice));
+    addCell(qty.toLocaleString('en-IN', { maximumFractionDigits: 4 }));
+    addCell(formatPortfolioCurrency(buyPrice));
     addCell(price === null
       ? (portfolioErrors.has(position.id) ? 'Unavailable' : 'Not refreshed')
       : `${formatPortfolioCurrency(price)}${portfolioErrors.has(position.id) ? ' (stale)' : ''}`);
     addCell(pnl === null ? '--' : `${formatPortfolioCurrency(pnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)`, pnl === null ? '' : pnl >= 0 ? 'portfolio-positive' : 'portfolio-negative');
-    addCell(formatPortfolioCurrency(position.buyPrice), 'portfolio-break-even');
+    addCell(formatPortfolioCurrency(buyPrice), 'portfolio-break-even');
     addCell(stopLoss > 0 ? formatPortfolioCurrency(stopLoss) : '--', 'portfolio-model-stop');
     addCell(target1 > 0 || target2 > 0 ? `${target1 > 0 ? formatPortfolioCurrency(target1) : '--'} / ${target2 > 0 ? formatPortfolioCurrency(target2) : '--'}` : '--');
 
@@ -306,16 +348,15 @@ function renderPortfolio() {
     } else if (price === null) {
       statusCell.textContent = 'Awaiting refresh';
     } else {
-      const isLive = analysis.isLiveSource ?? analysis.IsLiveSource;
-      const status = price < Number(position.buyPrice)
-        ? 'Below break-even — unrealized loss'
+      const status = price < buyPrice
+        ? 'Below break-even'
         : stopLoss > 0 && price <= stopLoss
-          ? 'At/below model stop (close-based)'
+          ? 'At/below model stop'
           : target1 > 0 && price >= target1
             ? 'Target 1 reached'
             : 'Above break-even';
-      statusCell.textContent = `${action} · ${status}${isLive === false ? ' · fallback data' : ''}`;
-      if (price < Number(position.buyPrice)) statusCell.classList.add('portfolio-status-warning');
+      statusCell.textContent = `${action} · ${status} · ${freshness}${dq.isCached ? ' (Cached)' : ''}`;
+      if (price < buyPrice) statusCell.classList.add('portfolio-status-warning');
     }
 
     const actionCell = addCell('');
@@ -344,6 +385,33 @@ function renderPortfolio() {
   pnlElement.textContent = pricedCount ? formatPortfolioCurrency(unrealizedPnl) : '--';
   pnlElement.classList.toggle('portfolio-positive', pricedCount > 0 && unrealizedPnl >= 0);
   pnlElement.classList.toggle('portfolio-negative', pricedCount > 0 && unrealizedPnl < 0);
+
+  // Portfolio Risk Exposure & Sector Exposure summary
+  const totalExpValue = pricedCount > 0 ? currentValue : invested;
+  const expPct = riskCfg.capital > 0 ? (totalExpValue / riskCfg.capital) * 100 : 0;
+  const openRiskPct = riskCfg.capital > 0 ? (openStopRisk / riskCfg.capital) * 100 : 0;
+  const expEl = document.getElementById('portfolio-exposure-pct');
+  const riskEl = document.getElementById('portfolio-open-risk');
+  if (expEl) {
+    expEl.textContent = `${expPct.toFixed(1)}% (${portfolioPositions.length}/${riskCfg.maxConcurrentPositions})`;
+    expEl.className = expPct > riskCfg.maxPortfolioExposurePercent || portfolioPositions.length > riskCfg.maxConcurrentPositions ? 'portfolio-negative' : '';
+  }
+  if (riskEl) {
+    riskEl.textContent = `${formatPortfolioCurrency(openStopRisk)} (${openRiskPct.toFixed(2)}%)`;
+  }
+
+  const sectorBar = document.getElementById('portfolio-sector-exposure');
+  if (sectorBar) {
+    if (sectorTotals.size === 0) {
+      sectorBar.innerHTML = '';
+    } else {
+      sectorBar.innerHTML = Array.from(sectorTotals.entries()).map(([sector, val]) => {
+        const pct = riskCfg.capital > 0 ? (val / riskCfg.capital) * 100 : 0;
+        const over = pct > riskCfg.maxSectorExposurePercent;
+        return `<span class="sector-exp-pill ${over ? 'over-limit' : ''}">${sector}: ${pct.toFixed(1)}%${over ? ` (Exceeds ${riskCfg.maxSectorExposurePercent}% cap)` : ''}</span>`;
+      }).join('');
+    }
+  }
 }
 
 // 1. Initialize Lightweight Chart or Fallback Canvas
@@ -352,7 +420,6 @@ function initChart() {
   if (!container) return;
 
   container.innerHTML = '';
-
   if (typeof LightweightCharts === 'undefined') {
     console.warn('LightweightCharts CDN not detected. Initializing Canvas Chart engine.');
     return;
@@ -374,31 +441,11 @@ function initChart() {
       },
       crosshair: {
         mode: LightweightCharts.CrosshairMode.Normal,
-        vertLine: {
-          color: '#38bdf8',
-          width: 1,
-          style: LightweightCharts.LineStyle.Dotted,
-          labelBackgroundColor: '#0284c7'
-        },
-        horzLine: {
-          color: '#38bdf8',
-          width: 1,
-          style: LightweightCharts.LineStyle.Dotted,
-          labelBackgroundColor: '#0284c7'
-        }
+        vertLine: { color: '#38bdf8', width: 1, style: LightweightCharts.LineStyle.Dotted, labelBackgroundColor: '#0284c7' },
+        horzLine: { color: '#38bdf8', width: 1, style: LightweightCharts.LineStyle.Dotted, labelBackgroundColor: '#0284c7' }
       },
-      rightPriceScale: {
-        borderColor: '#242f40',
-        scaleMargins: {
-          top: 0.1,
-          bottom: 0.25
-        }
-      },
-      timeScale: {
-        borderColor: '#242f40',
-        timeVisible: true,
-        secondsVisible: false
-      }
+      rightPriceScale: { borderColor: '#242f40', scaleMargins: { top: 0.1, bottom: 0.25 } },
+      timeScale: { borderColor: '#242f40', timeVisible: true, secondsVisible: false }
     });
 
     candleSeries = chart.addCandlestickSeries({
@@ -412,29 +459,12 @@ function initChart() {
     volumeSeries = chart.addHistogramSeries({
       priceFormat: { type: 'volume' },
       priceScaleId: '',
-      scaleMargins: {
-        top: 0.8,
-        bottom: 0
-      }
+      scaleMargins: { top: 0.8, bottom: 0 }
     });
 
-    ema20Series = chart.addLineSeries({
-      color: '#06b6d4',
-      lineWidth: 2,
-      title: 'EMA 20'
-    });
-
-    ema50Series = chart.addLineSeries({
-      color: '#f59e0b',
-      lineWidth: 2,
-      title: 'EMA 50'
-    });
-
-    ema200Series = chart.addLineSeries({
-      color: '#a855f7',
-      lineWidth: 1.5,
-      title: 'EMA 200'
-    });
+    ema20Series = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: 'EMA 20' });
+    ema50Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 2, title: 'EMA 50' });
+    ema200Series = chart.addLineSeries({ color: '#a855f7', lineWidth: 1.5, title: 'EMA 200' });
 
     window.addEventListener('resize', () => {
       if (chart && container) {
@@ -453,13 +483,12 @@ async function loadStock(symbol) {
   const regime = currentMarketRegime;
   highlightQuickPill(symbol);
 
-  // Show loading indicator
   const priceEl = document.getElementById('stock-price');
   if (priceEl) priceEl.style.opacity = '0.5';
   const verdictEl = document.getElementById('signal-verdict');
   const setupEl = document.getElementById('signal-setup');
   if (verdictEl) verdictEl.textContent = 'ANALYZING...';
-  if (setupEl) setupEl.textContent = `Refreshing analysis for ${regime} market conditions...`;
+  if (setupEl) setupEl.textContent = `Refreshing analysis for ${regime.replace('_', ' ')} market conditions...`;
 
   try {
     const res = await fetch(`/api/stocks/${encodeURIComponent(symbol)}?range=${currentRange}&regime=${regime}`);
@@ -468,6 +497,9 @@ async function loadStock(symbol) {
     if (requestId !== stockRequestId) return;
     currentStockData = data;
     renderStockData(data);
+    if (typeof evaluateAlertsOnAnalysis === 'function') {
+      evaluateAlertsOnAnalysis(data);
+    }
   } catch (err) {
     if (requestId === stockRequestId) {
       console.error('Error loading stock:', err);
@@ -484,12 +516,31 @@ async function loadMarketRegime() {
     const res = await fetch('/api/market-regime');
     if (!res.ok) return;
     const info = await res.json();
-    detectedMarketRegime = info.detectedRegime || 'bullish';
-    
+    currentMarketRegimeInfo = info;
+    detectedMarketRegime = info.detectedRegime || 'strong_bullish';
+
     const nameEl = document.getElementById('radar-regime-name');
+    const metricsEl = document.getElementById('radar-regime-metrics');
     const descEl = document.getElementById('radar-regime-desc');
-    if (nameEl) nameEl.textContent = `${info.displayName} [NIFTY 50: ${info.currentPrice?.toLocaleString('en-IN')} ${info.changePercent >= 0 ? '▲ +' : '▼ '}${info.changePercent?.toFixed(2)}%]`;
-    if (descEl) descEl.textContent = info.summary;
+
+    if (nameEl) {
+      nameEl.textContent = `${info.displayName} [NIFTY 50: ${info.currentPrice?.toLocaleString('en-IN')} ${info.changePercent >= 0 ? '▲ +' : '▼ '}${info.changePercent?.toFixed(2)}%]`;
+      nameEl.style.color = detectedMarketRegime === 'bearish'
+        ? 'var(--bearish)'
+        : detectedMarketRegime === 'sideways'
+          ? 'var(--accent-amber)'
+          : 'var(--bullish)';
+    }
+
+    if (metricsEl) {
+      const vixTxt = info.indiaVix != null ? `India VIX: ${Number(info.indiaVix).toFixed(2)}` : 'India VIX: --';
+      const breadthTxt = info.nifty500BreadthPct != null ? `Nifty 500 Breadth: ${Number(info.nifty500BreadthPct).toFixed(0)}%` : 'Breadth: Scanning...';
+      const adTxt = info.advanceDeclineRatio != null ? `A/D: ${Number(info.advanceDeclineRatio).toFixed(2)} (${info.advanceCount}↑/${info.declineCount}↓)` : 'A/D: --';
+      const scoreTxt = `Regime Score: ${info.regimeScore ?? '--'}/100`;
+      metricsEl.textContent = `${vixTxt} · ${breadthTxt} · ${adTxt} · ${scoreTxt}`;
+    }
+
+    if (descEl) descEl.textContent = info.summary || '';
 
     if (!isManualRegimeOverride) {
       currentMarketRegime = detectedMarketRegime;
@@ -502,7 +553,13 @@ async function loadMarketRegime() {
 
 function highlightRegimeButton(regime) {
   document.querySelectorAll('.regime-btn').forEach(btn => btn.classList.remove('active'));
-  const targetBtn = document.getElementById(regime === 'bullish' ? 'btn-regime-bull' : (regime === 'sideways' ? 'btn-regime-sideways' : 'btn-regime-bear'));
+  const map = {
+    strong_bullish: 'btn-regime-strong-bull',
+    weak_bullish: 'btn-regime-weak-bull',
+    sideways: 'btn-regime-sideways',
+    bearish: 'btn-regime-bear'
+  };
+  const targetBtn = document.getElementById(map[regime] || 'btn-regime-strong-bull');
   if (targetBtn) targetBtn.classList.add('active');
 }
 
@@ -526,7 +583,7 @@ function resetToAutoRegime() {
   highlightRegimeButton(currentMarketRegime);
   const pill = document.getElementById('radar-status-pill');
   if (pill) {
-    pill.textContent = 'Default Auto Applied';
+    pill.textContent = 'Auto Applied';
     pill.style.color = '#38bdf8';
     pill.style.borderColor = 'rgba(56,189,248,0.25)';
   }
@@ -552,11 +609,10 @@ function changeRange(range) {
 // 3. Render stock details and signals
 function renderStockData(data) {
   if (!data) return;
+  const ind = data.indicators || {};
+  const dq = data.dataQuality || {};
 
-  // Safe access helper
-  const ind = data.indicators || data.Indicators || {};
-
-  // 1. Update Hero Section
+  // Hero Section
   document.getElementById('stock-symbol').innerHTML = `${data.displayName} <span class="ticker-tag">${data.exchange || 'NSE'}</span> <span class="cat-pill">${data.marketCategory || 'EQUITY'}</span>`;
   document.getElementById('stock-company-name').textContent = data.companyName || data.displayName;
   document.getElementById('stock-price').textContent = `₹ ${(data.currentPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
@@ -565,6 +621,25 @@ function renderStockData(data) {
   const isPos = (data.change || 0) >= 0;
   changeEl.className = `price-change ${isPos ? 'positive' : 'negative'}`;
   changeEl.innerHTML = `<span>${isPos ? '▲ +' : '▼ '}${(data.change || 0).toFixed(2)} (${isPos ? '+' : ''}${(data.changePercent || 0).toFixed(2)}%)</span>`;
+
+  // Quote Freshness Badge (explicitly distinguishes Live, Delayed, EndOfDay, SyntheticFallback; never displays cached as Live!)
+  const freshness = dq.freshnessStatus || (data.isLiveSource ? 'Live' : 'EndOfDay');
+  const freshBadge = document.getElementById('quote-freshness-badge');
+  if (freshBadge) {
+    freshBadge.textContent = dq.isCached ? `${freshness.toUpperCase()} · CACHED` : freshness.toUpperCase();
+    freshBadge.className = `freshness-badge ${freshness === 'Live' && !dq.isCached ? 'live' : freshness === 'Delayed' ? 'delayed' : freshness === 'SyntheticFallback' ? 'fallback' : 'eod'}`;
+  }
+
+  const corpBadge = document.getElementById('corp-action-badge');
+  if (corpBadge) {
+    corpBadge.hidden = !dq.corporateActionsAdjusted;
+    if (dq.corporateActionsAdjusted) {
+      corpBadge.textContent = `Split/Div Adjusted (${dq.detectedSplitsCount || 0}S/${dq.detectedDividendsCount || 0}D)`;
+    }
+  }
+
+  const sectorPill = document.getElementById('stock-sector-pill');
+  if (sectorPill) sectorPill.textContent = data.sector || 'Equity';
 
   document.getElementById('range-52w-low').textContent = `₹${(data.fiftyTwoWeekLow || 0).toLocaleString('en-IN')}`;
   document.getElementById('range-52w-high').textContent = `₹${(data.fiftyTwoWeekHigh || 0).toLocaleString('en-IN')}`;
@@ -579,64 +654,64 @@ function renderStockData(data) {
   document.getElementById('range-52w-fill').style.width = `${progressPct}%`;
   document.getElementById('range-52w-marker').style.left = `${progressPct}%`;
 
-  // Volume
   const volM = ((data.volume || 0) / 1000000).toFixed(2);
   document.getElementById('stock-volume').textContent = `${volM} M`;
 
-  const volRatio = ind.volumeRatio !== undefined ? ind.volumeRatio : (ind.VolumeRatio || 1.0);
+  const volRatio = ind.volumeRatio ?? 1.0;
   const volBadge = document.getElementById('vol-ratio-badge');
   volBadge.textContent = `${volRatio.toFixed(1)}x 20D Avg`;
-  if (volRatio >= 1.35) {
-    volBadge.className = 'vol-ratio-badge vol-surge';
-  } else {
-    volBadge.className = 'vol-ratio-badge vol-normal';
-  }
+  volBadge.className = volRatio >= 1.35 ? 'vol-ratio-badge vol-surge' : 'vol-ratio-badge vol-normal';
 
-  document.getElementById('data-source-badge').textContent = `Feed: ${data.dataSourceName || 'Live'}`;
+  document.getElementById('data-source-badge').textContent = `Feed: ${data.dataSourceName || 'Yahoo Finance'}`;
   document.getElementById('last-updated-time').textContent = `Updated: ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
 
   // Indicators Strip
-  const rsiVal = ind.rsi14 !== undefined ? ind.rsi14 : ind.Rsi14;
-  document.getElementById('ind-rsi').textContent = rsiVal ? rsiVal.toFixed(1) : '--';
-  
-  const macdLine = ind.macdLine !== undefined ? ind.macdLine : ind.MacdLine;
-  const macdHist = ind.macdHistogram !== undefined ? ind.macdHistogram : ind.MacdHistogram;
-  document.getElementById('ind-macd').textContent = macdHist !== null && macdHist !== undefined
-    ? `${macdLine?.toFixed(1)} / ${macdHist?.toFixed(1)}` 
+  const rsiVal = ind.rsi14;
+  document.getElementById('ind-rsi').textContent = rsiVal != null ? rsiVal.toFixed(1) : '--';
+
+  const macdLine = ind.macdLine;
+  const macdHist = ind.macdHistogram;
+  document.getElementById('ind-macd').textContent = macdHist != null
+    ? `${macdLine?.toFixed(1)} / ${macdHist?.toFixed(1)}`
     : '--';
 
-  const ema20Val = ind.ema20 !== undefined ? ind.ema20 : ind.Ema20;
-  const ema50Val = ind.ema50 !== undefined ? ind.ema50 : ind.Ema50;
-  const atrVal = ind.atr14 !== undefined ? ind.atr14 : ind.Atr14;
+  document.getElementById('ind-ema20').textContent = ind.ema20 != null ? `₹${ind.ema20.toFixed(1)}` : '--';
+  document.getElementById('ind-ema50').textContent = ind.ema50 != null ? `₹${ind.ema50.toFixed(1)}` : '--';
+  document.getElementById('ind-atr').textContent = ind.atr14 != null ? `₹${ind.atr14.toFixed(1)}` : '--';
 
-  document.getElementById('ind-ema20').textContent = ema20Val ? `₹${ema20Val.toFixed(1)}` : '--';
-  document.getElementById('ind-ema50').textContent = ema50Val ? `₹${ema50Val.toFixed(1)}` : '--';
-  document.getElementById('ind-atr').textContent = atrVal ? `₹${atrVal.toFixed(1)}` : '--';
-
-  const trendStr = ind.overallTrend || ind.OverallTrend || 'Neutral';
+  const trendStr = ind.overallTrend || 'Neutral';
   const trendEl = document.getElementById('ind-trend');
   trendEl.textContent = trendStr;
-  if (trendStr.includes('Advancing') || trendStr.includes('Markup') || trendStr.includes('Bullish')) {
-    trendEl.style.color = 'var(--bullish)';
-  } else if (trendStr.includes('Decline') || trendStr.includes('Bearish') || trendStr.includes('Capitulation')) {
-    trendEl.style.color = 'var(--bearish)';
-  } else {
-    trendEl.style.color = 'var(--accent-amber)';
+  trendEl.style.color = (trendStr.includes('Advancing') || trendStr.includes('Markup'))
+    ? 'var(--bullish)'
+    : (trendStr.includes('Decline') || trendStr.includes('Capitulation'))
+      ? 'var(--bearish)'
+      : 'var(--accent-amber)';
+
+  // Corporate Events list
+  renderCorporateEvents(data.corporateEvents || []);
+
+  try { renderChartData(data); } catch (chartErr) { console.error('Chart rendering error:', chartErr); }
+  try { renderTradeSignal(); } catch (signalErr) { console.error('Signal rendering error:', signalErr); }
+}
+
+function renderCorporateEvents(events) {
+  const container = document.getElementById('corporate-events-list');
+  if (!container) return;
+  if (!events || events.length === 0) {
+    container.innerHTML = '<div class="event-empty">No split or dividend events recorded in this timeframe.</div>';
+    return;
   }
 
-  // 2. Render Candlestick Chart (Called FIRST with safe fallbacks)
-  try {
-    renderChartData(data);
-  } catch (chartErr) {
-    console.error('Chart rendering error:', chartErr);
-  }
-
-  // 3. Render Active Trade Signal
-  try {
-    renderTradeSignal();
-  } catch (signalErr) {
-    console.error('Signal rendering error:', signalErr);
-  }
+  container.innerHTML = events.slice(0, 5).map(ev => {
+    const dt = new Date(ev.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    return `
+      <div class="event-row">
+        <div><strong>${ev.title}</strong><div style="color:var(--text-dim); font-size:0.68rem;">${ev.details || ''}</div></div>
+        <span class="badge-mini">${dt}</span>
+      </div>
+    `;
+  }).join('');
 }
 
 // 4. Render Active Trade Signal Card
@@ -644,113 +719,141 @@ function renderTradeSignal() {
   if (!currentStockData) return;
 
   const isSwing = currentTradingMode === 'swing';
-  // Support both camelCase and PascalCase
-  const signal = isSwing 
-    ? (currentStockData.swingSignal || currentStockData.SwingSignal) 
-    : (currentStockData.positionalSignal || currentStockData.PositionalSignal);
+  const signal = isSwing ? currentStockData.swingSignal : currentStockData.positionalSignal;
+  if (!signal) return;
 
-  if (!signal) {
-    console.warn('Signal object is missing in current stock data');
-    return;
-  }
+  const regimeLabels = {
+    strong_bullish: '🚀 STRONG BULLISH',
+    weak_bullish: '🐂 WEAK BULLISH',
+    sideways: '🦀 SIDEWAYS RANGE',
+    bearish: '🐻 BEARISH DEFENSIVE'
+  };
+  document.getElementById('signal-style-label').textContent = `${regimeLabels[currentMarketRegime] || 'MARKET'} | ${isSwing ? 'SWING (3-15D)' : 'POSITIONAL (3-8W)'}`;
 
-  const regimeIcon = currentMarketRegime === 'sideways' ? '🦀 SIDEWAYS RANGE STRATEGY' : (currentMarketRegime === 'bearish' ? '🐻 BEAR MARKET DEFENSIVE' : '🐂 BULL TREND STRATEGY');
-  document.getElementById('signal-style-label').textContent = `${regimeIcon} | ${isSwing ? 'SWING (3-15D)' : 'POSITIONAL (3-8W)'}`;
-
-  // Verdict Banner
   const banner = document.getElementById('signal-banner');
   const verdictEl = document.getElementById('signal-verdict');
-  const actionText = signal.action || signal.Action || 'HOLD / NEUTRAL';
+  const actionText = signal.action || 'HOLD / NEUTRAL';
   verdictEl.textContent = actionText;
-  const stratName = signal.regimeStrategyApplied || signal.RegimeStrategyApplied || '';
-  const setupName = signal.setupType || signal.SetupType || 'Consolidation';
-  document.getElementById('signal-setup').textContent = stratName ? `${stratName}: ${setupName}` : setupName;
+  document.getElementById('signal-setup').textContent = signal.regimeStrategyApplied
+    ? `${signal.regimeStrategyApplied}: ${signal.setupType || ''}`
+    : (signal.setupType || '');
 
-  // Banner Color Class
   banner.className = 'signal-banner';
-  if (actionText.includes('STRONG BUY')) {
-    banner.classList.add('strong-buy');
-  } else if (actionText.includes('BUY') || actionText.includes('ACCUMULATE')) {
-    banner.classList.add('buy');
-  } else if (actionText.includes('HOLD') || actionText.includes('NEUTRAL')) {
-    banner.classList.add('hold');
-  } else {
-    banner.classList.add('sell');
+  if (actionText.includes('STRONG BUY')) banner.classList.add('strong-buy');
+  else if (actionText.includes('BUY') || actionText.includes('ACCUMULATE')) banner.classList.add('buy');
+  else if (actionText.includes('HOLD') || actionText.includes('NEUTRAL')) banner.classList.add('hold');
+  else banner.classList.add('sell');
+
+  const winProb = signal.winProbabilityPercent || 50;
+  const evVal = signal.expectedValue ?? 0;
+  document.getElementById('win-prob-val').textContent = `${winProb}% Win Est.`;
+  document.getElementById('ev-metric').textContent = `${evVal >= 0 ? '+' : ''}${evVal.toFixed(2)}% EV`;
+  document.getElementById('risk-grade-badge').textContent = `Grade ${signal.riskGrade || 'B'}`;
+  document.getElementById('inst-vol-badge').textContent = signal.institutionalVolumeStatus || 'Normal';
+
+  // 100-Point Trade Quality Score
+  const qs = signal.qualityScore || {};
+  const totalScore = qs.totalScore ?? signal.confidenceScore ?? 50;
+  document.getElementById('qs-total').innerHTML = `${totalScore}<span>/100</span>`;
+  document.getElementById('qs-rating-label').textContent = qs.ratingLabel || 'Moderate setup';
+  document.getElementById('qs-total-bar').style.width = `${totalScore}%`;
+  const breakdownEl = document.getElementById('qs-breakdown');
+  if (breakdownEl && Array.isArray(qs.breakdown)) {
+    breakdownEl.innerHTML = qs.breakdown.map(c => {
+      const pct = c.maxScore > 0 ? Math.round((c.score / c.maxScore) * 100) : 0;
+      return `
+        <div class="qs-comp" title="${c.detail || ''}">
+          <div class="qs-comp-top"><span>${c.name}</span><b>${c.score}/${c.maxScore}</b></div>
+          <div class="qs-comp-bar"><div class="qs-comp-fill" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    }).join('');
   }
 
-  // Win Probability & Expected Value Badges
-  const winProb = signal.winProbabilityPercent || signal.WinProbabilityPercent || 50;
-  const evVal = signal.expectedValue !== undefined ? signal.expectedValue : (signal.ExpectedValue || 0);
-  const riskGrade = signal.riskGrade || signal.RiskGrade || 'B';
-  const instVol = signal.institutionalVolumeStatus || signal.InstitutionalVolumeStatus || 'Normal';
+  // Structural Stop Warning
+  const warnEl = document.getElementById('structural-risk-warning');
+  if (warnEl) {
+    warnEl.hidden = !signal.exceedsMaxRiskLimit;
+    warnEl.textContent = signal.riskWarning || '';
+  }
 
-  document.getElementById('win-prob-val').textContent = `${winProb}%`;
-  document.getElementById('win-prob-bar').style.width = `${winProb}%`;
-  document.getElementById('win-prob-bar').style.backgroundColor = winProb >= 70 ? 'var(--bullish)' : (winProb >= 55 ? 'var(--accent)' : 'var(--bearish)');
+  // Entry-Zone & No-Chase Matrix
+  const ez = signal.entryZone || {};
+  document.getElementById('ez-ideal').textContent = `₹${Number(ez.idealEntry ?? signal.suggestedEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+  document.getElementById('ez-range').textContent = `₹${Number(ez.acceptableRangeMin ?? 0).toFixed(1)}–₹${Number(ez.acceptableRangeMax ?? 0).toFixed(1)}`;
+  document.getElementById('ez-breakout').textContent = `₹${Number(ez.breakoutEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+  document.getElementById('ez-pullback').textContent = `₹${Number(ez.pullbackEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+  document.getElementById('ez-nochase').textContent = `₹${Number(ez.noChasePrice ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}${ez.isExtendedAboveNoChase ? ' (EXTENDED!)' : ''}`;
+  const ezStatusBadge = document.getElementById('ez-status-badge');
+  if (ezStatusBadge) {
+    ezStatusBadge.textContent = ez.entryStatus || 'In Zone';
+    ezStatusBadge.style.color = ez.isExtendedAboveNoChase ? '#f87171' : '#38bdf8';
+  }
 
-  document.getElementById('ev-metric').textContent = `${evVal >= 0 ? '+' : ''}${evVal.toFixed(2)}% EV`;
-  document.getElementById('risk-grade-badge').textContent = `Grade ${riskGrade}`;
-  document.getElementById('inst-vol-badge').textContent = instVol;
-
-  // Target Levels
-  const entryVal = signal.suggestedEntry || signal.SuggestedEntry || 0;
-  const slVal = signal.stopLoss || signal.StopLoss || 0;
-  const slPct = signal.stopLossPercent || signal.StopLossPercent || 0;
-  const t1Val = signal.target1 || signal.Target1 || 0;
-  const t1Pct = signal.target1Percent || signal.Target1Percent || 0;
-  const t2Val = signal.target2 || signal.Target2 || 0;
-  const t2Pct = signal.target2Percent || signal.Target2Percent || 0;
-  const rrr = signal.riskRewardRatio || signal.RiskRewardRatio || 1.5;
-
-  document.getElementById('plan-entry').textContent = `₹ ${entryVal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
-  document.getElementById('plan-entry-range').textContent = `Zone: ${signal.entryZoneText || signal.EntryZoneText || 'Market / Limit'}`;
+  // Stop Loss & Targets
+  const slVal = signal.stopLoss || 0;
+  const slPct = signal.stopLossPercent || 0;
+  const t1Val = signal.target1 || 0;
+  const t1Pct = signal.target1Percent || 0;
+  const t2Val = signal.target2 || 0;
+  const t2Pct = signal.target2Percent || 0;
+  const rrr = signal.riskRewardRatio || 1.5;
 
   document.getElementById('plan-sl').textContent = `₹ ${slVal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
-  document.getElementById('plan-sl-pct').textContent = `-${slPct.toFixed(2)}% Risk`;
-
+  document.getElementById('plan-sl-pct').textContent = `-${slPct.toFixed(2)}% Structural Risk`;
   document.getElementById('plan-t1').textContent = `₹ ${t1Val.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
   document.getElementById('plan-t1-pct').textContent = `+${t1Pct.toFixed(2)}% Upside`;
-
   document.getElementById('plan-t2').textContent = `₹ ${t2Val.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
   document.getElementById('plan-t2-pct').textContent = `+${t2Pct.toFixed(2)}% Upside`;
-
   document.getElementById('plan-rrr').textContent = `1 : ${rrr.toFixed(1)}`;
+
+  // Multi-Timeframe Confirmation
+  const mtf = signal.multiTimeframe;
+  const mtfBadge = document.getElementById('mtf-overall-badge');
+  const mtfList = document.getElementById('mtf-list');
+  if (mtf && mtfList) {
+    if (mtfBadge) mtfBadge.textContent = `${mtf.overallAlignment} (${mtf.alignedCount}/${mtf.totalCount})`;
+    mtfList.innerHTML = (mtf.timeframes || []).map(tf => {
+      const cls = tf.trend === 'Bullish' ? 'mtf-trend-bull' : tf.trend === 'Bearish' ? 'mtf-trend-bear' : 'mtf-trend-side';
+      return `
+        <div class="mtf-row">
+          <div><b>${tf.timeframe}</b> <span style="color:var(--text-dim);">(${tf.role})</span><div style="font-size:0.68rem; color:var(--text-dim);">${tf.summary}</div></div>
+          <span class="${cls}">${tf.isAligned ? '✓' : '•'} ${tf.trend}</span>
+        </div>
+      `;
+    }).join('');
+  }
 
   // Checklist
   const checklistContainer = document.getElementById('checklist-items');
   checklistContainer.innerHTML = '';
-  const checklist = signal.checklist || signal.Checklist || {};
-  for (const [key, passed] of Object.entries(checklist)) {
+  for (const [key, passed] of Object.entries(signal.checklist || {})) {
     const item = document.createElement('div');
     item.className = 'check-item';
-    item.innerHTML = `
-      <span class="check-icon ${passed ? 'pass' : 'fail'}">${passed ? '✓' : '✗'}</span>
-      <span style="color:${passed ? '#f1f5f9' : '#94a3b8'}">${key}</span>
-    `;
+    item.innerHTML = `<span class="check-icon ${passed ? 'pass' : 'fail'}">${passed ? '✓' : '✗'}</span><span style="color:${passed ? '#f1f5f9' : '#94a3b8'}">${key}</span>`;
     checklistContainer.appendChild(item);
   }
 
   // Rationales
   const rationaleContainer = document.getElementById('rationale-items');
   rationaleContainer.innerHTML = '';
-  const rationales = signal.rationales || signal.Rationales || [];
-  rationales.forEach(r => {
+  (signal.rationales || []).forEach(r => {
     const li = document.createElement('li');
     li.textContent = r;
     rationaleContainer.appendChild(li);
   });
 
-  // Advice & Position Sizing
-  const trailingRule = signal.trailingStopGuideline || signal.TrailingStopGuideline || '';
-  const executionAdvice = signal.executionAdvice || signal.ExecutionAdvice || '';
-  const posSizing = signal.positionSizingGuideline || signal.PositionSizingGuideline || '';
-
+  // Trailing rules
   document.getElementById('trailing-rule-text').innerHTML = `
-    <div><b>Exit Management:</b> ${trailingRule} ${executionAdvice}</div>
-    <div style="margin-top:0.3rem; color:#fcd34d;"><b>Firm Position Sizing:</b> ${posSizing}</div>
+    <div><b>Exit Management:</b> ${signal.trailingStopGuideline || ''} ${signal.executionAdvice || ''}</div>
+    <div style="margin-top:0.3rem; color:#fcd34d;"><b>Guideline:</b> ${signal.positionSizingGuideline || ''}</div>
   `;
 
-  // Update Price Lines on Chart
+  // Update Position Sizing & 5-Question Decision Summary
+  if (typeof updatePositionSizingForCurrentSignal === 'function') {
+    updatePositionSizingForCurrentSignal();
+  }
+
   updateChartPriceLines(signal);
 }
 
@@ -759,10 +862,9 @@ function renderChartData(data) {
   const container = document.getElementById('candlestick-chart-container');
   if (!container) return;
 
-  const rawQuotes = data.quotes || data.Quotes || [];
+  const rawQuotes = data.quotes || [];
   if (rawQuotes.length === 0) return;
 
-  // Deduplicate and sort quotes strictly ascending by date
   const seenDates = new Set();
   const cleanQuotes = [];
 
@@ -773,7 +875,7 @@ function renderChartData(data) {
     seenDates.add(dateStr);
 
     cleanQuotes.push({
-      dateStr: dateStr,
+      dateStr,
       timeVal: new Date(q.date).getTime(),
       open: parseFloat(q.open || q.close),
       high: parseFloat(q.high || q.close),
@@ -785,45 +887,24 @@ function renderChartData(data) {
 
   cleanQuotes.sort((a, b) => a.timeVal - b.timeVal);
 
-  // If LightweightCharts is loaded, use it
   if (typeof LightweightCharts !== 'undefined' && chart && candleSeries) {
     const candleData = [];
     const volumeData = [];
     const closes = [];
 
     cleanQuotes.forEach(q => {
-      candleData.push({
-        time: q.dateStr,
-        open: q.open,
-        high: q.high,
-        low: q.low,
-        close: q.close
-      });
-
+      candleData.push({ time: q.dateStr, open: q.open, high: q.high, low: q.low, close: q.close });
       const isUp = q.close >= q.open;
-      volumeData.push({
-        time: q.dateStr,
-        value: q.volume,
-        color: isUp ? 'rgba(16, 185, 129, 0.45)' : 'rgba(239, 68, 68, 0.45)'
-      });
-
+      volumeData.push({ time: q.dateStr, value: q.volume, color: isUp ? 'rgba(16, 185, 129, 0.45)' : 'rgba(239, 68, 68, 0.45)' });
       closes.push({ time: q.dateStr, close: q.close });
     });
 
     try {
       candleSeries.setData(candleData);
       volumeSeries.setData(volumeData);
-
-      if (ema20Series) {
-        ema20Series.setData(computeEmaSeries(closes, 20));
-      }
-      if (ema50Series) {
-        ema50Series.setData(computeEmaSeries(closes, 50));
-      }
-      if (ema200Series) {
-        ema200Series.setData(computeEmaSeries(closes, 200));
-      }
-
+      if (ema20Series) ema20Series.setData(computeEmaSeries(closes, 20));
+      if (ema50Series) ema50Series.setData(computeEmaSeries(closes, 50));
+      if (ema200Series) ema200Series.setData(computeEmaSeries(closes, 200));
       chart.timeScale().fitContent();
       return;
     } catch (e) {
@@ -831,11 +912,9 @@ function renderChartData(data) {
     }
   }
 
-  // Fallback: Render high-performance HTML5 Canvas Candlestick Chart
   renderCanvasChart(container, cleanQuotes);
 }
 
-// Canvas Fallback Candlestick Engine
 function renderCanvasChart(container, quotes) {
   container.innerHTML = '';
   const canvas = document.createElement('canvas');
@@ -846,24 +925,18 @@ function renderCanvasChart(container, quotes) {
   const ctx = canvas.getContext('2d');
   const w = canvas.width;
   const h = canvas.height;
-
-  // Background
   ctx.fillStyle = '#121721';
   ctx.fillRect(0, 0, w, h);
-
   if (quotes.length < 2) return;
 
   const minPrice = Math.min(...quotes.map(q => q.low)) * 0.98;
   const maxPrice = Math.max(...quotes.map(q => q.high)) * 1.02;
   const priceRange = maxPrice - minPrice;
-
   const chartBottom = h - 60;
   const chartTop = 30;
   const chartHeight = chartBottom - chartTop;
-
   const barWidth = Math.max(3, (w - 80) / quotes.length);
 
-  // Draw Grid lines
   ctx.strokeStyle = 'rgba(36, 47, 64, 0.5)';
   ctx.lineWidth = 1;
   for (let i = 1; i <= 5; i++) {
@@ -879,27 +952,20 @@ function renderCanvasChart(container, quotes) {
     ctx.fillText(`₹${priceLabel}`, w - 65, y - 4);
   }
 
-  // Draw Candlesticks
   quotes.forEach((q, idx) => {
     const x = 50 + idx * barWidth;
     const yOpen = chartTop + chartHeight * (1 - (q.open - minPrice) / priceRange);
     const yClose = chartTop + chartHeight * (1 - (q.close - minPrice) / priceRange);
     const yHigh = chartTop + chartHeight * (1 - (q.high - minPrice) / priceRange);
     const yLow = chartTop + chartHeight * (1 - (q.low - minPrice) / priceRange);
-
     const isBull = q.close >= q.open;
     ctx.strokeStyle = isBull ? '#10b981' : '#ef4444';
     ctx.fillStyle = isBull ? '#10b981' : '#ef4444';
-
-    // Wick
     ctx.beginPath();
     ctx.moveTo(x + barWidth / 2, yHigh);
     ctx.lineTo(x + barWidth / 2, yLow);
     ctx.stroke();
-
-    // Body
-    const candleH = Math.max(2, Math.abs(yClose - yOpen));
-    ctx.fillRect(x + 1, Math.min(yOpen, yClose), barWidth - 2, candleH);
+    ctx.fillRect(x + 1, Math.min(yOpen, yClose), barWidth - 2, Math.max(2, Math.abs(yClose - yOpen)));
   });
 }
 
@@ -907,9 +973,7 @@ function computeEmaSeries(closes, period) {
   if (closes.length < period) return [];
   const k = 2 / (period + 1);
   let ema = 0;
-  for (let i = 0; i < period; i++) {
-    ema += closes[i].close;
-  }
+  for (let i = 0; i < period; i++) ema += closes[i].close;
   ema /= period;
 
   const result = [{ time: closes[period - 1].time, value: parseFloat(ema.toFixed(2)) }];
@@ -920,68 +984,37 @@ function computeEmaSeries(closes, period) {
   return result;
 }
 
-// 6. Horizontal Price Lines (Entry, SL, Targets)
 function updateChartPriceLines(signal) {
   if (!candleSeries) return;
 
   priceLines.forEach(line => {
-    try {
-      candleSeries.removePriceLine(line);
-    } catch (e) {}
+    try { candleSeries.removePriceLine(line); } catch (e) {}
   });
   priceLines = [];
 
-  const entry = signal.suggestedEntry || signal.SuggestedEntry || 0;
-  const sl = signal.stopLoss || signal.StopLoss || 0;
-  const t1 = signal.target1 || signal.Target1 || 0;
-  const t2 = signal.target2 || signal.Target2 || 0;
+  const entry = signal.suggestedEntry || 0;
+  const noChase = signal.entryZone?.noChasePrice || 0;
+  const sl = signal.stopLoss || 0;
+  const t1 = signal.target1 || 0;
+  const t2 = signal.target2 || 0;
 
   if (entry > 0) {
-    priceLines.push(candleSeries.createPriceLine({
-      price: entry,
-      color: '#3b82f6',
-      lineWidth: 2,
-      lineStyle: LightweightCharts.LineStyle.Dotted,
-      axisLabelVisible: true,
-      title: 'ENTRY'
-    }));
+    priceLines.push(candleSeries.createPriceLine({ price: entry, color: '#3b82f6', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true, title: 'IDEAL ENTRY' }));
   }
-
+  if (noChase > 0 && noChase !== entry) {
+    priceLines.push(candleSeries.createPriceLine({ price: noChase, color: '#38bdf8', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.SparseDotted, axisLabelVisible: true, title: 'NO CHASE' }));
+  }
   if (sl > 0) {
-    priceLines.push(candleSeries.createPriceLine({
-      price: sl,
-      color: '#ef4444',
-      lineWidth: 2,
-      lineStyle: LightweightCharts.LineStyle.Dashed,
-      axisLabelVisible: true,
-      title: 'STOP LOSS'
-    }));
+    priceLines.push(candleSeries.createPriceLine({ price: sl, color: '#ef4444', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: 'STOP LOSS' }));
   }
-
   if (t1 > 0) {
-    priceLines.push(candleSeries.createPriceLine({
-      price: t1,
-      color: '#10b981',
-      lineWidth: 2,
-      lineStyle: LightweightCharts.LineStyle.Solid,
-      axisLabelVisible: true,
-      title: 'TARGET 1'
-    }));
+    priceLines.push(candleSeries.createPriceLine({ price: t1, color: '#10b981', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Solid, axisLabelVisible: true, title: 'TARGET 1' }));
   }
-
   if (t2 > 0) {
-    priceLines.push(candleSeries.createPriceLine({
-      price: t2,
-      color: '#f59e0b',
-      lineWidth: 1.5,
-      lineStyle: LightweightCharts.LineStyle.Solid,
-      axisLabelVisible: true,
-      title: 'TARGET 2'
-    }));
+    priceLines.push(candleSeries.createPriceLine({ price: t2, color: '#f59e0b', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid, axisLabelVisible: true, title: 'TARGET 2' }));
   }
 }
 
-// 7. Trading Mode Switcher
 function switchTradingMode(mode) {
   currentTradingMode = mode;
   document.getElementById('btn-mode-swing').classList.toggle('active', mode === 'swing');
@@ -1020,6 +1053,8 @@ async function loadWatchlist() {
 
     if (status.isScanning) {
       scannerPollTimer = setTimeout(() => loadWatchlist(), 2500);
+    } else {
+      loadMarketRegime(); // Update breadth & sector leaders once scan completes
     }
   } catch (err) {
     if (requestId === watchlistRequestId) {
@@ -1040,22 +1075,20 @@ function renderScannerTable(items) {
   }
 
   tbody.innerHTML = items.map(s => {
-    const price = s.price || s.Price || 0;
-    const chgPct = s.changePercent || s.ChangePercent || 0;
+    const price = s.price || 0;
+    const chgPct = s.changePercent || 0;
     const isPos = chgPct >= 0;
     const volRatio = getScannerVolumeRatio(s);
     const volSurge = volRatio >= 1.35;
-    const isAnalyzed = typeof s.isAnalyzed === 'boolean'
-      ? s.isAnalyzed
-      : (typeof s.IsAnalyzed === 'boolean' ? s.IsAnalyzed : true);
-    const swingAction = isAnalyzed ? (s.swingAction || s.SwingAction || 'HOLD') : (scannerIsComplete ? 'UNAVAILABLE' : 'SCANNING');
-    const posAction = isAnalyzed ? (s.positionalAction || s.PositionalAction || 'HOLD') : (scannerIsComplete ? 'UNAVAILABLE' : 'SCANNING');
+    const isAnalyzed = typeof s.isAnalyzed === 'boolean' ? s.isAnalyzed : true;
+    const swingAction = isAnalyzed ? (s.swingAction || 'HOLD') : (scannerIsComplete ? 'UNAVAILABLE' : 'SCANNING');
+    const posAction = isAnalyzed ? (s.positionalAction || 'HOLD') : (scannerIsComplete ? 'UNAVAILABLE' : 'SCANNING');
     const swingBadgeClass = getBadgeClass(swingAction);
     const posBadgeClass = getBadgeClass(posAction);
-    const rsi = s.rsi || s.Rsi || 50;
-    const winProb = s.winProbability || s.WinProbability || 50;
-    const riskGrade = s.riskGrade || s.RiskGrade || 'B';
-    const category = s.category || s.Category || 'EQUITY';
+    const rsi = s.rsi || 50;
+    const qScore = s.tradeQualityScore || 0;
+    const qLabel = s.qualityLabel || '';
+    const category = s.category || 'EQUITY';
 
     return `
       <tr onclick="loadStock('${s.symbol}')">
@@ -1065,31 +1098,21 @@ function renderScannerTable(items) {
         </td>
         <td><span style="color:#94a3b8; font-size:0.75rem;">${s.sector}</span></td>
         <td style="font-weight:700;">${isAnalyzed ? `₹${price.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '--'}</td>
-        <td style="font-weight:700; color:${isPos ? 'var(--bullish)' : 'var(--bearish)'};">
-          ${isAnalyzed ? `${isPos ? '+' : ''}${chgPct.toFixed(2)}%` : '--'}
-        </td>
+        <td style="font-weight:700; color:${isPos ? 'var(--bullish)' : 'var(--bearish)'};">${isAnalyzed ? `${isPos ? '+' : ''}${chgPct.toFixed(2)}%` : '--'}</td>
         <td>
-          <span style="font-weight:700; color:${volSurge ? 'var(--bullish)' : 'inherit'};">
-            ${isAnalyzed ? `${volRatio.toFixed(1)}x` : '--'}
-          </span>
+          <span style="font-weight:700; color:${volSurge ? 'var(--bullish)' : 'inherit'};">${isAnalyzed ? `${volRatio.toFixed(1)}x` : '--'}</span>
           ${isAnalyzed && volSurge ? '<span style="font-size:0.68rem; margin-left:3px;">🔥</span>' : ''}
         </td>
-        <td style="font-weight:600; color:${rsi >= 68 ? 'var(--accent-amber)' : rsi <= 36 ? '#38bdf8' : 'inherit'};">
-          ${isAnalyzed ? rsi.toFixed(1) : '--'}
-        </td>
+        <td style="font-weight:600; color:${rsi >= 68 ? 'var(--accent-amber)' : rsi <= 36 ? '#38bdf8' : 'inherit'};">${isAnalyzed ? rsi.toFixed(1) : '--'}</td>
         <td>
-          <div style="font-weight:700; color:${winProb >= 70 ? 'var(--bullish)' : (winProb >= 50 ? '#38bdf8' : 'var(--bearish)')};">
-            ${isAnalyzed ? `${winProb}%` : '--'}
-          </div>
-          <div style="font-size:0.65rem; color:#64748b;">${isAnalyzed ? riskGrade : ''}</div>
+          <div style="font-weight:800; color:${qScore >= 75 ? 'var(--bullish)' : (qScore >= 60 ? '#38bdf8' : 'var(--bearish)')};">${isAnalyzed ? `${qScore}/100` : '--'}</div>
+          <div style="font-size:0.65rem; color:#64748b;">${isAnalyzed ? qLabel : ''}</div>
         </td>
         <td><span class="tbl-badge ${swingBadgeClass}">${swingAction}</span></td>
         <td><span class="tbl-badge ${posBadgeClass}">${posAction}</span></td>
         <td style="color:var(--bullish); font-weight:700;">${isAnalyzed ? `₹${(s.target1 || 0).toFixed(1)}` : '--'}</td>
         <td style="color:var(--bearish); font-weight:600;">${isAnalyzed ? `₹${(s.stopLoss || 0).toFixed(1)}` : '--'}</td>
-        <td>
-          <button class="btn-table-action" onclick="event.stopPropagation(); loadStock('${s.symbol}')">Analyze</button>
-        </td>
+        <td><button class="btn-table-action" onclick="event.stopPropagation(); loadStock('${s.symbol}')">Analyze</button></td>
       </tr>
     `;
   }).join('');
@@ -1100,7 +1123,7 @@ function getBadgeClass(action) {
   if (action.includes('STRONG BUY')) return 'strong-buy';
   if (action.includes('BUY')) return 'buy';
   if (action.includes('ACCUMULATE')) return 'accumulate';
-  if (action.includes('SELL') || action.includes('AVOID')) return 'sell';
+  if (action.includes('SELL') || action.includes('AVOID') || action.includes('CASH')) return 'sell';
   return 'hold';
 }
 
@@ -1116,15 +1139,17 @@ function applyScannerFilter() {
   let filtered = [...(watchlistData || [])];
 
   if (activeCategoryFilter === 'nifty50') {
-    filtered = filtered.filter(s => (s.category || s.Category) === 'NIFTY 50');
+    filtered = filtered.filter(s => s.category === 'NIFTY 50');
   } else if (activeCategoryFilter === 'midcap') {
-    filtered = filtered.filter(s => (s.category || s.Category) === 'MID CAP');
+    filtered = filtered.filter(s => s.category === 'MID CAP');
   } else if (activeCategoryFilter === 'penny') {
-    filtered = filtered.filter(s => (s.category || s.Category) === 'PENNY / SMALL');
+    filtered = filtered.filter(s => s.category === 'PENNY / SMALL');
+  } else if (activeCategoryFilter === 'quality75') {
+    filtered = filtered.filter(s => (s.tradeQualityScore || 0) >= 75);
   } else if (activeCategoryFilter === 'highprob') {
-    filtered = filtered.filter(s => (s.winProbability || s.WinProbability || 0) >= 68);
+    filtered = filtered.filter(s => (s.winProbability || 0) >= 68);
   } else if (activeCategoryFilter === 'volume') {
-    filtered = filtered.filter(s => (s.volumeRatio || s.VolumeRatio || 0) >= 1.3);
+    filtered = filtered.filter(s => (s.volumeRatio || 0) >= 1.3);
   }
 
   filtered = filtered.filter(stock =>
@@ -1135,13 +1160,12 @@ function applyScannerFilter() {
   if (scannerVolumeSortDirection !== 'none') {
     const direction = scannerVolumeSortDirection === 'asc' ? 1 : -1;
     filtered.sort((left, right) => {
-      const leftAnalyzed = typeof left.isAnalyzed === 'boolean' ? left.isAnalyzed : (left.IsAnalyzed !== false);
-      const rightAnalyzed = typeof right.isAnalyzed === 'boolean' ? right.isAnalyzed : (right.IsAnalyzed !== false);
+      const leftAnalyzed = typeof left.isAnalyzed === 'boolean' ? left.isAnalyzed : true;
+      const rightAnalyzed = typeof right.isAnalyzed === 'boolean' ? right.isAnalyzed : true;
       if (leftAnalyzed !== rightAnalyzed) return leftAnalyzed ? -1 : 1;
-
       const ratioDifference = getScannerVolumeRatio(left) - getScannerVolumeRatio(right);
       if (ratioDifference !== 0) return ratioDifference * direction;
-      return String(left.symbol || left.Symbol || '').localeCompare(String(right.symbol || right.Symbol || ''));
+      return String(left.symbol || '').localeCompare(String(right.symbol || ''));
     });
   }
 
@@ -1171,12 +1195,10 @@ function toggleVolumeMultiplierSort() {
 }
 
 function getScannerSignalCategory(stock, key) {
-  const isAnalyzed = typeof stock.isAnalyzed === 'boolean'
-    ? stock.isAnalyzed
-    : (typeof stock.IsAnalyzed === 'boolean' ? stock.IsAnalyzed : true);
+  const isAnalyzed = typeof stock.isAnalyzed === 'boolean' ? stock.isAnalyzed : true;
   if (!isAnalyzed) return scannerIsComplete ? 'unavailable' : 'scanning';
 
-  const action = String(stock[key] || stock[key.charAt(0).toUpperCase() + key.slice(1)] || '').toUpperCase();
+  const action = String(stock[key] || '').toUpperCase();
   if (action.includes('STRONG BUY')) return 'strong-buy';
   if (action.includes('BUY')) return 'buy';
   if (action.includes('ACCUMULATE')) return 'accumulate';
@@ -1187,7 +1209,6 @@ function getScannerSignalCategory(stock, key) {
 function setScannerSignalFilter(key, value) {
   const validFilters = ['all', 'strong-buy', 'buy', 'accumulate', 'hold', 'sell', 'scanning', 'unavailable'];
   if (!Object.prototype.hasOwnProperty.call(scannerSignalFilters, key) || !validFilters.includes(value)) return;
-
   scannerSignalFilters[key] = value;
   scannerPage = 1;
   applyScannerFilter();
@@ -1211,7 +1232,6 @@ function updateScannerPagination(totalItems) {
 function setScannerPageSize(value) {
   const pageSize = Number(value);
   if (![10, 25, 50, 100].includes(pageSize)) return;
-
   scannerPageSize = pageSize;
   scannerPage = 1;
   applyScannerFilter();
@@ -1225,11 +1245,10 @@ function changeScannerPage(offset) {
 function highlightQuickPill(symbol) {
   const clean = symbol.replace('.NS', '').replace('.BO', '');
   document.querySelectorAll('.quick-pill').forEach(pill => {
-    pill.classList.toggle('active', pill.textContent.trim().toUpperCase() === clean.toUpperCase());
+    pill.classList.toggle('active', pill.textContent.trim().toUpperCase().includes(clean.toUpperCase()));
   });
 }
 
-// 9. Market Status
 async function loadMarketStatus() {
   try {
     const res = await fetch('/api/market-status');

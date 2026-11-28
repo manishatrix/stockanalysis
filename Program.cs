@@ -1,15 +1,19 @@
+using IndianStockAnalyzer.Models;
 using IndianStockAnalyzer.Services;
 using Microsoft.AspNetCore.Mvc;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Register HTTP Client & Analysis Services
-builder.Services.AddHttpClient<IStockDataService, StockDataService>(client =>
+// Register Market Data Adapter, Analysis, Risk Sizing & Backtesting Services
+builder.Services.AddHttpClient("MarketData", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(15);
 });
+builder.Services.AddSingleton<IMarketDataProvider, YahooFinanceMarketDataProvider>();
 builder.Services.AddSingleton<ITechnicalAnalysisService, TechnicalAnalysisService>();
+builder.Services.AddSingleton<IPositionSizingService, PositionSizingService>();
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
+builder.Services.AddSingleton<IBacktestService, BacktestService>();
 
 // Enable CORS for flexibility
 builder.Services.AddCors(options =>
@@ -29,11 +33,17 @@ app.UseStaticFiles();
 // REST API Endpoints
 
 // 1. Analyze specific stock
-app.MapGet("/api/stocks/{symbol}", async (string symbol, [FromQuery] string? range, [FromQuery] string? regime, [FromQuery] bool? refreshFromSource, IStockDataService stockService, CancellationToken ct) =>
+app.MapGet("/api/stocks/{symbol}", async (
+    string symbol,
+    [FromQuery] string? range,
+    [FromQuery] string? regime,
+    [FromQuery] bool? refreshFromSource,
+    IStockDataService stockService,
+    CancellationToken ct) =>
 {
     try
     {
-        var result = await stockService.GetStockAnalysisAsync(symbol, range ?? "1y", regime ?? "auto", ct, refreshFromSource ?? false);
+        var result = await stockService.GetStockAnalysisAsync(symbol, range ?? "1y", regime ?? "auto", ct, refreshFromSource ?? false, includeExtendedData: true);
         return Results.Ok(result);
     }
     catch (Exception ex)
@@ -58,10 +68,10 @@ app.MapGet("/api/watchlist", async ([FromQuery] string? regime, IStockDataServic
 
 app.MapGet("/api/watchlist/status", ([FromQuery] string? regime, IStockDataService stockService) =>
 {
-    return Results.Ok(stockService.GetWatchlistScanStatus(regime ?? "bullish"));
+    return Results.Ok(stockService.GetWatchlistScanStatus(regime ?? "strong_bullish"));
 });
 
-// 2.5 Auto Market Regime Engine (NIFTY 50 Analysis)
+// 2.5 Auto Market Regime Engine (NIFTY 50, India VIX, Nifty 500 Breadth, A/D Ratio, Top Sectors)
 app.MapGet("/api/market-regime", async (IStockDataService stockService, CancellationToken ct) =>
 {
     try
@@ -75,6 +85,41 @@ app.MapGet("/api/market-regime", async (IStockDataService stockService, Cancella
     }
 });
 
+// 2.6 Sector Strength Ranking
+app.MapGet("/api/sectors", async ([FromQuery] string? regime, IStockDataService stockService, CancellationToken ct) =>
+{
+    try
+    {
+        var sectors = await stockService.GetSectorStrengthAsync(regime ?? "auto", ct);
+        return Results.Ok(sectors);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to compute sector strength");
+    }
+});
+
+// 2.7 Position Sizing & Risk Calculator
+app.MapPost("/api/position-size", ([FromBody] PositionSizingRequest request, IPositionSizingService sizingService) =>
+{
+    var result = sizingService.Calculate(request);
+    return Results.Ok(result);
+});
+
+// 2.8 Historical Backtesting Engine
+app.MapPost("/api/backtest", async ([FromBody] BacktestRequest request, IBacktestService backtestService, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await backtestService.RunBacktestAsync(request, ct);
+        return Results.Ok(result);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to execute historical backtest");
+    }
+});
+
 // 3. Search / Autocomplete
 app.MapGet("/api/search", (string? q, IStockDataService stockService) =>
 {
@@ -85,9 +130,8 @@ app.MapGet("/api/search", (string? q, IStockDataService stockService) =>
 // 4. Indian Market Status
 app.MapGet("/api/market-status", () =>
 {
-    var istZone = TimeZoneInfo.FindSystemTimeZoneById("India Standard Time");
-    var nowIst = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, istZone);
-    
+    var nowIst = YahooFinanceMarketDataProvider.GetIstNow();
+
     // NSE trading hours: Mon-Fri 09:15 to 15:30 IST
     bool isWeekday = nowIst.DayOfWeek >= DayOfWeek.Monday && nowIst.DayOfWeek <= DayOfWeek.Friday;
     var marketOpen = new TimeSpan(9, 15, 0);

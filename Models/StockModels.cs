@@ -1,5 +1,3 @@
-using System.Text.Json.Serialization;
-
 namespace IndianStockAnalyzer.Models;
 
 public class StockQuote
@@ -10,6 +8,7 @@ public class StockQuote
     public decimal Low { get; set; }
     public decimal Close { get; set; }
     public long Volume { get; set; }
+    public decimal? AdjustedClose { get; set; }
 }
 
 public class TechnicalIndicators
@@ -33,6 +32,85 @@ public class TechnicalIndicators
     public bool MinerviniTrendPassed { get; set; }
     public decimal DistanceFrom52WHighPct { get; set; }
     public decimal DistanceFrom52WLowPct { get; set; }
+    public bool BreakoutVolumeConfirmed { get; set; }
+}
+
+public class ScoreComponent
+{
+    public string Name { get; set; } = string.Empty;
+    public int Score { get; set; }
+    public int MaxScore { get; set; }
+    public string Detail { get; set; } = string.Empty;
+}
+
+public class TradeQualityScore
+{
+    public int TotalScore { get; set; } // 0 - 100
+    public string RatingLabel { get; set; } = "Moderate setup"; // Excellent setup, Strong setup, Moderate setup, Weak setup, Avoid
+    public string Disclaimer { get; set; } = "Proposed heuristic weights calibrated via historical backtesting; not guaranteed probabilities.";
+    public int TrendStrength { get; set; }       // max 25
+    public int MomentumStrength { get; set; }    // max 20
+    public int VolumeConfirmation { get; set; }  // max 15
+    public int PriceActionAndSupport { get; set; } // max 15
+    public int RiskRewardQuality { get; set; }   // max 15
+    public int MarketRegimeAlignment { get; set; } // max 10
+    public List<ScoreComponent> Breakdown { get; set; } = new();
+}
+
+public class EntryZone
+{
+    public decimal IdealEntry { get; set; }
+    public decimal AcceptableRangeMin { get; set; }
+    public decimal AcceptableRangeMax { get; set; }
+    public decimal BreakoutEntry { get; set; }
+    public decimal PullbackEntry { get; set; }
+    public decimal NoChasePrice { get; set; }
+    public bool IsExtendedAboveNoChase { get; set; }
+    public string EntryStatus { get; set; } = "In Buy Zone"; // In Buy Zone, Pullback Opportunity, Breakout Trigger, Extended - Do Not Chase
+}
+
+public class TimeframeAlignment
+{
+    public string Timeframe { get; set; } = string.Empty; // 4-Hour, Daily, Weekly, Monthly
+    public string Role { get; set; } = string.Empty;      // Entry Structure, Primary Trend, Broader Context, etc.
+    public string Trend { get; set; } = "Neutral";        // Bullish, Bearish, Sideways, Neutral
+    public decimal? Rsi { get; set; }
+    public bool IsAligned { get; set; }
+    public string Summary { get; set; } = string.Empty;
+}
+
+public class MultiTimeframeConfirmation
+{
+    public string Strategy { get; set; } = "Swing";
+    public string OverallAlignment { get; set; } = "Mixed"; // Aligned Bullish, Partially Aligned, Conflicting
+    public int AlignedCount { get; set; }
+    public int TotalCount { get; set; }
+    public List<TimeframeAlignment> Timeframes { get; set; } = new();
+}
+
+public class DataQualityInfo
+{
+    public string ProviderName { get; set; } = "Yahoo Finance (NSE)";
+    public string FreshnessStatus { get; set; } = "EndOfDay"; // Live, Delayed, EndOfDay, SyntheticFallback
+    public bool IsLiveQuote { get; set; }
+    public bool IsCached { get; set; }
+    public DateTime? QuoteTimestampUtc { get; set; }
+    public DateTime? LastBarDate { get; set; }
+    public int CandleCount { get; set; }
+    public bool HasMissingCandles { get; set; }
+    public bool CorporateActionsAdjusted { get; set; }
+    public int DetectedSplitsCount { get; set; }
+    public int DetectedDividendsCount { get; set; }
+    public List<string> Warnings { get; set; } = new();
+}
+
+public class CorporateEventInfo
+{
+    public string EventType { get; set; } = string.Empty; // Split, Dividend, Earnings, Corporate Action
+    public string Title { get; set; } = string.Empty;
+    public DateTime Date { get; set; }
+    public bool IsUpcoming { get; set; }
+    public string Details { get; set; } = string.Empty;
 }
 
 public class TradeSignal
@@ -41,8 +119,12 @@ public class TradeSignal
     public string TradingStyle { get; set; } = "Swing Trading"; // Swing Trading vs Positional Trading
     public decimal SuggestedEntry { get; set; }
     public string EntryZoneText { get; set; } = string.Empty;
+    public EntryZone EntryZone { get; set; } = new();
     public decimal StopLoss { get; set; }
     public decimal StopLossPercent { get; set; }
+    public decimal StructuralStopLoss { get; set; }
+    public bool ExceedsMaxRiskLimit { get; set; }
+    public string RiskWarning { get; set; } = string.Empty;
     public decimal Target1 { get; set; }
     public decimal Target1Percent { get; set; }
     public decimal Target2 { get; set; }
@@ -50,6 +132,7 @@ public class TradeSignal
     public decimal RiskRewardRatio { get; set; }
     public string SetupType { get; set; } = string.Empty;
     public int ConfidenceScore { get; set; }
+    public TradeQualityScore QualityScore { get; set; } = new();
     public int WinProbabilityPercent { get; set; }
     public decimal ExpectedValue { get; set; }
     public string RiskGrade { get; set; } = "B"; // A+, A, B, C (Avoid)
@@ -57,12 +140,13 @@ public class TradeSignal
     public bool MinerviniTrendPassed { get; set; }
     public List<string> Rationales { get; set; } = new();
     public Dictionary<string, bool> Checklist { get; set; } = new();
-    public string MarketRegime { get; set; } = "Bullish"; // Bullish, Sideways, Bearish
+    public string MarketRegime { get; set; } = "strong_bullish"; // strong_bullish, weak_bullish, sideways, bearish
     public string RegimeStrategyApplied { get; set; } = "Trend Momentum";
     public string TrailingStopGuideline { get; set; } = string.Empty;
     public string ExecutionAdvice { get; set; } = string.Empty;
     public string PositionSizingGuideline { get; set; } = string.Empty;
     public string TimeHorizon { get; set; } = string.Empty;
+    public MultiTimeframeConfirmation? MultiTimeframe { get; set; }
 }
 
 public class StockAnalysisResponse
@@ -70,10 +154,11 @@ public class StockAnalysisResponse
     public string Symbol { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string CompanyName { get; set; } = string.Empty;
+    public string Sector { get; set; } = "Indian Equity";
     public string Exchange { get; set; } = "NSE";
     public string Currency { get; set; } = "INR";
     public string MarketCategory { get; set; } = "Large Cap";
-    public string DetectedMarketRegime { get; set; } = "Bullish";
+    public string DetectedMarketRegime { get; set; } = "STRONG_BULLISH";
     public decimal CurrentPrice { get; set; }
     public decimal Change { get; set; }
     public decimal ChangePercent { get; set; }
@@ -86,8 +171,10 @@ public class StockAnalysisResponse
     public TechnicalIndicators Indicators { get; set; } = new();
     public TradeSignal SwingSignal { get; set; } = new();
     public TradeSignal PositionalSignal { get; set; } = new();
+    public List<CorporateEventInfo> CorporateEvents { get; set; } = new();
+    public DataQualityInfo DataQuality { get; set; } = new();
     public bool IsLiveSource { get; set; } = true;
-    public string DataSourceName { get; set; } = "Yahoo Finance (NSE Live)";
+    public string DataSourceName { get; set; } = "Yahoo Finance (NSE)";
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
 }
 
@@ -109,11 +196,14 @@ public class WatchlistItem
     public decimal Target1 { get; set; }
     public decimal StopLoss { get; set; }
     public decimal RiskReward { get; set; }
+    public int TradeQualityScore { get; set; }
+    public string QualityLabel { get; set; } = string.Empty;
     public int WinProbability { get; set; }
     public string RiskGrade { get; set; } = "B";
     public decimal FavourabilityScore { get; set; }
     public int FavourabilityRank { get; set; }
     public string FavourabilityTag { get; set; } = string.Empty;
+    public string FreshnessStatus { get; set; } = "EndOfDay";
     public bool IsAnalyzed { get; set; }
 }
 
@@ -125,7 +215,7 @@ public class WatchlistScanStatus
     public int FailedSymbols { get; set; }
     public bool IsScanning { get; set; }
     public bool IsComplete { get; set; }
-    public string Regime { get; set; } = "bullish";
+    public string Regime { get; set; } = "strong_bullish";
 }
 
 public class StockMetadata
@@ -136,10 +226,22 @@ public class StockMetadata
     public string Category { get; set; } = "NIFTY 50";
 }
 
+public class SectorStrengthItem
+{
+    public string Sector { get; set; } = string.Empty;
+    public int StockCount { get; set; }
+    public int AnalyzedCount { get; set; }
+    public decimal AvgChangePercent { get; set; }
+    public decimal AvgQualityScore { get; set; }
+    public decimal BullishBreadthPct { get; set; }
+    public decimal StrengthScore { get; set; }
+    public string StrengthRating { get; set; } = "Neutral"; // Leading, Improving, Neutral, Lagging
+}
+
 public class MarketRegimeInfo
 {
-    public string DetectedRegime { get; set; } = "bullish"; // bullish, sideways, bearish
-    public string DisplayName { get; set; } = "🐂 Bull Trend (Confirmed)";
+    public string DetectedRegime { get; set; } = "strong_bullish"; // strong_bullish, weak_bullish, sideways, bearish
+    public string DisplayName { get; set; } = "🚀 Strong Bullish";
     public string IndexSymbol { get; set; } = "^NSEI";
     public string IndexName { get; set; } = "NIFTY 50";
     public decimal CurrentPrice { get; set; }
@@ -147,6 +249,141 @@ public class MarketRegimeInfo
     public decimal Ema50 { get; set; }
     public decimal Ema200 { get; set; }
     public decimal DistanceFrom52WHighPct { get; set; }
+    public decimal? IndiaVix { get; set; }
+    public decimal? IndiaVixChangePercent { get; set; }
+    public string VolatilityEnvironment { get; set; } = "Normal";
+    public decimal? Nifty500BreadthPct { get; set; }
+    public int AdvanceCount { get; set; }
+    public int DeclineCount { get; set; }
+    public decimal? AdvanceDeclineRatio { get; set; }
+    public bool BreadthFromLiveScan { get; set; }
+    public int RegimeScore { get; set; }
+    public List<SectorStrengthItem> TopSectors { get; set; } = new();
     public string Summary { get; set; } = string.Empty;
     public string RecommendedStrategy { get; set; } = string.Empty;
+    public string DataFreshness { get; set; } = "EndOfDay";
+}
+
+public class PositionSizingRequest
+{
+    public decimal Capital { get; set; } = 500000m;
+    public decimal RiskPerTradePercent { get; set; } = 1.0m;
+    public decimal MaxPortfolioExposurePercent { get; set; } = 80m;
+    public decimal MaxSectorExposurePercent { get; set; } = 25m;
+    public int MaxConcurrentPositions { get; set; } = 10;
+    public decimal EntryPrice { get; set; }
+    public decimal StopLossPrice { get; set; }
+    public decimal CurrentPortfolioExposureValue { get; set; }
+    public decimal CurrentSectorExposureValue { get; set; }
+    public int CurrentOpenPositions { get; set; }
+}
+
+public class PositionSizingResult
+{
+    public decimal MaxPermittedLoss { get; set; }
+    public decimal RiskPerShare { get; set; }
+    public decimal RiskPercent { get; set; }
+    public int RiskBasedQuantity { get; set; }
+    public int RecommendedQuantity { get; set; }
+    public decimal PositionValue { get; set; }
+    public decimal PortfolioAllocationPercent { get; set; }
+    public decimal ActualRiskAmount { get; set; }
+    public decimal ActualRiskPercent { get; set; }
+    public bool IsCappedByConstraint { get; set; }
+    public string ConstraintApplied { get; set; } = "None";
+    public bool CanOpenPosition { get; set; } = true;
+    public string Guidance { get; set; } = string.Empty;
+}
+
+public class BacktestRequest
+{
+    public string Symbol { get; set; } = "RELIANCE.NS";
+    public string Strategy { get; set; } = "swing"; // swing or positional
+    public string Range { get; set; } = "2y"; // 1y, 2y, 5y
+    public decimal InitialCapital { get; set; } = 500000m;
+    public decimal RiskPerTradePercent { get; set; } = 1.0m;
+    public decimal BrokerageAndTaxesPercent { get; set; } = 0.15m; // per side or round-trip configurable; treated as round-trip cost %
+    public decimal SlippagePercent { get; set; } = 0.10m; // per execution side
+    public int MinQualityScore { get; set; } = 60;
+    public bool UseDynamicRegime { get; set; } = true;
+}
+
+public class BacktestTrade
+{
+    public int TradeNumber { get; set; }
+    public string EntryDate { get; set; } = string.Empty;
+    public string ExitDate { get; set; } = string.Empty;
+    public int HoldingDays { get; set; }
+    public decimal EntryPrice { get; set; }
+    public decimal ExitPrice { get; set; }
+    public decimal StopLoss { get; set; }
+    public decimal Target1 { get; set; }
+    public decimal Target2 { get; set; }
+    public int Quantity { get; set; }
+    public string ExitReason { get; set; } = string.Empty; // Stop Loss, Target 2, Time Stop, Trend Exit
+    public string MarketRegime { get; set; } = string.Empty;
+    public int EntryQualityScore { get; set; }
+    public decimal GrossPnl { get; set; }
+    public decimal CostsAndSlippage { get; set; }
+    public decimal NetPnl { get; set; }
+    public decimal ReturnPercent { get; set; }
+    public decimal RMultiple { get; set; }
+}
+
+public class BacktestRegimePerformance
+{
+    public string Regime { get; set; } = string.Empty;
+    public int TradeCount { get; set; }
+    public int WinCount { get; set; }
+    public decimal WinRatePercent { get; set; }
+    public decimal NetPnl { get; set; }
+    public decimal AvgReturnPercent { get; set; }
+    public decimal ExpectancyR { get; set; }
+}
+
+public class BacktestEquityPoint
+{
+    public string Date { get; set; } = string.Empty;
+    public decimal Equity { get; set; }
+    public decimal DrawdownPercent { get; set; }
+}
+
+public class BacktestRiskRewardBucket
+{
+    public string Label { get; set; } = string.Empty;
+    public int Count { get; set; }
+}
+
+public class BacktestResult
+{
+    public string Symbol { get; set; } = string.Empty;
+    public string Strategy { get; set; } = "swing";
+    public string Range { get; set; } = "2y";
+    public string StartDate { get; set; } = string.Empty;
+    public string EndDate { get; set; } = string.Empty;
+    public int BarsEvaluated { get; set; }
+    public decimal InitialCapital { get; set; }
+    public decimal FinalCapital { get; set; }
+    public decimal TotalNetPnl { get; set; }
+    public decimal TotalReturnPercent { get; set; }
+    public decimal TotalCostsAndSlippage { get; set; }
+    public int TotalTrades { get; set; }
+    public int WinningTrades { get; set; }
+    public int LosingTrades { get; set; }
+    public decimal WinRatePercent { get; set; }
+    public decimal AvgWinPercent { get; set; }
+    public decimal AvgLossPercent { get; set; }
+    public decimal AvgPnlPerTrade { get; set; }
+    public decimal MaxDrawdownPercent { get; set; }
+    public decimal MaxDrawdownAmount { get; set; }
+    public decimal ProfitFactor { get; set; }
+    public decimal ExpectancyR { get; set; }
+    public decimal ExpectancyPercent { get; set; }
+    public decimal AvgHoldingDays { get; set; }
+    public string ExecutionAssumption { get; set; } = "No look-ahead bias (signal on close[i], fill at open[i+1] + slippage). Conservative stop-first rule when a single bar hits both Stop Loss and Target.";
+    public List<string> MethodologyNotes { get; set; } = new();
+    public List<BacktestRegimePerformance> PerformanceByRegime { get; set; } = new();
+    public List<BacktestRiskRewardBucket> RiskRewardDistribution { get; set; } = new();
+    public List<BacktestEquityPoint> EquityCurve { get; set; } = new();
+    public List<BacktestTrade> Trades { get; set; } = new();
 }

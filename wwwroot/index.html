@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>BharatStock AI | Quant Swing & Positional Trading Engine (NSE/BSE)</title>
+  <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
   <link rel="stylesheet" href="/css/dashboard.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,22 +20,25 @@
       <div>
         <div class="brand-title">
           BharatStock AI
-          <span class="brand-badge">QUANTITATIVE TRADING DESK</span>
+          <span class="brand-badge">DECISION SUPPORT DESK</span>
         </div>
-        <div class="brand-sub">Minervini SEPA & Weinstein Stage-2 Algorithmic Engine</div>
+        <div class="brand-sub">Trade Scoring · Risk Sizing · Backtesting · Multi-Regime Engine</div>
       </div>
     </div>
 
-    <!-- Market Regime Adaptor (Bullish vs Sideways vs Bearish) -->
-    <div class="regime-toggle-group">
-      <button id="btn-regime-bull" class="regime-btn active bullish" onclick="switchMarketRegime('bullish')">
-        <span>🐂 Bull Trend</span>
+    <!-- 4-State Market Regime Adaptor -->
+    <div class="regime-toggle-group" role="group" aria-label="Market regime selector">
+      <button id="btn-regime-strong-bull" class="regime-btn active strong-bullish" onclick="switchMarketRegime('strong_bullish')">
+        <span>🚀 Strong Bull</span>
+      </button>
+      <button id="btn-regime-weak-bull" class="regime-btn weak-bullish" onclick="switchMarketRegime('weak_bullish')">
+        <span>🐂 Weak Bull</span>
       </button>
       <button id="btn-regime-sideways" class="regime-btn sideways" onclick="switchMarketRegime('sideways')">
-        <span>🦀 Sideways / Chop</span>
+        <span>🦀 Sideways</span>
       </button>
       <button id="btn-regime-bear" class="regime-btn bearish" onclick="switchMarketRegime('bearish')">
-        <span>🐻 Bear / Correction</span>
+        <span>🐻 Bearish</span>
       </button>
     </div>
 
@@ -55,7 +58,7 @@
     <div class="search-container">
       <div class="search-input-wrapper">
         <span class="search-icon">🔍</span>
-        <input type="text" id="symbol-search" class="search-input" placeholder="Type ANY stock ticker (e.g. SUZLON, TRENT, YESBANK, BEL, RELIANCE)..." value="RELIANCE" onkeydown="if(event.key==='Enter') searchStock()">
+        <input type="text" id="symbol-search" class="search-input" placeholder="Type ANY stock ticker (e.g. SUZLON, TRENT, BEL, RELIANCE)..." value="RELIANCE" onkeydown="if(event.key==='Enter') searchStock()">
       </div>
       <button class="btn-search" onclick="searchStock()">Analyze</button>
     </div>
@@ -73,35 +76,42 @@
   <!-- Auto-Detected Market Regime Radar Bar -->
   <div class="market-radar-bar" id="market-radar-bar">
     <div class="radar-content">
-      <span class="radar-tag">🤖 AUTO MARKET RADAR</span>
+      <span class="radar-tag">🤖 MACRO REGIME RADAR</span>
       <b id="radar-regime-name" style="color:var(--bullish);">NIFTY 50: Detecting Macro Regime...</b>
-      <span class="radar-desc" id="radar-regime-desc">Analyzing Benchmark 50 & 200 EMA</span>
+      <span class="radar-metrics" id="radar-regime-metrics">India VIX: -- · Breadth: -- · A/D: --</span>
+      <span class="radar-desc" id="radar-regime-desc">Analyzing Benchmark 50/200 EMA, India VIX &amp; Nifty 500 Breadth</span>
     </div>
     <div style="display:flex; align-items:center; gap:0.6rem;">
-      <span id="radar-status-pill" style="font-size:0.72rem; color:#38bdf8; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); padding:0.15rem 0.45rem; border-radius:4px;">Default Applied</span>
+      <span id="radar-status-pill" style="font-size:0.72rem; color:#38bdf8; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); padding:0.15rem 0.45rem; border-radius:4px;">Auto Applied</span>
       <button class="btn-reset-regime" id="btn-auto-regime" onclick="resetToAutoRegime()" title="Revert to Auto Detection">Reset to Auto</button>
     </div>
   </div>
 
+  <!-- Triggered Alert Toast Banner -->
+  <div id="alert-toast-bar" class="alert-toast-bar" hidden>
+    <span id="alert-toast-text"></span>
+    <button type="button" class="btn-reset-regime" onclick="switchDashboardTab('sectors')">View Alerts</button>
+  </div>
+
+  <!-- Primary Navigation Tabs -->
   <nav class="dashboard-tabs" aria-label="Dashboard views">
     <button class="dashboard-tab active" id="tab-analysis" type="button" aria-selected="true" onclick="switchDashboardTab('analysis')">Market Analysis</button>
-    <button class="dashboard-tab" id="tab-portfolio" type="button" aria-selected="false" onclick="switchDashboardTab('portfolio')">My Portfolio <span class="portfolio-count" id="portfolio-count">0</span></button>
+    <button class="dashboard-tab" id="tab-backtest" type="button" aria-selected="false" onclick="switchDashboardTab('backtest')">Backtesting &amp; Analytics</button>
+    <button class="dashboard-tab" id="tab-paper" type="button" aria-selected="false" onclick="switchDashboardTab('paper')">Paper Trading &amp; Journal <span class="portfolio-count" id="paper-count">0</span></button>
+    <button class="dashboard-tab" id="tab-portfolio" type="button" aria-selected="false" onclick="switchDashboardTab('portfolio')">My Portfolio &amp; Risk <span class="portfolio-count" id="portfolio-count">0</span></button>
+    <button class="dashboard-tab" id="tab-sectors" type="button" aria-selected="false" onclick="switchDashboardTab('sectors')">Sectors &amp; Alerts <span class="portfolio-count" id="alerts-count">0</span></button>
   </nav>
 
-  <!-- Curated Quick Pills Bar across Large, Mid & Penny stocks -->
+  <!-- Curated Quick Pills Bar -->
   <div id="quick-pills-bar" style="background:#0e131d; border-bottom:1px solid var(--border-color); padding:0.45rem 1.5rem; display:flex; align-items:center; gap:0.6rem; overflow-x:auto;">
     <span style="font-size:0.7rem; color:var(--text-dim); text-transform:uppercase; font-weight:700; white-space:nowrap;">Quick Watch:</span>
-    
     <div class="quick-pills" id="quick-pills">
-      <!-- Penny / Small Caps (< ₹150) -->
       <span class="quick-pill" onclick="loadStock('SUZLON.NS')">⚡ SUZLON</span>
       <span class="quick-pill" onclick="loadStock('YESBANK.NS')">⚡ YESBANK</span>
       <span class="quick-pill" onclick="loadStock('IDEA.NS')">⚡ IDEA</span>
       <span class="quick-pill" onclick="loadStock('JPPOWER.NS')">⚡ JPPOWER</span>
       <span class="quick-pill" onclick="loadStock('RPOWER.NS')">⚡ RPOWER</span>
       <span class="quick-pill" onclick="loadStock('IRFC.NS')">⚡ IRFC</span>
-      
-      <!-- Mid-Cap Momentum Stars -->
       <span class="quick-pill" onclick="loadStock('TRENT.NS')">🚀 TRENT</span>
       <span class="quick-pill" onclick="loadStock('BEL.NS')">🚀 BEL</span>
       <span class="quick-pill" onclick="loadStock('HAL.NS')">🚀 HAL</span>
@@ -109,8 +119,6 @@
       <span class="quick-pill" onclick="loadStock('BSE.NS')">🚀 BSE</span>
       <span class="quick-pill" onclick="loadStock('CDSL.NS')">🚀 CDSL</span>
       <span class="quick-pill" onclick="loadStock('ZOMATO.NS')">🚀 ZOMATO</span>
-      
-      <!-- Nifty 50 Bluechips -->
       <span class="quick-pill active" onclick="loadStock('RELIANCE.NS')">RELIANCE</span>
       <span class="quick-pill" onclick="loadStock('TCS.NS')">TCS</span>
       <span class="quick-pill" onclick="loadStock('INFY.NS')">INFY</span>
@@ -119,15 +127,18 @@
     </div>
   </div>
 
+  <!-- TAB 1: MARKET ANALYSIS -->
   <main id="analysis-panel" class="main-container dashboard-panel">
-    
+
     <!-- Stock Hero Banner -->
     <div class="stock-hero" id="stock-hero">
       <div class="stock-identity">
-        <h1 id="stock-symbol">RELIANCE.NS <span class="ticker-tag" id="stock-exchange">NSE</span></h1>
+        <h1 id="stock-symbol">RELIANCE <span class="ticker-tag" id="stock-exchange">NSE</span></h1>
         <p id="stock-company-name">Reliance Industries Limited</p>
-        <div style="margin-top:0.35rem; display:flex; gap:0.5rem; align-items:center;">
-          <span id="data-source-badge" style="font-size:0.68rem; background:#1e293b; color:#94a3b8; border:1px solid var(--border-color); padding:0.1rem 0.4rem; border-radius:4px;">Feed: Yahoo Finance</span>
+        <div style="margin-top:0.4rem; display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+          <span id="quote-freshness-badge" class="freshness-badge eod">END OF DAY</span>
+          <span id="data-source-badge" style="font-size:0.68rem; background:#1e293b; color:#94a3b8; border:1px solid var(--border-color); padding:0.1rem 0.45rem; border-radius:4px;">Feed: Yahoo Finance</span>
+          <span id="corp-action-badge" class="corp-badge" hidden>Adjusted</span>
           <span id="last-updated-time" style="font-size:0.68rem; color:var(--text-dim);">Updated: Just now</span>
         </div>
       </div>
@@ -135,42 +146,67 @@
       <div class="stock-price-box">
         <div class="current-price" id="stock-price">₹ 1,377.50</div>
         <div class="price-change positive" id="stock-change">
-          <span>▲ +1.90 (+0.14%)</span>
+          <span>▲ +0.00 (+0.00%)</span>
         </div>
       </div>
 
       <div class="range-box">
         <div class="range-label">
-          <span>52W Low: <b id="range-52w-low">₹1,152</b></span>
-          <span>52W High: <b id="range-52w-high">₹1,612</b></span>
+          <span>52W Low: <b id="range-52w-low">₹0</b></span>
+          <span>52W High: <b id="range-52w-high">₹0</b></span>
         </div>
         <div class="range-bar-wrapper">
           <div class="range-bar-fill" id="range-52w-fill" style="width: 50%;"></div>
           <div class="range-marker" id="range-52w-marker" style="left: 50%;"></div>
         </div>
         <div class="range-label" style="margin-top:0.3rem;">
-          <span>Day Low: <span id="day-low">₹1,356.10</span></span>
-          <span>Day High: <span id="day-high">₹1,383.00</span></span>
+          <span>Day Low: <span id="day-low">₹0</span></span>
+          <span>Day High: <span id="day-high">₹0</span></span>
         </div>
       </div>
 
       <div class="vol-box">
-        <div class="vol-title">Volume & Participation</div>
-        <div class="vol-val" id="stock-volume">13.17 M</div>
-        <div>
-          <span class="vol-ratio-badge vol-surge" id="vol-ratio-badge">1.4x 20D Avg</span>
+        <div class="vol-title">Volume &amp; Participation</div>
+        <div class="vol-val" id="stock-volume">0.00 M</div>
+        <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+          <span class="vol-ratio-badge vol-normal" id="vol-ratio-badge">1.0x 20D Avg</span>
+          <span id="stock-sector-pill" class="badge-mini">--</span>
         </div>
       </div>
     </div>
 
+    <!-- 5-Question Trading Decision Summary Strip -->
+    <section class="decision-strip" id="decision-strip" aria-label="5-Question Decision Summary">
+      <div class="decision-cell">
+        <span class="d-q">1. Worth Watching?</span>
+        <strong id="ds-worth">--</strong>
+      </div>
+      <div class="decision-cell">
+        <span class="d-q">2. Market Favorable?</span>
+        <strong id="ds-market">--</strong>
+      </div>
+      <div class="decision-cell">
+        <span class="d-q">3. Entry Zone</span>
+        <strong id="ds-entry">--</strong>
+      </div>
+      <div class="decision-cell">
+        <span class="d-q">4. Capital &amp; Qty</span>
+        <strong id="ds-capital">--</strong>
+      </div>
+      <div class="decision-cell">
+        <span class="d-q">5. Exit &amp; Why</span>
+        <strong id="ds-exit">--</strong>
+      </div>
+    </section>
+
     <!-- Main Workspace Grid: Chart & Signal Analysis -->
     <div class="trading-grid">
-      
+
       <!-- Chart Column -->
       <div class="chart-card">
         <div class="chart-header">
           <div class="chart-title">
-            <span id="chart-title-text">Daily Candlestick & Volume Chart</span>
+            <span id="chart-title-text">Daily Candlestick &amp; Volume Chart</span>
             <div class="chart-legend">
               <span class="legend-item"><span class="legend-color" style="background:#06b6d4;"></span> EMA 20</span>
               <span class="legend-item"><span class="legend-color" style="background:#f59e0b;"></span> EMA 50</span>
@@ -187,9 +223,7 @@
           </div>
         </div>
 
-        <div id="candlestick-chart-container">
-          <!-- Lightweight chart / Canvas injected here -->
-        </div>
+        <div id="candlestick-chart-container"></div>
 
         <!-- Technical Indicator Matrix -->
         <div class="indicators-strip">
@@ -218,55 +252,82 @@
             <div class="ind-val" id="ind-trend" style="color:var(--bullish);">--</div>
           </div>
         </div>
+
+        <!-- Multi-Timeframe Confirmation & Corporate Events Strip -->
+        <div class="mtf-events-grid">
+          <div class="mtf-panel">
+            <div class="section-head" style="display:flex; justify-content:space-between; align-items:center;">
+              <span>Multi-Timeframe Confirmation</span>
+              <span id="mtf-overall-badge" class="badge-mini">--</span>
+            </div>
+            <div id="mtf-list" class="mtf-list"></div>
+          </div>
+          <div class="events-panel">
+            <div class="section-head">Corporate Actions &amp; Dividend/Split Events</div>
+            <div id="corporate-events-list" class="events-list">
+              <div class="event-empty">No recent splits/dividends in range.</div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Actionable Quantitative Trade Plan Card -->
       <aside class="signal-card" id="signal-card">
-        
+
         <!-- Signal Verdict Banner -->
         <div class="signal-banner strong-buy" id="signal-banner">
-          <div style="font-size:0.75rem; text-transform:uppercase; letter-spacing:0.06em; font-weight:700; color:var(--text-dim);" id="signal-style-label">
+          <div style="font-size:0.72rem; text-transform:uppercase; letter-spacing:0.06em; font-weight:700; color:var(--text-dim);" id="signal-style-label">
             SWING TRADE PLAN (3-15 DAYS)
           </div>
           <div class="verdict-text" id="signal-verdict">ANALYZING...</div>
           <div class="setup-title" id="signal-setup">Calculating Quantitative Edge...</div>
-          
           <div class="stat-pills-row">
-            <span class="stat-pill grade-badge" id="risk-grade-badge">Grade A+ Setup</span>
-            <span class="stat-pill ev-badge" id="ev-metric">+3.8% EV</span>
+            <span class="stat-pill grade-badge" id="risk-grade-badge">Grade --</span>
+            <span class="stat-pill ev-badge" id="ev-metric">--% EV</span>
             <span class="stat-pill inst-badge" id="inst-vol-badge">Volume Activity</span>
           </div>
         </div>
 
-        <!-- Statistical Win Probability Box -->
-        <div class="win-prob-box">
-          <div style="display:flex; justify-content:space-between; font-size:0.75rem;">
-            <span>Statistical Win Probability (Quant Model):</span>
-            <b id="win-prob-val" style="color:var(--bullish); font-size:0.9rem;">74%</b>
+        <!-- 100-Point Trade Quality Score Breakdown -->
+        <div class="quality-score-box" id="quality-score-box">
+          <div class="qs-header">
+            <div>
+              <div class="section-head">100-Point Trade Quality Score</div>
+              <div id="qs-rating-label" class="qs-rating">Moderate setup</div>
+            </div>
+            <div class="qs-total" id="qs-total">--<span>/100</span></div>
           </div>
-          <div style="height:6px; background:#1e293b; border-radius:3px; overflow:hidden;">
-            <div id="win-prob-bar" style="height:100%; width:74%; background:var(--bullish); transition:width 0.3s;"></div>
+          <div class="qs-bar-track">
+            <div id="qs-total-bar" class="qs-bar-fill" style="width:0%"></div>
           </div>
-          <div style="font-size:0.68rem; color:var(--text-dim);">
-            Calculated via Minervini SEPA Trend Template, Weinstein Stage-2 alignment & Volume Surge.
+          <div id="qs-breakdown" class="qs-breakdown"></div>
+          <div id="qs-disclaimer" class="qs-disclaimer">Proposed weights calibrated via historical backtesting; not guaranteed probabilities.</div>
+        </div>
+
+        <!-- Structural Stop Risk Warning (shown when structural stop > permitted %) -->
+        <div id="structural-risk-warning" class="risk-warning-banner" hidden></div>
+
+        <!-- Entry Zone & No-Chase Matrix -->
+        <div class="entry-zone-box">
+          <div class="ez-head">
+            <span class="section-head">Entry-Zone &amp; No-Chase Matrix</span>
+            <span id="ez-status-badge" class="badge-mini">In Zone</span>
+          </div>
+          <div class="ez-grid">
+            <div class="ez-cell"><span>Ideal Entry</span><b id="ez-ideal">₹--</b></div>
+            <div class="ez-cell"><span>Acceptable Range</span><b id="ez-range">₹--</b></div>
+            <div class="ez-cell"><span>Breakout Trigger</span><b id="ez-breakout">₹--</b></div>
+            <div class="ez-cell"><span>Pullback Entry</span><b id="ez-pullback">₹--</b></div>
+            <div class="ez-cell ez-nochase"><span>No-Chase Limit</span><b id="ez-nochase">₹--</b></div>
           </div>
         </div>
 
         <!-- Target & Exit Price Levels -->
         <div class="targets-grid">
-          <div class="target-item entry">
-            <div class="t-lbl">
-              <span>Suggested Entry Zone</span>
-              <span style="color:#38bdf8;">Limit Order</span>
-            </div>
-            <div class="t-val" id="plan-entry">₹ --</div>
-            <div class="t-sub" style="color:var(--text-muted);" id="plan-entry-range">Range: ₹--</div>
-          </div>
-
           <div class="target-item sl">
             <div class="t-lbl">
-              <span>Stop Loss (Exit)</span>
-              <span style="color:var(--bearish);">Strict Daily Close</span>
+              <span>Structural Stop Loss</span>
+              <span style="color:var(--bearish);">Daily Close</span>
             </div>
             <div class="t-val" id="plan-sl" style="color:var(--bearish);">₹ --</div>
             <div class="t-sub neg" id="plan-sl-pct">--% Risk</div>
@@ -293,46 +354,62 @@
 
         <!-- Risk to Reward Meter -->
         <div class="rrr-badge">
-          <span>Risk-to-Reward Ratio (RRR):</span>
-          <span class="rrr-val" id="plan-rrr">1 : 2.5</span>
+          <span>Risk-to-Reward Ratio (RRR) &amp; Win Est.:</span>
+          <span class="rrr-val"><span id="plan-rrr">1 : --</span> · <span id="win-prob-val">--%</span></span>
         </div>
 
-        <!-- 5-Point Trade Validation Checklist -->
+        <!-- Capital-Based Position Sizing Calculator -->
+        <div class="position-sizing-box" id="position-sizing-box">
+          <div class="ez-head">
+            <span class="section-head">Capital Position Sizer</span>
+            <button type="button" class="btn-link-sm" onclick="switchDashboardTab('portfolio')">Risk Settings</button>
+          </div>
+          <div class="ps-metrics">
+            <div><span>Recommended Qty</span><strong id="ps-qty">-- shares</strong></div>
+            <div><span>Position Value</span><strong id="ps-value">₹--</strong></div>
+            <div><span>Max Risk (₹)</span><strong id="ps-risk-amt">₹--</strong></div>
+            <div><span>Allocation</span><strong id="ps-alloc">--%</strong></div>
+          </div>
+          <div id="ps-guidance" class="ps-guidance">Configure trading capital to calculate exact share quantity.</div>
+          <div class="signal-actions-row">
+            <button type="button" class="btn-search" style="flex:1;" onclick="createPaperTradeFromCurrentSignal()">📝 Paper Trade</button>
+            <button type="button" class="btn-table-action" style="flex:1; padding:0.5rem;" onclick="openQuickAlertFromCurrentStock()">🔔 Set Alert</button>
+            <button type="button" class="btn-table-action" style="padding:0.5rem;" onclick="runBacktestForCurrentStock()">📈 Backtest</button>
+          </div>
+        </div>
+
+        <!-- Quantitative Validation Checklist -->
         <div class="checklist-section">
           <div class="section-head">Quantitative Validation Checklist</div>
-          <div id="checklist-items" style="display:flex; flex-direction:column; gap:0.35rem;">
-            <!-- Dynamically populated -->
-          </div>
+          <div id="checklist-items" style="display:flex; flex-direction:column; gap:0.35rem;"></div>
         </div>
 
         <!-- Technical Rationale -->
         <div>
-          <div class="section-head" style="margin-bottom:0.4rem;">Setup Rationale & Edge</div>
-          <ul class="rationale-list" id="rationale-items">
-            <!-- Dynamically populated -->
-          </ul>
+          <div class="section-head" style="margin-bottom:0.4rem;">Setup Rationale &amp; Edge</div>
+          <ul class="rationale-list" id="rationale-items"></ul>
         </div>
 
-        <!-- Position Sizing & Trailing Rules -->
+        <!-- Trailing Rules -->
         <div class="advice-box" id="advice-box">
-          <div id="trailing-rule-text">Evaluating position sizing and trailing stop guidelines...</div>
+          <div id="trailing-rule-text">Evaluating trailing stop guidelines...</div>
         </div>
 
       </aside>
     </div>
 
-    <!-- Positional & Swing Market Scanner Table -->
+    <!-- Nifty 500 Market Scanner Table -->
     <section class="scanner-section">
       <div class="scanner-header">
         <div class="scanner-title">
           <span>📊 Indian Equities Scanner: Nifty 500</span>
           <small class="scanner-scope-note" id="scanner-scope-note">Loading official Nifty 500 constituents...</small>
         </div>
-        
-        <!-- Filter Tabs for Market Segments -->
+
         <div class="filter-pills">
           <button class="f-pill active" onclick="setScannerFilter('all', this)">All Equities</button>
-          <button class="f-pill" onclick="setScannerFilter('penny', this)">⚡ Penny & Small (&lt; ₹150)</button>
+          <button class="f-pill" onclick="setScannerFilter('quality75', this)">⭐ Quality ≥ 75</button>
+          <button class="f-pill" onclick="setScannerFilter('penny', this)">⚡ Penny &amp; Small (&lt; ₹150)</button>
           <button class="f-pill" onclick="setScannerFilter('midcap', this)">🚀 Mid-Cap Stars</button>
           <button class="f-pill" onclick="setScannerFilter('nifty50', this)">🏛️ Nifty 50 Bluechips</button>
           <button class="f-pill" onclick="setScannerFilter('highprob', this)">🎯 High Win-Rate (≥68%)</button>
@@ -344,7 +421,7 @@
         <table class="stock-table">
           <thead>
             <tr>
-              <th>Symbol & Segment</th>
+              <th>Symbol &amp; Segment</th>
               <th>Sector</th>
               <th>Price (₹)</th>
               <th>24h Chg %</th>
@@ -354,7 +431,7 @@
                 </button>
               </th>
               <th>RSI (14)</th>
-              <th>Win Prob & Grade</th>
+              <th>Quality Score (100)</th>
               <th class="signal-filter-heading">
                 <label class="signal-filter-label" for="swing-signal-filter">Swing Signal</label>
                 <select class="signal-filter-select" id="swing-signal-filter" aria-label="Filter by Swing Signal" onchange="setScannerSignalFilter('swingAction', this.value)">
@@ -416,29 +493,224 @@
 
   </main>
 
+  <!-- TAB 2: BACKTESTING & STRATEGY ANALYTICS -->
+  <section id="backtest-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>Historical Backtesting &amp; Strategy Analytics</h1>
+        <p>Out-of-sample walk-forward simulation with no look-ahead bias, brokerage/slippage costs, and conservative stop-first execution.</p>
+      </div>
+    </div>
+
+    <form id="backtest-form" class="backtest-form" onsubmit="runBacktest(event)">
+      <label>
+        Stock Symbol
+        <input id="bt-symbol" type="text" value="RELIANCE.NS" required>
+      </label>
+      <label>
+        Strategy
+        <select id="bt-strategy">
+          <option value="swing" selected>Swing Trading (3-15D)</option>
+          <option value="positional">Positional Trading (3-8W)</option>
+        </select>
+      </label>
+      <label>
+        Lookback Period
+        <select id="bt-range">
+          <option value="1y">1 Year</option>
+          <option value="2y" selected>2 Years</option>
+          <option value="5y">5 Years</option>
+        </select>
+      </label>
+      <label>
+        Initial Capital (₹)
+        <input id="bt-capital" type="number" min="10000" step="1000" value="500000" required>
+      </label>
+      <label>
+        Risk / Trade (%)
+        <input id="bt-risk" type="number" min="0.25" max="5" step="0.25" value="1.0" required>
+      </label>
+      <label>
+        Costs (Round-trip %)
+        <input id="bt-costs" type="number" min="0" max="2" step="0.05" value="0.15" required>
+      </label>
+      <label>
+        Slippage (% / side)
+        <input id="bt-slippage" type="number" min="0" max="1" step="0.05" value="0.10" required>
+      </label>
+      <label>
+        Min Quality Score
+        <input id="bt-min-score" type="number" min="0" max="95" step="5" value="60" required>
+      </label>
+      <button type="submit" id="bt-run-btn" class="btn-search">Run Backtest</button>
+    </form>
+
+    <div id="bt-status-banner" class="portfolio-notice">Configure parameters above and click Run Backtest to validate strategy performance.</div>
+
+    <div id="bt-results" hidden>
+      <div class="bt-kpi-grid">
+        <article class="portfolio-summary-card"><span>Net Return</span><strong id="bt-net-return">--</strong></article>
+        <article class="portfolio-summary-card"><span>Win Rate</span><strong id="bt-win-rate">--</strong></article>
+        <article class="portfolio-summary-card"><span>Profit Factor</span><strong id="bt-profit-factor">--</strong></article>
+        <article class="portfolio-summary-card"><span>Max Drawdown</span><strong id="bt-max-dd">--</strong></article>
+        <article class="portfolio-summary-card"><span>Expectancy</span><strong id="bt-expectancy">--</strong></article>
+        <article class="portfolio-summary-card"><span>Avg Win / Avg Loss</span><strong id="bt-avg-wl">--</strong></article>
+        <article class="portfolio-summary-card"><span>Total Trades (Avg Hold)</span><strong id="bt-trades-count">--</strong></article>
+        <article class="portfolio-summary-card"><span>Costs &amp; Slippage</span><strong id="bt-costs-total">--</strong></article>
+      </div>
+
+      <div class="bt-charts-grid">
+        <div class="chart-card" style="padding:1rem;">
+          <div class="section-head" style="margin-bottom:0.6rem;">Equity Curve (Net of Costs &amp; Slippage)</div>
+          <canvas id="bt-equity-canvas" height="240" style="width:100%; height:240px;"></canvas>
+        </div>
+        <div class="chart-card" style="padding:1rem;">
+          <div class="section-head" style="margin-bottom:0.6rem;">Risk/Reward (R-Multiple) Distribution</div>
+          <div id="bt-rr-distribution" class="bt-rr-bars"></div>
+          <div class="section-head" style="margin:1rem 0 0.5rem;">Performance by Market Regime</div>
+          <div class="table-responsive">
+            <table class="stock-table">
+              <thead>
+                <tr><th>Regime</th><th>Trades</th><th>Win Rate</th><th>Avg Ret %</th><th>Expectancy</th><th>Net P&amp;L</th></tr>
+              </thead>
+              <tbody id="bt-regime-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="portfolio-guidance" id="bt-methodology-notes"></div>
+
+      <div class="portfolio-table-wrap">
+        <table class="stock-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Entry Date</th>
+              <th>Exit Date</th>
+              <th>Days</th>
+              <th>Entry ₹</th>
+              <th>Exit ₹</th>
+              <th>SL ₹</th>
+              <th>Qty</th>
+              <th>Exit Reason</th>
+              <th>Regime</th>
+              <th>Score</th>
+              <th>R-Mult</th>
+              <th>Net P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="bt-trades-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: PAPER TRADING SIMULATOR & TRADE JOURNAL -->
+  <section id="paper-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>Paper Trading Simulator &amp; Trade Journal</h1>
+        <p>Test setups in forward paper mode without risking real capital, then log closed trades into your performance journal.</p>
+      </div>
+      <div style="display:flex; gap:0.5rem;">
+        <button class="btn-search" type="button" onclick="refreshPaperTrades()">Refresh Paper Quotes</button>
+      </div>
+    </div>
+
+    <div class="bt-kpi-grid">
+      <article class="portfolio-summary-card"><span>Open Paper Positions</span><strong id="paper-open-count">0</strong></article>
+      <article class="portfolio-summary-card"><span>Open Unrealized P&amp;L</span><strong id="paper-unrealized-pnl">₹0.00</strong></article>
+      <article class="portfolio-summary-card"><span>Journal Realized P&amp;L</span><strong id="journal-realized-pnl">₹0.00</strong></article>
+      <article class="portfolio-summary-card"><span>Journal Win Rate &amp; Avg R</span><strong id="journal-win-rate">--</strong></article>
+    </div>
+
+    <form class="paper-form" id="paper-form" onsubmit="addManualPaperTrade(event)">
+      <label>Stock Symbol <input id="paper-symbol" type="text" placeholder="e.g. RELIANCE.NS" required></label>
+      <label>Style
+        <select id="paper-style">
+          <option value="swing">Swing</option>
+          <option value="positional">Positional</option>
+        </select>
+      </label>
+      <label>Entry ₹ <input id="paper-entry" type="number" min="0.1" step="0.05" required></label>
+      <label>Stop Loss ₹ <input id="paper-sl" type="number" min="0.1" step="0.05" required></label>
+      <label>Target 1 ₹ <input id="paper-t1" type="number" min="0.1" step="0.05" required></label>
+      <label>Qty <input id="paper-qty" type="number" min="1" step="1" required></label>
+      <label>Setup / Notes <input id="paper-notes" type="text" placeholder="e.g. 20 EMA pullback"></label>
+      <button class="btn-search" type="submit">Open Paper Trade</button>
+    </form>
+
+    <h2 class="sub-section-title">Active Paper Positions</h2>
+    <div class="portfolio-table-wrap">
+      <table class="stock-table">
+        <thead>
+          <tr>
+            <th>Stock &amp; Style</th>
+            <th>Qty</th>
+            <th>Entry ₹</th>
+            <th>Current ₹</th>
+            <th>Stop Loss</th>
+            <th>Target 1</th>
+            <th>Unrealized P&amp;L</th>
+            <th>Status / Trigger</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="paper-open-tbody"></tbody>
+      </table>
+    </div>
+
+    <h2 class="sub-section-title">Trade Journal (Closed Trades)</h2>
+    <div class="portfolio-table-wrap">
+      <table class="stock-table">
+        <thead>
+          <tr>
+            <th>Date Closed</th>
+            <th>Stock</th>
+            <th>Style</th>
+            <th>Qty</th>
+            <th>Entry → Exit</th>
+            <th>Net P&amp;L</th>
+            <th>R-Multiple</th>
+            <th>Setup &amp; Notes</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="journal-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: MY PORTFOLIO & RISK MANAGEMENT -->
   <section id="portfolio-panel" class="main-container portfolio-panel dashboard-panel" hidden>
     <div class="portfolio-heading">
       <div>
-        <h1>My Portfolio</h1>
-        <p>Track your purchase price against current prices and the app's trade plan.</p>
+        <h1>My Portfolio &amp; Capital Risk Management</h1>
+        <p>Track positions, capital allocation, sector concentration, concurrent limits, and stop-loss risk exposure.</p>
       </div>
       <button class="btn-search portfolio-refresh" id="portfolio-refresh" type="button" onclick="refreshPortfolio()">Refresh prices</button>
     </div>
 
-    <div class="portfolio-summary" aria-live="polite">
-      <article class="portfolio-summary-card">
-        <span>Invested value</span>
-        <strong id="portfolio-invested">₹0.00</strong>
-      </article>
-      <article class="portfolio-summary-card">
-        <span>Current value</span>
-        <strong id="portfolio-current-value">₹0.00</strong>
-      </article>
-      <article class="portfolio-summary-card">
-        <span>Unrealized P&amp;L</span>
-        <strong id="portfolio-pnl">₹0.00</strong>
-      </article>
+    <!-- Configurable Capital & Risk Limits -->
+    <form class="risk-settings-form" id="risk-settings-form" onsubmit="saveRiskSettings(event)">
+      <label>Trading Capital (₹) <input id="rs-capital" type="number" min="10000" step="1000" value="500000"></label>
+      <label>Risk per Trade (%) <input id="rs-risk-pct" type="number" min="0.2" max="5" step="0.1" value="1.0"></label>
+      <label>Max Portfolio Exposure (%) <input id="rs-max-port" type="number" min="10" max="100" step="5" value="80"></label>
+      <label>Max Sector Exposure (%) <input id="rs-max-sector" type="number" min="5" max="100" step="5" value="25"></label>
+      <label>Max Concurrent Positions <input id="rs-max-pos" type="number" min="1" max="50" step="1" value="10"></label>
+      <button type="submit" class="btn-search">Save Risk Rules</button>
+    </form>
+
+    <div class="portfolio-summary" style="grid-template-columns: repeat(5, minmax(0, 1fr));" aria-live="polite">
+      <article class="portfolio-summary-card"><span>Invested Value</span><strong id="portfolio-invested">₹0.00</strong></article>
+      <article class="portfolio-summary-card"><span>Current Value</span><strong id="portfolio-current-value">₹0.00</strong></article>
+      <article class="portfolio-summary-card"><span>Unrealized P&amp;L</span><strong id="portfolio-pnl">₹0.00</strong></article>
+      <article class="portfolio-summary-card"><span>Open Capital Exposure</span><strong id="portfolio-exposure-pct">0% (0/10)</strong></article>
+      <article class="portfolio-summary-card"><span>Open Stop-Loss Risk</span><strong id="portfolio-open-risk">₹0.00 (0.0%)</strong></article>
     </div>
+
+    <div id="portfolio-sector-exposure" class="sector-exposure-bar"></div>
 
     <form class="portfolio-form" id="portfolio-form" onsubmit="addPortfolioPosition(event)">
       <label>
@@ -457,16 +729,16 @@
       <button class="btn-search" id="portfolio-add" type="submit">Add position</button>
     </form>
 
-    <p class="portfolio-notice" id="portfolio-notice" role="status">Positions are saved only in this browser on this device.</p>
+    <p class="portfolio-notice" id="portfolio-notice" role="status">Positions &amp; risk settings are saved in browser local storage.</p>
     <div class="portfolio-guidance">
-      <strong>Break-even guide:</strong> Your buy price is the nominal break-even exit level before taxes, fees, and slippage. The model stop-loss is shown separately and may be below your buy price; it does not guarantee a loss-free exit. Prices can gap through either level.
+      <strong>Break-even &amp; Freshness Guide:</strong> Nominal break-even excludes taxes, brokerage, and slippage. Quotes display explicit freshness (`Live`, `Delayed`, `EndOfDay`, or `Fallback`) and never mislabel cached quotes as live.
     </div>
 
     <div class="table-responsive portfolio-table-wrap">
       <table class="stock-table portfolio-table">
         <thead>
           <tr>
-            <th>Stock</th>
+            <th>Stock &amp; Sector</th>
             <th>Quantity</th>
             <th>Buy price</th>
             <th>Current price</th>
@@ -474,7 +746,7 @@
             <th>Break-even exit</th>
             <th>Model stop-loss</th>
             <th>Target 1 / 2</th>
-            <th>Signal / status</th>
+            <th>Signal / Freshness</th>
             <th>Action</th>
           </tr>
         </thead>
@@ -483,6 +755,73 @@
     </div>
   </section>
 
+  <!-- TAB 5: SECTORS & ALERTS -->
+  <section id="sectors-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>Sector Strength Ranking &amp; Price/Indicator Alerts</h1>
+        <p>Identify institutional sector leadership across Nifty 500 and manage local price, RSI, and quality score alerts.</p>
+      </div>
+      <button class="btn-search" type="button" onclick="loadSectorStrength()">Refresh Sectors</button>
+    </div>
+
+    <h2 class="sub-section-title">Price &amp; Indicator Alerts</h2>
+    <form class="paper-form" id="alert-form" onsubmit="addAlertRule(event)">
+      <label>Stock Symbol <input id="alert-symbol" type="text" placeholder="e.g. RELIANCE.NS" required></label>
+      <label>Condition
+        <select id="alert-condition">
+          <option value="price_above">Price &gt;= Target</option>
+          <option value="price_below">Price &lt;= Target</option>
+          <option value="rsi_below">RSI (14) &lt;= Threshold</option>
+          <option value="rsi_above">RSI (14) &gt;= Threshold</option>
+          <option value="quality_above">Quality Score &gt;= Threshold</option>
+        </select>
+      </label>
+      <label>Threshold Value <input id="alert-threshold" type="number" step="0.05" required></label>
+      <label>Note <input id="alert-note" type="text" placeholder="e.g. Breakout trigger"></label>
+      <button class="btn-search" type="submit">Add Alert</button>
+    </form>
+
+    <div class="portfolio-table-wrap">
+      <table class="stock-table">
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Rule</th>
+            <th>Threshold</th>
+            <th>Last Checked Value</th>
+            <th>Status</th>
+            <th>Note</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="alerts-tbody"></tbody>
+      </table>
+    </div>
+
+    <h2 class="sub-section-title">Sector Strength Ranking (Nifty 500)</h2>
+    <div class="portfolio-table-wrap">
+      <table class="stock-table">
+        <thead>
+          <tr>
+            <th>Rank</th>
+            <th>Sector</th>
+            <th>Analyzed / Total</th>
+            <th>Avg 24h Chg %</th>
+            <th>Avg Quality Score</th>
+            <th>Bullish Breadth %</th>
+            <th>Strength Score</th>
+            <th>Rating</th>
+          </tr>
+        </thead>
+        <tbody id="sectors-tbody">
+          <tr><td colspan="8" style="text-align:center; padding:1.5rem; color:var(--text-dim);">Loading sector strength ranking...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <script src="/js/dashboard.js"></script>
+  <script src="/js/trading-workbench.js"></script>
 </body>
 </html>
