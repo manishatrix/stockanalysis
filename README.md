@@ -69,3 +69,5 @@ http://localhost:5000
 - `GET /api/market-status` - Returns live NSE/BSE IST market hours status.
 
 The scanner constituent files are stored in `data\nifty500.csv` and `data\nifty50.csv`, sourced from [Nifty Indices](https://www.niftyindices.com/). Refresh these files from the official site when constituents change.
+
+manishatrix is the code and repo owner 
