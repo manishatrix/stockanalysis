@@ -173,6 +173,7 @@ public class StockAnalysisResponse
     public TradeSignal PositionalSignal { get; set; } = new();
     public List<CorporateEventInfo> CorporateEvents { get; set; } = new();
     public DataQualityInfo DataQuality { get; set; } = new();
+    public StockAlgoApproval? AlgoConfirmation { get; set; }
     public bool IsLiveSource { get; set; } = true;
     public string DataSourceName { get; set; } = "Yahoo Finance (NSE)";
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
@@ -204,7 +205,86 @@ public class WatchlistItem
     public int FavourabilityRank { get; set; }
     public string FavourabilityTag { get; set; } = string.Empty;
     public string FreshnessStatus { get; set; } = "EndOfDay";
+    public bool BacktestedAlgoApproved { get; set; }
+    public string AlgoApprovalStatus { get; set; } = "PENDING"; // APPROVED, NOT APPROVED, PENDING
+    public int AlgoConfirmationProbability { get; set; }
+    public decimal AlgoBacktestReturnPct { get; set; }
+    public decimal AlgoBacktestWinRatePct { get; set; }
+    public bool AlgoEntryTriggeredNow { get; set; }
     public bool IsAnalyzed { get; set; }
+}
+
+public class AlgoGenome
+{
+    public decimal RsiMin { get; set; } = 44m;
+    public decimal RsiMax { get; set; } = 68m;
+    public decimal MinVolumeRatio { get; set; } = 1.15m;
+    public decimal AtrStopMultiplier { get; set; } = 1.4m;
+    public decimal Target1R { get; set; } = 1.7m;
+    public decimal Target2R { get; set; } = 2.8m;
+    public int MaxHoldingBars { get; set; } = 15;
+    public bool RequireEma20AboveEma50 { get; set; } = true;
+    public bool RequireAboveEma200 { get; set; } = true;
+    public bool RequireMacdPositive { get; set; } = true;
+    public bool TrailToBreakevenOnT1 { get; set; } = true;
+
+    public string Describe()
+    {
+        return $"RSI [{RsiMin:N0}-{RsiMax:N0}] · Vol >= {MinVolumeRatio:N2}x · SL {AtrStopMultiplier:N2}xATR · T1 {Target1R:N1}R / T2 {Target2R:N1}R · Hold <= {MaxHoldingBars}d" +
+               (RequireEma20AboveEma50 ? " · EMA20>50" : "") +
+               (RequireAboveEma200 ? " · >EMA200" : "") +
+               (RequireMacdPositive ? " · MACD+" : "");
+    }
+}
+
+public class AlgoIterationSnapshot
+{
+    public int Iteration { get; set; }
+    public int CandidatesTested { get; set; }
+    public decimal BestFitness { get; set; }
+    public int PositiveStocksCount { get; set; }
+    public int EvaluatedStocksCount { get; set; }
+    public decimal PositiveStocksPercent { get; set; }
+    public decimal UniverseAvgReturnPercent { get; set; }
+    public decimal UniverseMedianReturnPercent { get; set; }
+    public decimal UniverseWinRatePercent { get; set; }
+    public decimal UniverseProfitFactor { get; set; }
+    public string BestParametersSummary { get; set; } = string.Empty;
+}
+
+public class StockAlgoApproval
+{
+    public string Symbol { get; set; } = string.Empty;
+    public bool BacktestedAlgoApproved { get; set; }
+    public string ApprovalStatus { get; set; } = "NOT APPROVED";
+    public int ConfirmationProbability { get; set; }
+    public decimal FullSampleReturnPct { get; set; }
+    public decimal OutOfSampleReturnPct { get; set; }
+    public decimal WinRatePct { get; set; }
+    public decimal ProfitFactor { get; set; }
+    public int TotalTrades { get; set; }
+    public int OutOfSampleTrades { get; set; }
+    public bool EntryTriggeredNow { get; set; }
+    public string Rationale { get; set; } = string.Empty;
+}
+
+public class UniverseOptimizationResult
+{
+    public DateTime GeneratedAtUtc { get; set; } = DateTime.UtcNow;
+    public int StocksEvaluated { get; set; }
+    public int TotalUniverseStocks { get; set; }
+    public int ApprovedStocksCount { get; set; }
+    public int PositiveReturnStocksCount { get; set; }
+    public decimal PositiveReturnStocksPercent { get; set; }
+    public decimal OutOfSamplePositivePercent { get; set; }
+    public decimal UniverseAvgReturnPercent { get; set; }
+    public decimal UniverseMedianReturnPercent { get; set; }
+    public decimal UniverseWinRatePercent { get; set; }
+    public decimal UniverseProfitFactor { get; set; }
+    public long ExecutionMilliseconds { get; set; }
+    public AlgoGenome BestGenome { get; set; } = new();
+    public List<AlgoIterationSnapshot> Iterations { get; set; } = new();
+    public Dictionary<string, StockAlgoApproval> StockApprovals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public class WatchlistScanStatus

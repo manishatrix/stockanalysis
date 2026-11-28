@@ -8,11 +8,15 @@ public class StockDataService : IStockDataService
 {
     private readonly IMarketDataProvider _marketDataProvider;
     private readonly ITechnicalAnalysisService _taService;
+    private readonly IUniverseAlgoOptimizerService _algoOptimizer;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly List<StockMetadata> _stockUniverse;
 
     private readonly ConcurrentDictionary<string, (StockAnalysisResponse Response, DateTime CachedAt)> _cache = new();
+    private readonly ConcurrentDictionary<string, List<StockQuote>> _universeQuotes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _optimizerLock = new(1, 1);
+    private UniverseOptimizationResult? _latestOptimizationResult;
     private readonly object _watchlistScansLock = new();
     private readonly Dictionary<string, WatchlistScanState> _watchlistScans = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _watchlistConcurrencyGate = new(8);
@@ -72,12 +76,14 @@ public class StockDataService : IStockDataService
     public StockDataService(
         IMarketDataProvider marketDataProvider,
         ITechnicalAnalysisService taService,
+        IUniverseAlgoOptimizerService algoOptimizer,
         ILogger<StockDataService> logger,
         IHostEnvironment environment,
         IHostApplicationLifetime applicationLifetime)
     {
         _marketDataProvider = marketDataProvider;
         _taService = taService;
+        _algoOptimizer = algoOptimizer;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _stockUniverse = LoadStockUniverse(environment.ContentRootPath);
@@ -321,7 +327,12 @@ public class StockDataService : IStockDataService
 
         if (!refreshFromSource && _cache.TryGetValue(cacheKey, out var cached) && (DateTime.UtcNow - cached.CachedAt) < CacheDuration)
         {
-            return CloneAsCachedResponse(cached.Response, cached.CachedAt);
+            var cachedResp = CloneAsCachedResponse(cached.Response, cached.CachedAt);
+            if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var cachedApproval))
+            {
+                cachedResp.AlgoConfirmation = cachedApproval;
+            }
+            return cachedResp;
         }
 
         StockAnalysisResponse response;
@@ -344,6 +355,15 @@ public class StockDataService : IStockDataService
 
             _logger.LogWarning(ex, "Failed to fetch live data for {Symbol}. Falling back to synthetic model.", symbol);
             response = GenerateFallbackResponse(symbol, marketRegime);
+        }
+
+        if (response.Quotes.Count >= 60)
+        {
+            _universeQuotes[symbol] = response.Quotes;
+        }
+        if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var approval))
+        {
+            response.AlgoConfirmation = approval;
         }
 
         _cache[cacheKey] = (response, DateTime.UtcNow);
@@ -465,6 +485,7 @@ public class StockDataService : IStockDataService
             PositionalSignal = original.PositionalSignal,
             CorporateEvents = original.CorporateEvents,
             DataQuality = clonedQuality,
+            AlgoConfirmation = original.AlgoConfirmation,
             IsLiveSource = false,
             DataSourceName = $"{clonedQuality.ProviderName} · Cached ({freshness})",
             LastUpdated = cachedAt
@@ -484,7 +505,83 @@ public class StockDataService : IStockDataService
         }
 
         var state = GetOrStartWatchlistScan(marketRegime);
+        ApplyOptimizationApprovals(state.Items.Values, _latestOptimizationResult);
         return RankWatchlistItems(state.Items.Values, marketRegime);
+    }
+
+    public UniverseOptimizationResult? GetLatestUniverseOptimization() => _latestOptimizationResult;
+
+    public async Task<UniverseOptimizationResult> RunUniverseAlgoOptimizationAsync(int iterations = 8, CancellationToken ct = default)
+    {
+        // Ensure all Nifty 500 symbols have historical OHLCV quotes loaded before evolving across the universe
+        var missingSymbols = _stockUniverse
+            .Where(s => !_universeQuotes.ContainsKey(s.Symbol))
+            .ToList();
+
+        if (missingSymbols.Count > 0)
+        {
+            await Parallel.ForEachAsync(
+                missingSymbols,
+                new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
+                async (stock, token) =>
+                {
+                    await _watchlistConcurrencyGate.WaitAsync(token);
+                    try
+                    {
+                        await GetStockAnalysisAsync(stock.Symbol, "1y", "strong_bullish", token, refreshFromSource: false, includeExtendedData: false);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Skipping {Symbol} during universe quote warmup.", stock.Symbol);
+                    }
+                    finally
+                    {
+                        _watchlistConcurrencyGate.Release();
+                    }
+                });
+        }
+
+        await _optimizerLock.WaitAsync(ct);
+        try
+        {
+            var result = _algoOptimizer.OptimizeUniverse(_universeQuotes, _stockUniverse.Count, iterations);
+            _latestOptimizationResult = result;
+
+            lock (_watchlistScansLock)
+            {
+                foreach (var scan in _watchlistScans.Values)
+                {
+                    ApplyOptimizationApprovals(scan.Items.Values, result);
+                }
+            }
+
+            return result;
+        }
+        finally
+        {
+            _optimizerLock.Release();
+        }
+    }
+
+    private static void ApplyOptimizationApprovals(IEnumerable<WatchlistItem> items, UniverseOptimizationResult? optimization)
+    {
+        if (optimization == null) return;
+        foreach (var item in items)
+        {
+            if (optimization.StockApprovals.TryGetValue(item.Symbol, out var approval))
+            {
+                item.BacktestedAlgoApproved = approval.BacktestedAlgoApproved;
+                item.AlgoApprovalStatus = approval.ApprovalStatus;
+                item.AlgoConfirmationProbability = approval.ConfirmationProbability;
+                item.AlgoBacktestReturnPct = approval.FullSampleReturnPct;
+                item.AlgoBacktestWinRatePct = approval.WinRatePct;
+                item.AlgoEntryTriggeredNow = approval.EntryTriggeredNow;
+            }
+        }
     }
 
     public async Task<List<SectorStrengthItem>> GetSectorStrengthAsync(string marketRegime = "auto", CancellationToken ct = default)
@@ -663,6 +760,21 @@ public class StockDataService : IStockDataService
                         Interlocked.Increment(ref state.ProcessedSymbols);
                     }
                 });
+
+            if (!ct.IsCancellationRequested && _universeQuotes.Count >= 20)
+            {
+                await _optimizerLock.WaitAsync(ct);
+                try
+                {
+                    var optResult = _algoOptimizer.OptimizeUniverse(_universeQuotes, _stockUniverse.Count, iterations: 8);
+                    _latestOptimizationResult = optResult;
+                    ApplyOptimizationApprovals(state.Items.Values, optResult);
+                }
+                finally
+                {
+                    _optimizerLock.Release();
+                }
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

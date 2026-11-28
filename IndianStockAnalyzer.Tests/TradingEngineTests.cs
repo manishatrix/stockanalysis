@@ -241,4 +241,48 @@ public class TradingEngineTests
         Assert.Contains(positional.MultiTimeframe.Timeframes, t => t.Timeframe == "Weekly");
         Assert.Contains(positional.MultiTimeframe.Timeframes, t => t.Timeframe == "Monthly");
     }
+
+    [Fact]
+    public void UniverseAlgoOptimizer_IterativelyOptimizes500Stocks_AndProducesApprovalsAndProbabilities()
+    {
+        var optimizer = new UniverseAlgoOptimizerService();
+        var universe = new Dictionary<string, List<StockQuote>>(StringComparer.OrdinalIgnoreCase);
+
+        // Build 500 synthetic stocks (mix of strong uptrenders, choppy mean-reverters, and downtrenders)
+        for (int s = 0; s < 500; s++)
+        {
+            decimal drift = s < 320 ? 0.0022m : (s < 430 ? 0.0005m : -0.0020m);
+            var quotes = BuildTrendingQuotes(180, 100m + (s % 50) * 10m, drift);
+            // Add periodic volume surges so entry rules trigger
+            for (int b = 40; b < quotes.Count; b += 12)
+            {
+                quotes[b].Volume = 2_400_000;
+            }
+            universe[$"STOCK{s}.NS"] = quotes;
+        }
+
+        var result = optimizer.OptimizeUniverse(universe, 500, iterations: 6);
+
+        Assert.Equal(500, result.StocksEvaluated);
+        Assert.Equal(6, result.Iterations.Count);
+        Assert.Equal(500, result.StockApprovals.Count);
+        // Fitness must be non-decreasing across iterations (elitism preserved)
+        for (int i = 1; i < result.Iterations.Count; i++)
+        {
+            Assert.True(result.Iterations[i].BestFitness >= result.Iterations[i - 1].BestFitness);
+        }
+
+        // Uptrending stocks should achieve approval with higher confirmation probability than downtrending stocks
+        Assert.True(result.ApprovedStocksCount > 0);
+        Assert.True(result.PositiveReturnStocksPercent > 40m);
+
+        var strongStock = result.StockApprovals["STOCK10.NS"];
+        var weakStock = result.StockApprovals["STOCK490.NS"];
+        Assert.InRange(strongStock.ConfirmationProbability, 15, 92);
+        Assert.InRange(weakStock.ConfirmationProbability, 15, 92);
+        Assert.True(strongStock.BacktestedAlgoApproved);
+        Assert.Equal("APPROVED", strongStock.ApprovalStatus);
+        Assert.False(weakStock.BacktestedAlgoApproved);
+        Assert.True(strongStock.ConfirmationProbability > weakStock.ConfirmationProbability);
+    }
 }

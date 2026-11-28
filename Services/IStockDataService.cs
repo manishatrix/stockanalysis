@@ -9,5 +9,7 @@ public interface IStockDataService
     WatchlistScanStatus GetWatchlistScanStatus(string marketRegime = "strong_bullish");
     Task<MarketRegimeInfo> GetMarketRegimeAsync(CancellationToken ct = default);
     Task<List<SectorStrengthItem>> GetSectorStrengthAsync(string marketRegime = "auto", CancellationToken ct = default);
+    Task<UniverseOptimizationResult> RunUniverseAlgoOptimizationAsync(int iterations = 8, CancellationToken ct = default);
+    UniverseOptimizationResult? GetLatestUniverseOptimization();
     List<StockMetadata> SearchSymbols(string query);
 }

@@ -15,6 +15,7 @@ let scannerSignalFilters = {
   swingAction: 'all',
   positionalAction: 'all'
 };
+let algoApprovalFilter = 'all';
 let scannerVolumeSortDirection = 'none';
 let scannerIsComplete = false;
 let scannerPollTimer = null;
@@ -751,6 +752,21 @@ function renderTradeSignal() {
   document.getElementById('risk-grade-badge').textContent = `Grade ${signal.riskGrade || 'B'}`;
   document.getElementById('inst-vol-badge').textContent = signal.institutionalVolumeStatus || 'Normal';
 
+  const algoBadge = document.getElementById('signal-algo-badge');
+  if (algoBadge) {
+    const ac = currentStockData.algoConfirmation;
+    if (ac) {
+      algoBadge.hidden = false;
+      algoBadge.className = `stat-pill algo-pill ${ac.backtestedAlgoApproved ? 'approved' : 'rejected'}`;
+      algoBadge.textContent = ac.backtestedAlgoApproved
+        ? `🧬 Algo Approved (${ac.confirmationProbability}% Prob)`
+        : `🧬 Algo Unapproved (${ac.confirmationProbability}% Prob)`;
+      algoBadge.title = ac.rationale || '';
+    } else {
+      algoBadge.hidden = true;
+    }
+  }
+
   // 100-Point Trade Quality Score
   const qs = signal.qualityScore || {};
   const totalScore = qs.totalScore ?? signal.confidenceScore ?? 50;
@@ -1055,6 +1071,9 @@ async function loadWatchlist() {
       scannerPollTimer = setTimeout(() => loadWatchlist(), 2500);
     } else {
       loadMarketRegime(); // Update breadth & sector leaders once scan completes
+      if (typeof loadUniverseAlgoOptimization === 'function') {
+        loadUniverseAlgoOptimization();
+      }
     }
   } catch (err) {
     if (requestId === watchlistRequestId) {
@@ -1070,7 +1089,7 @@ function renderScannerTable(items) {
   if (!tbody) return;
 
   if (!items || items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:1.5rem; color:#94a3b8;">No stocks matching the selected quantitative criteria.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="13" style="text-align:center; padding:1.5rem; color:#94a3b8;">No stocks matching the selected quantitative criteria.</td></tr>';
     return;
   }
 
@@ -1089,6 +1108,12 @@ function renderScannerTable(items) {
     const qScore = s.tradeQualityScore || 0;
     const qLabel = s.qualityLabel || '';
     const category = s.category || 'EQUITY';
+    const algoStatus = s.algoApprovalStatus || 'PENDING';
+    const algoApproved = Boolean(s.backtestedAlgoApproved);
+    const algoProb = Number(s.algoConfirmationProbability || 0);
+    const algoRet = Number(s.algoBacktestReturnPct || 0);
+    const algoBadgeClass = algoApproved ? 'strong-buy' : (algoStatus === 'PENDING' ? 'hold' : 'sell');
+    const algoLabel = algoApproved ? '✓ APPROVED' : (algoStatus === 'PENDING' ? 'PENDING' : '✗ NOT APPROVED');
 
     return `
       <tr onclick="loadStock('${s.symbol}')">
@@ -1110,6 +1135,10 @@ function renderScannerTable(items) {
         </td>
         <td><span class="tbl-badge ${swingBadgeClass}">${swingAction}</span></td>
         <td><span class="tbl-badge ${posBadgeClass}">${posAction}</span></td>
+        <td>
+          <span class="tbl-badge ${algoBadgeClass}">${algoLabel}</span>
+          ${algoStatus !== 'PENDING' ? `<div style="font-size:0.65rem; color:#94a3b8; margin-top:2px;">${algoProb}% Prob · ${algoRet >= 0 ? '+' : ''}${algoRet.toFixed(1)}% BT${s.algoEntryTriggeredNow ? ' · Active' : ''}</div>` : ''}
+        </td>
         <td style="color:var(--bullish); font-weight:700;">${isAnalyzed ? `₹${(s.target1 || 0).toFixed(1)}` : '--'}</td>
         <td style="color:var(--bearish); font-weight:600;">${isAnalyzed ? `₹${(s.stopLoss || 0).toFixed(1)}` : '--'}</td>
         <td><button class="btn-table-action" onclick="event.stopPropagation(); loadStock('${s.symbol}')">Analyze</button></td>
@@ -1144,6 +1173,8 @@ function applyScannerFilter() {
     filtered = filtered.filter(s => s.category === 'MID CAP');
   } else if (activeCategoryFilter === 'penny') {
     filtered = filtered.filter(s => s.category === 'PENNY / SMALL');
+  } else if (activeCategoryFilter === 'algo') {
+    filtered = filtered.filter(s => Boolean(s.backtestedAlgoApproved));
   } else if (activeCategoryFilter === 'quality75') {
     filtered = filtered.filter(s => (s.tradeQualityScore || 0) >= 75);
   } else if (activeCategoryFilter === 'highprob') {
@@ -1156,6 +1187,16 @@ function applyScannerFilter() {
     ['swingAction', 'positionalAction'].every(key =>
       scannerSignalFilters[key] === 'all' ||
       getScannerSignalCategory(stock, key) === scannerSignalFilters[key]));
+
+  if (algoApprovalFilter !== 'all') {
+    filtered = filtered.filter(stock => {
+      const status = (stock.algoApprovalStatus || 'PENDING').toUpperCase();
+      if (algoApprovalFilter === 'approved') return Boolean(stock.backtestedAlgoApproved);
+      if (algoApprovalFilter === 'not-approved') return !stock.backtestedAlgoApproved && status !== 'PENDING';
+      if (algoApprovalFilter === 'pending') return status === 'PENDING';
+      return true;
+    });
+  }
 
   if (scannerVolumeSortDirection !== 'none') {
     const direction = scannerVolumeSortDirection === 'asc' ? 1 : -1;
@@ -1210,6 +1251,14 @@ function setScannerSignalFilter(key, value) {
   const validFilters = ['all', 'strong-buy', 'buy', 'accumulate', 'hold', 'sell', 'scanning', 'unavailable'];
   if (!Object.prototype.hasOwnProperty.call(scannerSignalFilters, key) || !validFilters.includes(value)) return;
   scannerSignalFilters[key] = value;
+  scannerPage = 1;
+  applyScannerFilter();
+}
+
+function setAlgoApprovalFilter(value) {
+  const valid = ['all', 'approved', 'not-approved', 'pending'];
+  if (!valid.includes(value)) return;
+  algoApprovalFilter = value;
   scannerPage = 1;
   applyScannerFilter();
 }

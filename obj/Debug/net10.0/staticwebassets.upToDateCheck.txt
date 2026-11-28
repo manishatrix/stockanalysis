@@ -1,8 +1,8 @@
-wwwroot\js\trading-workbench.js
-wwwroot\js\dashboard.js
-wwwroot\index.html
 wwwroot\css\dashboard.css
-C:\Users\admin\Desktop\github\stockanalysis\wwwroot\js\dashboard.js
+wwwroot\index.html
+wwwroot\js\dashboard.js
+wwwroot\js\trading-workbench.js
 C:\Users\admin\Desktop\github\stockanalysis\wwwroot\index.html
-C:\Users\admin\Desktop\github\stockanalysis\wwwroot\css\dashboard.css
+C:\Users\admin\Desktop\github\stockanalysis\wwwroot\js\dashboard.js
 C:\Users\admin\Desktop\github\stockanalysis\wwwroot\js\trading-workbench.js
+C:\Users\admin\Desktop\github\stockanalysis\wwwroot\css\dashboard.css

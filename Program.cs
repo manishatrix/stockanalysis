@@ -12,6 +12,7 @@ builder.Services.AddHttpClient("MarketData", client =>
 builder.Services.AddSingleton<IMarketDataProvider, YahooFinanceMarketDataProvider>();
 builder.Services.AddSingleton<ITechnicalAnalysisService, TechnicalAnalysisService>();
 builder.Services.AddSingleton<IPositionSizingService, PositionSizingService>();
+builder.Services.AddSingleton<IUniverseAlgoOptimizerService, UniverseAlgoOptimizerService>();
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
 builder.Services.AddSingleton<IBacktestService, BacktestService>();
 
@@ -117,6 +118,66 @@ app.MapPost("/api/backtest", async ([FromBody] BacktestRequest request, IBacktes
     catch (Exception ex)
     {
         return Results.Problem(detail: ex.Message, title: "Failed to execute historical backtest");
+    }
+});
+
+// 2.9 Iterative 500-Stock Universe Algo Optimizer
+app.MapGet("/api/algo-optimizer", (IStockDataService stockService) =>
+{
+    var latest = stockService.GetLatestUniverseOptimization();
+    if (latest == null)
+    {
+        return Results.Ok(new { isReady = false, message = "Nifty 500 iterative optimization has not completed yet." });
+    }
+    return Results.Ok(new
+    {
+        isReady = true,
+        latest.GeneratedAtUtc,
+        latest.StocksEvaluated,
+        latest.TotalUniverseStocks,
+        latest.ApprovedStocksCount,
+        latest.PositiveReturnStocksCount,
+        latest.PositiveReturnStocksPercent,
+        latest.OutOfSamplePositivePercent,
+        latest.UniverseAvgReturnPercent,
+        latest.UniverseMedianReturnPercent,
+        latest.UniverseWinRatePercent,
+        latest.UniverseProfitFactor,
+        latest.ExecutionMilliseconds,
+        latest.BestGenome,
+        bestParametersSummary = latest.BestGenome.Describe(),
+        latest.Iterations
+    });
+});
+
+app.MapPost("/api/algo-optimizer/run", async ([FromQuery] int? iterations, IStockDataService stockService, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await stockService.RunUniverseAlgoOptimizationAsync(iterations ?? 8, ct);
+        return Results.Ok(new
+        {
+            isReady = true,
+            result.GeneratedAtUtc,
+            result.StocksEvaluated,
+            result.TotalUniverseStocks,
+            result.ApprovedStocksCount,
+            result.PositiveReturnStocksCount,
+            result.PositiveReturnStocksPercent,
+            result.OutOfSamplePositivePercent,
+            result.UniverseAvgReturnPercent,
+            result.UniverseMedianReturnPercent,
+            result.UniverseWinRatePercent,
+            result.UniverseProfitFactor,
+            result.ExecutionMilliseconds,
+            result.BestGenome,
+            bestParametersSummary = result.BestGenome.Describe(),
+            result.Iterations
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to optimize 500-stock universe algorithm");
     }
 });
 

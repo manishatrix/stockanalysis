@@ -688,3 +688,72 @@ function renderAlerts() {
     </tr>
   `).join('');
 }
+
+
+// ---------- 5. 500-Stock Iterative Universe Algo Optimizer ----------
+
+async function loadUniverseAlgoOptimization() {
+  try {
+    const res = await fetch('/api/algo-optimizer');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.isReady) {
+      renderUniverseOptimization(data);
+    }
+  } catch (e) {
+    console.debug('Could not fetch universe algo optimization:', e);
+  }
+}
+
+async function runUniverseAlgoOptimizer() {
+  const btn = document.getElementById('btn-run-universe-algo');
+  const headline = document.getElementById('algo-opt-headline');
+  if (btn) btn.disabled = true;
+  if (headline) headline.textContent = 'Evolving & backtesting strategy across all 500 Nifty stocks (walk-forward 70% IS / 30% OOS)...';
+
+  try {
+    const res = await fetch('/api/algo-optimizer/run?iterations=8', { method: 'POST' });
+    if (!res.ok) throw new Error(`Optimizer failed (${res.status}).`);
+    const data = await res.json();
+    renderUniverseOptimization(data);
+    if (typeof loadWatchlist === 'function') await loadWatchlist();
+    if (typeof loadStock === 'function' && currentSymbol) await loadStock(currentSymbol);
+  } catch (err) {
+    console.error('Universe algo optimization error:', err);
+    if (headline) headline.textContent = `Optimization failed: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderUniverseOptimization(data) {
+  const headline = document.getElementById('algo-opt-headline');
+  const paramsEl = document.getElementById('algo-opt-params');
+  const summaryEl = document.getElementById('bt-universe-summary');
+  const tbody = document.getElementById('bt-evolution-tbody');
+
+  if (headline) {
+    headline.textContent = `${data.positiveReturnStocksCount}/${data.stocksEvaluated} stocks profitable (${data.positiveReturnStocksPercent}% positive · ${data.outOfSamplePositivePercent}% OOS positive) · ${data.approvedStocksCount} Approved · Avg Ret ${data.universeAvgReturnPercent >= 0 ? '+' : ''}${data.universeAvgReturnPercent}% · ${data.executionMilliseconds}ms`;
+  }
+  if (paramsEl) {
+    paramsEl.textContent = `Evolved Rule: ${data.bestParametersSummary || ''}`;
+  }
+  if (summaryEl) {
+    summaryEl.textContent = `Evaluated ${data.stocksEvaluated} of ${data.totalUniverseStocks} stocks in ${data.executionMilliseconds}ms · Win Rate ${data.universeWinRatePercent}% · Profit Factor ${data.universeProfitFactor} · Rule: ${data.bestParametersSummary || ''}`;
+  }
+  if (tbody && Array.isArray(data.iterations)) {
+    tbody.innerHTML = data.iterations.map(it => `
+      <tr>
+        <td><b>Gen #${it.iteration}</b></td>
+        <td>${it.candidatesTested}</td>
+        <td><b>${it.bestFitness}</b></td>
+        <td class="portfolio-positive">${it.positiveStocksCount}/${it.evaluatedStocksCount} (${it.positiveStocksPercent}%)</td>
+        <td class="${it.universeAvgReturnPercent >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${it.universeAvgReturnPercent >= 0 ? '+' : ''}${it.universeAvgReturnPercent}%</td>
+        <td>${it.universeMedianReturnPercent >= 0 ? '+' : ''}${it.universeMedianReturnPercent}%</td>
+        <td>${it.universeWinRatePercent}%</td>
+        <td>${it.universeProfitFactor}</td>
+        <td style="font-size:0.72rem; color:var(--text-muted);">${it.bestParametersSummary}</td>
+      </tr>
+    `).join('');
+  }
+}

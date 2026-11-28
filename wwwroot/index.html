@@ -285,6 +285,7 @@
             <span class="stat-pill grade-badge" id="risk-grade-badge">Grade --</span>
             <span class="stat-pill ev-badge" id="ev-metric">--% EV</span>
             <span class="stat-pill inst-badge" id="inst-vol-badge">Volume Activity</span>
+            <span class="stat-pill algo-pill" id="signal-algo-badge" hidden>🧬 Algo: --</span>
           </div>
         </div>
 
@@ -406,15 +407,28 @@
           <small class="scanner-scope-note" id="scanner-scope-note">Loading official Nifty 500 constituents...</small>
         </div>
 
-        <div class="filter-pills">
-          <button class="f-pill active" onclick="setScannerFilter('all', this)">All Equities</button>
-          <button class="f-pill" onclick="setScannerFilter('quality75', this)">⭐ Quality ≥ 75</button>
-          <button class="f-pill" onclick="setScannerFilter('penny', this)">⚡ Penny &amp; Small (&lt; ₹150)</button>
-          <button class="f-pill" onclick="setScannerFilter('midcap', this)">🚀 Mid-Cap Stars</button>
-          <button class="f-pill" onclick="setScannerFilter('nifty50', this)">🏛️ Nifty 50 Bluechips</button>
-          <button class="f-pill" onclick="setScannerFilter('highprob', this)">🎯 High Win-Rate (≥68%)</button>
-          <button class="f-pill" onclick="setScannerFilter('volume', this)">🔥 Institutional Volume</button>
+        <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+          <button type="button" id="btn-run-universe-algo" class="btn-search" style="font-size:0.75rem; padding:0.4rem 0.8rem;" onclick="runUniverseAlgoOptimizer()">🧬 Auto-Evolve 500-Stock Algo</button>
+          <div class="filter-pills">
+            <button class="f-pill active" onclick="setScannerFilter('all', this)">All Equities</button>
+            <button class="f-pill" onclick="setScannerFilter('algo', this)">🧬 Algo Approved</button>
+            <button class="f-pill" onclick="setScannerFilter('quality75', this)">⭐ Quality ≥ 75</button>
+            <button class="f-pill" onclick="setScannerFilter('penny', this)">⚡ Penny &amp; Small (&lt; ₹150)</button>
+            <button class="f-pill" onclick="setScannerFilter('midcap', this)">🚀 Mid-Cap Stars</button>
+            <button class="f-pill" onclick="setScannerFilter('nifty50', this)">🏛️ Nifty 50 Bluechips</button>
+            <button class="f-pill" onclick="setScannerFilter('highprob', this)">🎯 High Win-Rate (≥68%)</button>
+            <button class="f-pill" onclick="setScannerFilter('volume', this)">🔥 Institutional Volume</button>
+          </div>
         </div>
+      </div>
+
+      <!-- 500-Stock Iterative Self-Tuning Algorithm Summary Strip -->
+      <div class="algo-optimizer-strip" id="algo-optimizer-strip">
+        <div>
+          <span class="radar-tag">🧬 500-STOCK ITERATIVE WALK-FORWARD ALGO</span>
+          <strong id="algo-opt-headline" style="margin-left:0.5rem; font-size:0.8rem;">Awaiting Nifty 500 history scan to auto-evolve parameters...</strong>
+        </div>
+        <div id="algo-opt-params" style="font-size:0.73rem; color:var(--text-muted);"></div>
       </div>
 
       <div class="table-responsive">
@@ -458,6 +472,15 @@
                   <option value="unavailable">Unavailable</option>
                 </select>
               </th>
+              <th class="signal-filter-heading">
+                <label class="signal-filter-label" for="algo-approval-filter">Backtested Algo Approved</label>
+                <select class="signal-filter-select" id="algo-approval-filter" aria-label="Filter by Backtested Algo Approved" onchange="setAlgoApprovalFilter(this.value)">
+                  <option value="all">All</option>
+                  <option value="approved">Approved</option>
+                  <option value="not-approved">Not Approved</option>
+                  <option value="pending">Pending</option>
+                </select>
+              </th>
               <th>Target 1</th>
               <th>Stop Loss</th>
               <th>Action</th>
@@ -465,7 +488,7 @@
           </thead>
           <tbody id="scanner-tbody">
             <tr>
-              <td colspan="12" style="text-align:center; padding:2rem; color:var(--text-dim);">
+              <td colspan="13" style="text-align:center; padding:2rem; color:var(--text-dim);">
                 Loading and analyzing Nifty 500 constituents...
               </td>
             </tr>
@@ -601,6 +624,37 @@
             </tr>
           </thead>
           <tbody id="bt-trades-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 500-Stock Iterative Algorithm Evolution Log -->
+    <div class="chart-card" style="padding:1rem; margin-top:0.5rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.6rem;">
+        <div>
+          <div class="section-head">500-Stock Iterative Universe Algo Evolution</div>
+          <small style="color:var(--text-dim); font-size:0.74rem;" id="bt-universe-summary">Run or wait for the Nifty 500 scan to inspect iterative self-tuning across all 500 stocks.</small>
+        </div>
+        <button type="button" class="btn-search" onclick="runUniverseAlgoOptimizer()">🧬 Evolve Across 500 Stocks</button>
+      </div>
+      <div class="table-responsive">
+        <table class="stock-table">
+          <thead>
+            <tr>
+              <th>Iteration</th>
+              <th>Candidates</th>
+              <th>Fitness</th>
+              <th>Positive Stocks</th>
+              <th>Avg Return %</th>
+              <th>Median Return %</th>
+              <th>Universe Win Rate</th>
+              <th>Profit Factor</th>
+              <th>Best Evolved Parameters</th>
+            </tr>
+          </thead>
+          <tbody id="bt-evolution-tbody">
+            <tr><td colspan="9" class="portfolio-empty">No 500-stock evolution run recorded yet.</td></tr>
+          </tbody>
         </table>
       </div>
     </div>
