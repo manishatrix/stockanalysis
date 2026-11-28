@@ -11,5 +11,6 @@ public interface IStockDataService
     Task<List<SectorStrengthItem>> GetSectorStrengthAsync(string marketRegime = "auto", CancellationToken ct = default);
     Task<UniverseOptimizationResult> RunUniverseAlgoOptimizationAsync(int iterations = 8, CancellationToken ct = default);
     UniverseOptimizationResult? GetLatestUniverseOptimization();
+    Task<UnifiedBuyRankingsResponse> GetUnifiedBuyRankingsAsync(string marketRegime = "auto", decimal capital = 500000m, decimal riskPerTradePct = 1.0m, CancellationToken ct = default);
     List<StockMetadata> SearchSymbols(string query);
 }

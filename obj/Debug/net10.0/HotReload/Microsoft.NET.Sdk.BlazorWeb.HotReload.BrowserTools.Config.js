@@ -13,7 +13,7 @@
 import { startBrowserTools } from './Microsoft.NET.Sdk.BlazorWeb.HotReload.BrowserTools.js';
 
 export const browserToolsConfiguration = {
-  publicKey: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1CVhu6KVZnKT5hNfSQZWBs7BqGt7kvt+juMWReae9Lm9f0EfK790pQKAFkBd3peMVMaQ1gXtdtOS0BbsIRH+f3Cb1bNuCnlzdL81NXGVPiAz2C0y30DnYPxy7aTyDeXJgzhp1m0/daPS1RvO1uIjL8HxTlBfWeqiJVl6bV0Iu62HSXFhUVzIE9XdqR5hsL8hegy1/p4uGGTiRz65NcncFV3GVfAq+9ePIzOABZ0q1DPANFsm3WYUHA0LzaGXAeOxfaDW3Lmq9rfLkREDryHTAILOIiPAFdGYQOtUGK/63Ehrei53HxzN8P548jAKVEvBkbo7H73TyzOuTWEXFeDgwQIDAQAB',
+  publicKey: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAweedusjEi6CdnL0rN7N8fn4heEkWG4HXUlEIBtvzSisnLigUtthhXTBKTutkirgFE/Gdg5D7v8ZdP7MpW+gE+cZXhp1bkWwNeSikKdLZJ6QnBv9pbismAse8rXAHpRdkLFa3+kmtPK2jjm8EW/ed7w8xSNScsEvZgP+Svum9vg2hkBqSWLlnO1BdHat+d6Uw7oy/J7fbwoP/FBLX0f3GV+cEtkNf5dWZ1SZ7t4hCwAE9jB2N+eDZ9F7vGnpu2E4Cr5OiQMrpPendVvB2U81jhnv0bwT3fOJObeIx3MTCzBCV4XmkuJvjs85S4AXqtVa8Z/pDeu4Z3ezGVB/uEbnjIQIDAQAB',
   connectPath: '/_framework/dotnet-browser-tools/connect',
   clearCachePath: '/_framework/dotnet-browser-tools/clear-cache',
   moduleUrl: import.meta.url,

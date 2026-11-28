@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("IndianStockAnalyzer.Tests")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+9c28f4c261f363156e599de1c5f7b0abc043724d")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+b9b0fcbede9647d48bfee94095c4ad5f6053405f")]
 [assembly: System.Reflection.AssemblyProductAttribute("IndianStockAnalyzer.Tests")]
 [assembly: System.Reflection.AssemblyTitleAttribute("IndianStockAnalyzer.Tests")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

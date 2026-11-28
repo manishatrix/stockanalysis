@@ -285,4 +285,53 @@ public class TradingEngineTests
         Assert.False(weakStock.BacktestedAlgoApproved);
         Assert.True(strongStock.ConfirmationProbability > weakStock.ConfirmationProbability);
     }
+
+    [Fact]
+    public void UnifiedBuyRanking_RanksApprovedNonExtendedLeaderAboveExtendedOrRejected()
+    {
+        var sizing = new PositionSizingService();
+        var itemTop = new WatchlistItem
+        {
+            Symbol = "TOP.NS", DisplayName = "TOP", Name = "Top Leader", Sector = "Banking", Category = "NIFTY 50",
+            Price = 500m, ChangePercent = 2.1m, SwingAction = "STRONG BUY", PositionalAction = "BUY",
+            TradeQualityScore = 88, StopLoss = 480m, Target1 = 540m, RiskReward = 2.0m, IsAnalyzed = true
+        };
+        var fullTop = new StockAnalysisResponse
+        {
+            Symbol = "TOP.NS",
+            SwingSignal = new TradeSignal
+            {
+                Action = "STRONG BUY", StopLoss = 480m, StopLossPercent = 4.0m, Target1 = 540m, Target2 = 570m, RiskRewardRatio = 2.0m,
+                QualityScore = new TradeQualityScore { TotalScore = 88 },
+                EntryZone = new EntryZone { IdealEntry = 500m, AcceptableRangeMin = 496m, AcceptableRangeMax = 504m, NoChasePrice = 510m, IsExtendedAboveNoChase = false },
+                MultiTimeframe = new MultiTimeframeConfirmation { AlignedCount = 3, TotalCount = 3 }
+            }
+        };
+        var evoTop = new StockResearchReport
+        {
+            Symbol = "TOP.NS", BacktestedAlgoApproved = true, ApprovalStatus = "APPROVED FOR PAPER TRADING",
+            EntryTriggeredNow = true, CalibratedProbabilityPct = 68, ProbabilitySampleSize = 12, HoldoutReturnPct = 8.5m
+        };
+        var secLead = new SectorStrengthItem { Sector = "Banking", StrengthRating = "Leading", StrengthScore = 78m };
+
+        var itemRejected = new WatchlistItem
+        {
+            Symbol = "REJ.NS", DisplayName = "REJ", Name = "Rejected Ext", Sector = "Metals", Category = "MID CAP",
+            Price = 500m, ChangePercent = 0.5m, SwingAction = "HOLD / NEUTRAL", PositionalAction = "HOLD / NEUTRAL",
+            TradeQualityScore = 55, StopLoss = 470m, Target1 = 530m, RiskReward = 1.0m, IsAnalyzed = true
+        };
+        var evoRejected = new StockResearchReport
+        {
+            Symbol = "REJ.NS", BacktestedAlgoApproved = false, ApprovalStatus = "REJECTED",
+            EntryTriggeredNow = false, CalibratedProbabilityPct = 35, ProbabilitySampleSize = 10, HoldoutReturnPct = -6.0m
+        };
+
+        var topRec = StockDataService.BuildUnifiedRecommendation(itemTop, fullTop, secLead, evoTop, 500000m, 1.0m, sizing);
+        var rejRec = StockDataService.BuildUnifiedRecommendation(itemRejected, null, null, evoRejected, 500000m, 1.0m, sizing);
+
+        Assert.Equal("🔥 TOP BUY TODAY", topRec.ActionVerdict);
+        Assert.Equal(250, topRec.RecommendedShares);
+        Assert.True(topRec.UnifiedScore > rejRec.UnifiedScore);
+        Assert.NotEqual("🔥 TOP BUY TODAY", rejRec.ActionVerdict);
+    }
 }

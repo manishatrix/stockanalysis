@@ -467,3 +467,66 @@ public class BacktestResult
     public List<BacktestEquityPoint> EquityCurve { get; set; } = new();
     public List<BacktestTrade> Trades { get; set; } = new();
 }
+
+public class UnifiedBuyRecommendation
+{
+    public int Rank { get; set; }
+    public string Symbol { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public string CompanyName { get; set; } = string.Empty;
+    public string Sector { get; set; } = string.Empty;
+    public string Category { get; set; } = string.Empty;
+    public decimal CurrentPrice { get; set; }
+    public decimal ChangePercent { get; set; }
+    public string RecommendedMode { get; set; } = "Swing"; // Swing or Positional
+    public string ActionVerdict { get; set; } = string.Empty; // 🔥 TOP BUY TODAY, ✅ STRONG CANDIDATE, 👀 WAIT PULLBACK, ⛔ AVOID
+    public decimal UnifiedScore { get; set; } // 0 - 100
+    public int TechnicalQualityScore { get; set; }
+    public string SwingAction { get; set; } = string.Empty;
+    public string PositionalAction { get; set; } = string.Empty;
+    public string SetupType { get; set; } = string.Empty;
+    public decimal IdealEntry { get; set; }
+    public decimal EntryRangeMin { get; set; }
+    public decimal EntryRangeMax { get; set; }
+    public decimal NoChasePrice { get; set; }
+    public bool IsExtendedAboveNoChase { get; set; }
+    public decimal StopLoss { get; set; }
+    public decimal StopLossPercent { get; set; }
+    public bool ExceedsMaxRiskLimit { get; set; }
+    public decimal Target1 { get; set; }
+    public decimal Target2 { get; set; }
+    public decimal RiskRewardRatio { get; set; }
+    public int MtfAlignedCount { get; set; }
+    public int MtfTotalCount { get; set; }
+    public string SectorRating { get; set; } = "Neutral";
+    public decimal SectorStrengthScore { get; set; }
+    public string EvolutionStatus { get; set; } = "NOT RUN";
+    public bool BacktestedAlgoApproved { get; set; }
+    public bool EvolutionEntryTriggeredNow { get; set; }
+    public int UnseenProbabilityPct { get; set; }
+    public int UnseenSampleSize { get; set; }
+    public decimal HoldoutReturnPct { get; set; }
+    public int RecommendedShares { get; set; }
+    public decimal PositionValueInr { get; set; }
+    public decimal RiskAmountInr { get; set; }
+    public string FreshnessStatus { get; set; } = "EndOfDay";
+    public string WhyRankedHere { get; set; } = string.Empty;
+}
+
+public class UnifiedBuyRankingsResponse
+{
+    public DateTime GeneratedAtUtc { get; set; } = DateTime.UtcNow;
+    public string MarketRegime { get; set; } = "weak_bullish";
+    public string RegimeDisplayName { get; set; } = string.Empty;
+    public string RegimeGuidance { get; set; } = string.Empty;
+    public bool EvolutionDataAvailable { get; set; }
+    public string EvolutionSummary { get; set; } = string.Empty;
+    public int TotalScannedStocks { get; set; }
+    public int TopBuyTodayCount { get; set; }
+    public int StrongCandidateCount { get; set; }
+    public int WaitPullbackCount { get; set; }
+    public bool IsScanning { get; set; }
+    public string Disclaimer { get; set; } =
+        "Quantitative decision-support ranking combining live technical quality, entry zones, sector strength, and unseen walk-forward/holdout validation. Not guaranteed financial advice.";
+    public List<UnifiedBuyRecommendation> Recommendations { get; set; } = new();
+}

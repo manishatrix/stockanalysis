@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using IndianStockAnalyzer.Models;
+using IndianStockAnalyzer.Services.Evolution;
 
 namespace IndianStockAnalyzer.Services;
 
@@ -8,12 +9,15 @@ public class StockDataService : IStockDataService
 {
     private readonly IMarketDataProvider _marketDataProvider;
     private readonly ITechnicalAnalysisService _taService;
+    private readonly IPositionSizingService _positionSizingService;
     private readonly IUniverseAlgoOptimizerService _algoOptimizer;
+    private readonly IEvolutionEngineService _evolutionEngine;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly List<StockMetadata> _stockUniverse;
 
     private readonly ConcurrentDictionary<string, (StockAnalysisResponse Response, DateTime CachedAt)> _cache = new();
+    private readonly ConcurrentDictionary<string, StockAnalysisResponse> _latestAnalysisBySymbol = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, List<StockQuote>> _universeQuotes = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _optimizerLock = new(1, 1);
     private UniverseOptimizationResult? _latestOptimizationResult;
@@ -76,14 +80,18 @@ public class StockDataService : IStockDataService
     public StockDataService(
         IMarketDataProvider marketDataProvider,
         ITechnicalAnalysisService taService,
+        IPositionSizingService positionSizingService,
         IUniverseAlgoOptimizerService algoOptimizer,
+        IEvolutionEngineService evolutionEngine,
         ILogger<StockDataService> logger,
         IHostEnvironment environment,
         IHostApplicationLifetime applicationLifetime)
     {
         _marketDataProvider = marketDataProvider;
         _taService = taService;
+        _positionSizingService = positionSizingService;
         _algoOptimizer = algoOptimizer;
+        _evolutionEngine = evolutionEngine;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _stockUniverse = LoadStockUniverse(environment.ContentRootPath);
@@ -328,10 +336,7 @@ public class StockDataService : IStockDataService
         if (!refreshFromSource && _cache.TryGetValue(cacheKey, out var cached) && (DateTime.UtcNow - cached.CachedAt) < CacheDuration)
         {
             var cachedResp = CloneAsCachedResponse(cached.Response, cached.CachedAt);
-            if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var cachedApproval))
-            {
-                cachedResp.AlgoConfirmation = cachedApproval;
-            }
+            cachedResp.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol);
             return cachedResp;
         }
 
@@ -361,11 +366,9 @@ public class StockDataService : IStockDataService
         {
             _universeQuotes[symbol] = response.Quotes;
         }
-        if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var approval))
-        {
-            response.AlgoConfirmation = approval;
-        }
+        response.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol);
 
+        _latestAnalysisBySymbol[symbol] = response;
         _cache[cacheKey] = (response, DateTime.UtcNow);
         return response;
     }
@@ -505,8 +508,37 @@ public class StockDataService : IStockDataService
         }
 
         var state = GetOrStartWatchlistScan(marketRegime);
-        ApplyOptimizationApprovals(state.Items.Values, _latestOptimizationResult);
+        ApplyOptimizationApprovals(state.Items.Values, _latestOptimizationResult, _evolutionEngine.GetCurrentExperiment());
         return RankWatchlistItems(state.Items.Values, marketRegime);
+    }
+
+    private StockAlgoApproval? ResolveStockAlgoConfirmation(string symbol)
+    {
+        var exp = _evolutionEngine.GetCurrentExperiment();
+        var stockReport = exp?.StockReports.FirstOrDefault(r => r.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+        if (stockReport != null)
+        {
+            return new StockAlgoApproval
+            {
+                Symbol = stockReport.Symbol,
+                BacktestedAlgoApproved = stockReport.BacktestedAlgoApproved,
+                ApprovalStatus = stockReport.ApprovalStatus,
+                ConfirmationProbability = stockReport.CalibratedProbabilityPct,
+                FullSampleReturnPct = stockReport.NetReturnPct,
+                OutOfSampleReturnPct = stockReport.OutOfSampleReturnPct,
+                WinRatePct = stockReport.WinRatePct,
+                ProfitFactor = stockReport.ProfitFactor,
+                TotalTrades = stockReport.TotalTrades,
+                EntryTriggeredNow = stockReport.EntryTriggeredNow,
+                Rationale = stockReport.Rationale
+            };
+        }
+
+        if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var approval))
+        {
+            return approval;
+        }
+        return null;
     }
 
     public UniverseOptimizationResult? GetLatestUniverseOptimization() => _latestOptimizationResult;
@@ -555,7 +587,7 @@ public class StockDataService : IStockDataService
             {
                 foreach (var scan in _watchlistScans.Values)
                 {
-                    ApplyOptimizationApprovals(scan.Items.Values, result);
+                    ApplyOptimizationApprovals(scan.Items.Values, result, _evolutionEngine.GetCurrentExperiment());
                 }
             }
 
@@ -567,12 +599,28 @@ public class StockDataService : IStockDataService
         }
     }
 
-    private static void ApplyOptimizationApprovals(IEnumerable<WatchlistItem> items, UniverseOptimizationResult? optimization)
+    private static void ApplyOptimizationApprovals(
+        IEnumerable<WatchlistItem> items,
+        UniverseOptimizationResult? optimization,
+        EvolutionExperimentRecord? evolutionExperiment = null)
     {
-        if (optimization == null) return;
+        var evoBySymbol = evolutionExperiment?.StockReports?
+            .ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase);
+
         foreach (var item in items)
         {
-            if (optimization.StockApprovals.TryGetValue(item.Symbol, out var approval))
+            if (evoBySymbol != null && evoBySymbol.TryGetValue(item.Symbol, out var report))
+            {
+                item.BacktestedAlgoApproved = report.BacktestedAlgoApproved;
+                item.AlgoApprovalStatus = report.ApprovalStatus;
+                item.AlgoConfirmationProbability = report.CalibratedProbabilityPct;
+                item.AlgoBacktestReturnPct = report.NetReturnPct;
+                item.AlgoBacktestWinRatePct = report.WinRatePct;
+                item.AlgoEntryTriggeredNow = report.EntryTriggeredNow;
+                continue;
+            }
+
+            if (optimization != null && optimization.StockApprovals.TryGetValue(item.Symbol, out var approval))
             {
                 item.BacktestedAlgoApproved = approval.BacktestedAlgoApproved;
                 item.AlgoApprovalStatus = approval.ApprovalStatus;
@@ -588,6 +636,251 @@ public class StockDataService : IStockDataService
     {
         var items = await GetWatchlistAsync(marketRegime, ct);
         return ComputeSectorStrength(items);
+    }
+
+    public async Task<UnifiedBuyRankingsResponse> GetUnifiedBuyRankingsAsync(
+        string marketRegime = "auto",
+        decimal capital = 500000m,
+        decimal riskPerTradePct = 1.0m,
+        CancellationToken ct = default)
+    {
+        var regimeInfo = await GetMarketRegimeAsync(ct);
+        string resolvedRegime = string.Equals(marketRegime, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(marketRegime)
+            ? regimeInfo.DetectedRegime
+            : _taService.NormalizeRegime(marketRegime);
+
+        var watchlist = await GetWatchlistAsync(resolvedRegime, ct);
+        var scanStatus = GetWatchlistScanStatus(resolvedRegime);
+        var sectors = ComputeSectorStrength(watchlist).ToDictionary(s => s.Sector, StringComparer.OrdinalIgnoreCase);
+
+        var evoExp = _evolutionEngine.GetCurrentExperiment();
+        var evoReports = evoExp?.StockReports?
+            .ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase);
+
+        var recommendations = new List<UnifiedBuyRecommendation>();
+        foreach (var item in watchlist.Where(w => w.IsAnalyzed))
+        {
+            _latestAnalysisBySymbol.TryGetValue(item.Symbol, out var fullAnalysis);
+            sectors.TryGetValue(item.Sector, out var sectorInfo);
+            StockResearchReport? evoReport = null;
+            evoReports?.TryGetValue(item.Symbol, out evoReport);
+
+            var rec = BuildUnifiedRecommendation(
+                item,
+                fullAnalysis,
+                sectorInfo,
+                evoReport,
+                capital,
+                riskPerTradePct,
+                _positionSizingService);
+            recommendations.Add(rec);
+        }
+
+        var ordered = recommendations
+            .OrderByDescending(r => r.UnifiedScore)
+            .ThenByDescending(r => r.BacktestedAlgoApproved && r.EvolutionEntryTriggeredNow)
+            .ThenByDescending(r => r.TechnicalQualityScore)
+            .ThenByDescending(r => r.UnseenProbabilityPct)
+            .ToList();
+
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            ordered[i].Rank = i + 1;
+        }
+
+        return new UnifiedBuyRankingsResponse
+        {
+            GeneratedAtUtc = DateTime.UtcNow,
+            MarketRegime = resolvedRegime,
+            RegimeDisplayName = regimeInfo.DisplayName,
+            RegimeGuidance = regimeInfo.RecommendedStrategy,
+            EvolutionDataAvailable = evoReports != null && evoReports.Count > 0,
+            EvolutionSummary = evoExp != null
+                ? $"{evoExp.LifecycleState} · {evoExp.StockReports.Count(r => r.BacktestedAlgoApproved)} Approved · {evoExp.BestOverallGenome?.Summary ?? ""}"
+                : "Evolution Lab not run yet (ranking uses live technicals, entry zones, MTF & sector strength).",
+            TotalScannedStocks = ordered.Count,
+            TopBuyTodayCount = ordered.Count(r => r.ActionVerdict == "🔥 TOP BUY TODAY"),
+            StrongCandidateCount = ordered.Count(r => r.ActionVerdict == "✅ STRONG CANDIDATE"),
+            WaitPullbackCount = ordered.Count(r => r.ActionVerdict == "👀 WAIT PULLBACK"),
+            IsScanning = scanStatus.IsScanning,
+            Recommendations = ordered
+        };
+    }
+
+    public static UnifiedBuyRecommendation BuildUnifiedRecommendation(
+        WatchlistItem item,
+        StockAnalysisResponse? fullAnalysis,
+        SectorStrengthItem? sectorInfo,
+        StockResearchReport? evoReport,
+        decimal capital,
+        decimal riskPerTradePct,
+        IPositionSizingService sizingService)
+    {
+        var swing = fullAnalysis?.SwingSignal;
+        var pos = fullAnalysis?.PositionalSignal;
+
+        // Pick stronger mode between Swing and Positional for this stock
+        bool usePositional = pos != null &&
+                             (pos.QualityScore.TotalScore > (swing?.QualityScore.TotalScore ?? item.TradeQualityScore) + 3 ||
+                              (pos.Action.Contains("BUY") && !(swing?.Action.Contains("BUY") ?? false)));
+        var bestSignal = usePositional ? pos : swing;
+        string recMode = usePositional ? "Positional" : "Swing";
+
+        int techQuality = bestSignal?.QualityScore.TotalScore ?? item.TradeQualityScore;
+        string activeAction = bestSignal?.Action ?? (usePositional ? item.PositionalAction : item.SwingAction);
+        decimal entry = bestSignal?.EntryZone.IdealEntry > 0 ? bestSignal.EntryZone.IdealEntry : (bestSignal?.SuggestedEntry ?? item.Price);
+        decimal rangeMin = bestSignal?.EntryZone.AcceptableRangeMin > 0 ? bestSignal.EntryZone.AcceptableRangeMin : Math.Round(item.Price * 0.992m, 2);
+        decimal rangeMax = bestSignal?.EntryZone.AcceptableRangeMax > 0 ? bestSignal.EntryZone.AcceptableRangeMax : Math.Round(item.Price * 1.008m, 2);
+        decimal noChase = bestSignal?.EntryZone.NoChasePrice > 0 ? bestSignal.EntryZone.NoChasePrice : Math.Round(item.Price * 1.02m, 2);
+        bool isExtended = bestSignal?.EntryZone.IsExtendedAboveNoChase ?? false;
+        decimal sl = bestSignal?.StopLoss ?? item.StopLoss;
+        decimal slPct = bestSignal?.StopLossPercent ?? (item.Price > 0 && sl > 0 ? Math.Round((item.Price - sl) / item.Price * 100m, 2) : 0m);
+        bool exceedsRisk = bestSignal?.ExceedsMaxRiskLimit ?? false;
+        decimal t1 = bestSignal?.Target1 ?? item.Target1;
+        decimal t2 = bestSignal?.Target2 ?? Math.Round(t1 * 1.04m, 2);
+        decimal rrr = bestSignal?.RiskRewardRatio ?? item.RiskReward;
+        int mtfAligned = bestSignal?.MultiTimeframe?.AlignedCount ?? 0;
+        int mtfTotal = bestSignal?.MultiTimeframe?.TotalCount ?? 3;
+
+        string secRating = sectorInfo?.StrengthRating ?? "Neutral";
+        decimal secScore = sectorInfo?.StrengthScore ?? 50m;
+
+        bool evoApproved = evoReport?.BacktestedAlgoApproved ?? item.BacktestedAlgoApproved;
+        bool evoEntryNow = evoReport?.EntryTriggeredNow ?? item.AlgoEntryTriggeredNow;
+        string evoStatus = evoReport?.ApprovalStatus ?? item.AlgoApprovalStatus;
+        int unseenProb = evoReport?.CalibratedProbabilityPct ?? item.AlgoConfirmationProbability;
+        int unseenN = evoReport?.ProbabilitySampleSize ?? 0;
+        decimal holdoutRet = evoReport?.HoldoutReturnPct ?? item.AlgoBacktestReturnPct;
+
+        // Unified Conviction Score (0 - 100) combining all platform layers
+        decimal score = 0.35m * techQuality;
+
+        bool isBuy = activeAction.Contains("BUY") && !activeAction.Contains("AVOID") && !activeAction.Contains("SELL");
+        bool isAccum = activeAction.Contains("ACCUMULATE");
+        bool isAvoid = activeAction.Contains("SELL") || activeAction.Contains("AVOID") || activeAction.Contains("CASH");
+
+        if (isBuy && !isExtended) score += 20m;
+        else if (isAccum && !isExtended) score += 14m;
+        else if (isBuy || isAccum) score += 7m;
+        else if (isAvoid) score -= 24m;
+        else score += 5m; // HOLD
+
+        if (evoApproved)
+        {
+            score += 14m;
+            if (evoEntryNow) score += 6m;
+        }
+        else if (evoStatus == "REJECTED")
+        {
+            score -= 8m;
+        }
+
+        if (unseenProb > 0) score += Math.Clamp(unseenProb * 0.10m, 0m, 8.5m);
+        if (holdoutRet > 0) score += 3m;
+
+        if (secRating == "Leading") score += 5m;
+        else if (secRating == "Improving") score += 3m;
+        else if (secRating == "Lagging") score -= 3m;
+
+        if (mtfAligned >= 3) score += 5m;
+        else if (mtfAligned == 2) score += 3m;
+
+        if (exceedsRisk) score -= 7m;
+        if (isExtended) score -= 9m;
+
+        decimal finalScore = Math.Round(Math.Clamp(score, 1m, 99m), 1);
+
+        string verdict;
+        if (isAvoid || finalScore < 42m)
+        {
+            verdict = "⛔ AVOID";
+        }
+        else if (isExtended || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
+        {
+            verdict = "👀 WAIT PULLBACK";
+        }
+        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && evoStatus != "REJECTED")
+        {
+            verdict = "🔥 TOP BUY TODAY";
+        }
+        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved))
+        {
+            verdict = "✅ STRONG CANDIDATE";
+        }
+        else
+        {
+            verdict = "👀 WAIT PULLBACK";
+        }
+
+        var sizing = sizingService.Calculate(new PositionSizingRequest
+        {
+            Capital = capital,
+            RiskPerTradePercent = riskPerTradePct,
+            MaxPortfolioExposurePercent = 100m,
+            MaxSectorExposurePercent = 25m,
+            MaxConcurrentPositions = 10,
+            EntryPrice = entry,
+            StopLossPrice = sl
+        });
+
+        var reasons = new List<string>
+        {
+            $"{recMode} {activeAction} (Quality {techQuality}/100, RRR 1:{rrr:N1})"
+        };
+        if (evoApproved)
+            reasons.Add($"Evolution Approved ({unseenProb}% unseen prob, n={unseenN}{(evoEntryNow ? ", Active Now" : "")})");
+        else if (evoStatus == "REJECTED")
+            reasons.Add($"Evolution Rejected ({unseenProb}% unseen prob)");
+        if (secRating is "Leading" or "Improving")
+            reasons.Add($"{secRating} Sector ({item.Sector})");
+        if (isExtended)
+            reasons.Add($"Extended above No-Chase ₹{noChase:N1} — await pullback");
+        else if (exceedsRisk)
+            reasons.Add($"Wide structural SL ({slPct:N1}%) — position resized");
+
+        return new UnifiedBuyRecommendation
+        {
+            Symbol = item.Symbol,
+            DisplayName = item.DisplayName,
+            CompanyName = item.Name,
+            Sector = item.Sector,
+            Category = item.Category,
+            CurrentPrice = item.Price,
+            ChangePercent = item.ChangePercent,
+            RecommendedMode = recMode,
+            ActionVerdict = verdict,
+            UnifiedScore = finalScore,
+            TechnicalQualityScore = techQuality,
+            SwingAction = item.SwingAction,
+            PositionalAction = item.PositionalAction,
+            SetupType = bestSignal?.SetupType ?? item.SetupType,
+            IdealEntry = entry,
+            EntryRangeMin = rangeMin,
+            EntryRangeMax = rangeMax,
+            NoChasePrice = noChase,
+            IsExtendedAboveNoChase = isExtended,
+            StopLoss = sl,
+            StopLossPercent = slPct,
+            ExceedsMaxRiskLimit = exceedsRisk,
+            Target1 = t1,
+            Target2 = t2,
+            RiskRewardRatio = rrr,
+            MtfAlignedCount = mtfAligned,
+            MtfTotalCount = mtfTotal,
+            SectorRating = secRating,
+            SectorStrengthScore = secScore,
+            EvolutionStatus = evoStatus,
+            BacktestedAlgoApproved = evoApproved,
+            EvolutionEntryTriggeredNow = evoEntryNow,
+            UnseenProbabilityPct = unseenProb,
+            UnseenSampleSize = unseenN,
+            HoldoutReturnPct = holdoutRet,
+            RecommendedShares = sizing.RecommendedQuantity,
+            PositionValueInr = sizing.PositionValue,
+            RiskAmountInr = sizing.ActualRiskAmount,
+            FreshnessStatus = item.FreshnessStatus,
+            WhyRankedHere = string.Join(" · ", reasons)
+        };
     }
 
     private static List<SectorStrengthItem> ComputeSectorStrength(IEnumerable<WatchlistItem> items)
@@ -768,7 +1061,7 @@ public class StockDataService : IStockDataService
                 {
                     var optResult = _algoOptimizer.OptimizeUniverse(_universeQuotes, _stockUniverse.Count, iterations: 8);
                     _latestOptimizationResult = optResult;
-                    ApplyOptimizationApprovals(state.Items.Values, optResult);
+                    ApplyOptimizationApprovals(state.Items.Values, optResult, _evolutionEngine.GetCurrentExperiment());
                 }
                 finally
                 {
@@ -824,7 +1117,7 @@ public class StockDataService : IStockDataService
         return analyzedItems.Concat(unanalyzedItems).ToList();
     }
 
-    private static List<StockMetadata> LoadStockUniverse(string contentRootPath)
+    public static List<StockMetadata> LoadStockUniverse(string contentRootPath)
     {
         string nifty500Path = Path.Combine(contentRootPath, "data", "nifty500.csv");
         string nifty50Path = Path.Combine(contentRootPath, "data", "nifty50.csv");

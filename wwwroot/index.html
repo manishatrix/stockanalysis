@@ -96,6 +96,8 @@
   <!-- Primary Navigation Tabs -->
   <nav class="dashboard-tabs" aria-label="Dashboard views">
     <button class="dashboard-tab active" id="tab-analysis" type="button" aria-selected="true" onclick="switchDashboardTab('analysis')">Market Analysis</button>
+    <button class="dashboard-tab" id="tab-picks" type="button" aria-selected="false" onclick="switchDashboardTab('picks')">🎯 Today's Top Picks <span class="portfolio-count" id="picks-count">0</span></button>
+    <button class="dashboard-tab" id="tab-evolution" type="button" aria-selected="false" onclick="switchDashboardTab('evolution')">🧬 Evolution Lab <span class="portfolio-count" id="evo-status-pill">--</span></button>
     <button class="dashboard-tab" id="tab-backtest" type="button" aria-selected="false" onclick="switchDashboardTab('backtest')">Backtesting &amp; Analytics</button>
     <button class="dashboard-tab" id="tab-paper" type="button" aria-selected="false" onclick="switchDashboardTab('paper')">Paper Trading &amp; Journal <span class="portfolio-count" id="paper-count">0</span></button>
     <button class="dashboard-tab" id="tab-portfolio" type="button" aria-selected="false" onclick="switchDashboardTab('portfolio')">My Portfolio &amp; Risk <span class="portfolio-count" id="portfolio-count">0</span></button>
@@ -875,7 +877,261 @@
     </div>
   </section>
 
+  <!-- TAB 0: TODAY'S TOP PICKS (UNIFIED BUY CONVICTION RANKINGS) -->
+  <section id="picks-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>🎯 Today's Top Picks — Unified Buy Conviction Ranking</h1>
+        <p>Synthesizes Live Technical Quality, Entry Zones (No-Chase), Sector Leadership, Multi-Timeframe Alignment, Evolution Lab Unseen Validation, and your Capital Position Sizing into one ranked buy list.</p>
+      </div>
+      <div style="display:flex; gap:0.5rem; align-items:center;">
+        <button class="btn-search" type="button" onclick="loadUnifiedTopPicks()">Refresh Rankings</button>
+      </div>
+    </div>
+
+    <div class="bt-kpi-grid">
+      <article class="portfolio-summary-card"><span>#1 Top Pick Today</span><strong id="picks-kpi-top1">--</strong></article>
+      <article class="portfolio-summary-card"><span>🔥 Top Buy Today</span><strong id="picks-kpi-topbuy">0</strong></article>
+      <article class="portfolio-summary-card"><span>✅ Strong Candidates</span><strong id="picks-kpi-strong">0</strong></article>
+      <article class="portfolio-summary-card"><span>👀 Wait Pullback</span><strong id="picks-kpi-wait">0</strong></article>
+    </div>
+
+    <div class="algo-optimizer-strip" style="border:1px solid var(--border-color); border-radius:10px;">
+      <div>
+        <span class="radar-tag">UNIFIED ENGINE</span>
+        <strong id="picks-regime-banner" style="margin-left:0.5rem; font-size:0.8rem;">Loading macro regime &amp; evolution status...</strong>
+      </div>
+      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+        <select id="picks-verdict-filter" class="signal-filter-select" style="width:auto;" onchange="renderUnifiedTopPicks()">
+          <option value="actionable" selected>Actionable (Top Buy + Strong Candidates)</option>
+          <option value="top-buy">🔥 Top Buy Today Only</option>
+          <option value="evo-approved">🧬 Evolution Approved Only</option>
+          <option value="wait">👀 Wait Pullback Only</option>
+          <option value="all">All 501 Ranked Stocks</option>
+        </select>
+        <input id="picks-search" type="text" class="search-input" style="width:190px; padding:0.35rem 0.65rem;" placeholder="Filter symbol/sector..." oninput="renderUnifiedTopPicks()">
+      </div>
+    </div>
+
+    <div class="portfolio-guidance" id="picks-disclaimer">
+      Quantitative decision-support ranking combining live technicals, entry zones, sector strength, and unseen historical validation. Not guaranteed financial advice.
+    </div>
+
+    <div class="portfolio-table-wrap">
+      <table class="stock-table">
+        <thead>
+          <tr>
+            <th>Rank</th>
+            <th>Stock &amp; Sector</th>
+            <th>Verdict</th>
+            <th>Conviction Score</th>
+            <th>Mode &amp; Tech Quality</th>
+            <th>Entry Zone / No-Chase</th>
+            <th>SL / T1 / T2 (RRR)</th>
+            <th>Pos. Size (Your Capital)</th>
+            <th>Evolution Validation</th>
+            <th>Why Ranked Here</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="picks-tbody">
+          <tr><td colspan="11" class="portfolio-empty">Loading unified rankings...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 6: EVOLUTION LAB (SELF-EVOLVING NIFTY 500 RESEARCH ENGINE) -->
+  <section id="evolution-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>🧬 Nifty 500 Self-Evolving Strategy Research Lab</h1>
+        <p>Multi-generation hierarchical evolutionary optimization across all 501 Nifty 500 stocks with Indian delivery charges, walk-forward folds, embargo, untouched holdout validation, and persistent checkpoints.</p>
+      </div>
+      <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+        <button class="btn-search" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()">▶ Start Evolution</button>
+        <button class="btn-table-action" id="evo-btn-pause" type="button" onclick="pauseEvolutionExperiment()">⏸ Pause</button>
+        <button class="btn-table-action" id="evo-btn-resume" type="button" onclick="resumeEvolutionExperiment()">⏯ Resume</button>
+        <button class="btn-table-action" id="evo-btn-cancel" type="button" onclick="cancelEvolutionExperiment()">⏹ Cancel</button>
+      </div>
+    </div>
+
+    <!-- Configurable Evolution Parameters -->
+    <form class="backtest-form" id="evo-config-form" onsubmit="event.preventDefault(); startEvolutionExperiment();">
+      <label>Mode
+        <select id="evo-mode">
+          <option value="2" selected>Combined (Swing + Positional)</option>
+          <option value="0">Swing Only</option>
+          <option value="1">Positional Only</option>
+        </select>
+      </label>
+      <label>Population Size <input id="evo-pop" type="number" min="12" max="120" value="60"></label>
+      <label>Generations / Seed <input id="evo-gens" type="number" min="3" max="100" value="50"></label>
+      <label>Seeds (comma sep.) <input id="evo-seeds" type="text" value="20261128, 133742"></label>
+      <label>History Range
+        <select id="evo-range">
+          <option value="5y" selected>5 Years (Full Cycle)</option>
+          <option value="2y">2 Years</option>
+        </select>
+      </label>
+      <label>Walk-Forward Folds <input id="evo-folds" type="number" min="2" max="5" value="3"></label>
+      <label>Untouched Holdout (%) <input id="evo-holdout" type="number" min="10" max="30" value="15"></label>
+      <label>Capital (₹) <input id="evo-capital" type="number" min="100000" step="50000" value="1000000"></label>
+    </form>
+
+    <!-- Live Status & Lifecycle Banner -->
+    <div class="algo-optimizer-strip" style="border:1px solid var(--border-color); border-radius:10px;">
+      <div>
+        <span class="tbl-badge hold" id="evo-lifecycle-badge">IDLE</span>
+        <strong id="evo-status-msg" style="margin-left:0.5rem; font-size:0.82rem;">Click Start Evolution to run the full 500-stock multi-generation research pipeline.</strong>
+      </div>
+      <div id="evo-progress-text" style="font-size:0.75rem; color:#38bdf8; font-weight:700;">Gen 0 / 0</div>
+    </div>
+
+    <!-- KPIs -->
+    <div class="bt-kpi-grid">
+      <article class="portfolio-summary-card"><span>Generation / Population</span><strong id="evo-kpi-gen">0 / 0 (Pop 60)</strong></article>
+      <article class="portfolio-summary-card"><span>Stocks Evaluated</span><strong id="evo-kpi-stocks">0 / 501</strong></article>
+      <article class="portfolio-summary-card"><span>Best Historical Fitness</span><strong id="evo-kpi-best-fit">--</strong></article>
+      <article class="portfolio-summary-card"><span>Gen Median / Worst Fitness</span><strong id="evo-kpi-med-worst">--</strong></article>
+      <article class="portfolio-summary-card"><span>Population Diversity</span><strong id="evo-kpi-diversity">--%</strong></article>
+      <article class="portfolio-summary-card"><span>Mut / Cross / Explore</span><strong id="evo-kpi-ops">--</strong></article>
+      <article class="portfolio-summary-card"><span>Walk-Forward Validation</span><strong id="evo-kpi-wf">--</strong></article>
+      <article class="portfolio-summary-card"><span>Final Holdout (Untouched)</span><strong id="evo-kpi-holdout">--</strong></article>
+    </div>
+
+    <!-- Best Genome & Approval Status -->
+    <div class="portfolio-guidance" id="evo-best-genome-box">
+      <strong>Best Discovered Strategy &amp; Approval Verdict:</strong> Waiting for evolution run...
+    </div>
+
+    <!-- Fitness Progression Chart & Walk-Forward Diagnostics -->
+    <div class="bt-charts-grid">
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Fitness Progression (Best Historical vs Gen Best vs Median vs Worst)</div>
+        <canvas id="evo-fitness-canvas" height="240" style="width:100%; height:240px;"></canvas>
+      </div>
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Walk-Forward &amp; Final Holdout Diagnostics</div>
+        <div id="evo-wf-diagnostics" style="font-size:0.78rem; color:var(--text-muted); margin-bottom:0.6rem;">--</div>
+        <div class="table-responsive">
+          <table class="stock-table">
+            <thead><tr><th>Fold</th><th>Val Window</th><th>WF CAGR</th><th>Sharpe</th><th>Max DD</th><th>Degrad %</th></tr></thead>
+            <tbody id="evo-folds-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Original vs New Benchmark Comparison -->
+    <div class="chart-card" style="padding:1rem;">
+      <div class="section-head" style="margin-bottom:0.5rem;">Original Optimizer vs New Self-Evolving Engine (Apples-to-Apples Holdout Benchmark)</div>
+      <div id="evo-comparison-verdict" style="font-size:0.78rem; color:#fde68a; margin-bottom:0.5rem;">--</div>
+      <div class="table-responsive">
+        <table class="stock-table">
+          <thead>
+            <tr><th>Metric</th><th>Original Optimizer</th><th>New Self-Evolving Engine</th></tr>
+          </thead>
+          <tbody id="evo-comparison-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Strategy Family Rankings & Layer B Sector Adaptations -->
+    <div class="bt-charts-grid">
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Strategy Family Rankings (Swing vs Positional)</div>
+        <div class="table-responsive">
+          <table class="stock-table">
+            <thead><tr><th>Mode</th><th>Strategy Family</th><th>Tested</th><th>Best Fitness</th><th>Avg WF CAGR</th><th>Sharpe</th><th>Win %</th></tr></thead>
+            <tbody id="evo-families-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Layer B: Sector-Specific Evolution Adaptations</div>
+        <div class="table-responsive">
+          <table class="stock-table">
+            <thead><tr><th>Sector Group</th><th>Stocks</th><th>Fitness</th><th>WF CAGR</th><th>Δ vs Global</th><th>Adapted Rule</th></tr></thead>
+            <tbody id="evo-sectors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Generation History Inspector -->
+    <div class="chart-card" style="padding:1rem;">
+      <div class="section-head" style="margin-bottom:0.5rem;">Generation History Inspector (Why Fitness Improved or Deteriorated)</div>
+      <div class="table-responsive" style="max-height:320px; overflow-y:auto;">
+        <table class="stock-table">
+          <thead>
+            <tr><th>Seed</th><th>Gen</th><th>Best Fit</th><th>Hist Best</th><th>Median</th><th>Diversity</th><th>Mut/Cross/Exp</th><th>WF CAGR / DD</th><th>Improvement / Stagnation Analysis</th></tr>
+          </thead>
+          <tbody id="evo-history-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 501-Stock Data Readiness & Per-Stock Research Reports -->
+    <div class="chart-card" style="padding:1rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.6rem;">
+        <div>
+          <div class="section-head">501-Stock Data Readiness &amp; Independent Stock Research Reports</div>
+          <small id="evo-readiness-summary" style="color:var(--text-dim); font-size:0.74rem;">--</small>
+        </div>
+        <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+          <select id="evo-stock-sort" class="signal-filter-select" style="width:auto;" onchange="renderEvolutionStockReports()">
+            <option value="preference" selected>Sort: Best Candidate to Buy Now</option>
+            <option value="prob">Sort: Unseen Probability</option>
+            <option value="holdout">Sort: Holdout Return %</option>
+            <option value="net">Sort: Full Return %</option>
+            <option value="symbol">Sort: Symbol (A-Z)</option>
+          </select>
+          <select id="evo-stock-filter" class="signal-filter-select" style="width:auto;" onchange="renderEvolutionStockReports()">
+            <option value="all">All 501 Stocks</option>
+            <option value="buy-now">🔥 Approved + Signal Active Now</option>
+            <option value="APPROVED FOR PAPER TRADING">Approved for Paper Trading</option>
+            <option value="REJECTED">Rejected</option>
+            <option value="INSUFFICIENT EVIDENCE">Insufficient Evidence</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-responsive" style="max-height:420px; overflow-y:auto;">
+        <table class="stock-table">
+          <thead>
+            <tr><th>Rank</th><th>Symbol</th><th>Sector</th><th>Approval &amp; Buy Status</th><th>Unseen Prob (n)</th><th>Full Ret %</th><th>WF / Holdout %</th><th>Win % / PF</th><th>Max DD</th><th>Best Swing / Positional</th><th>Data Quality</th><th>Action</th></tr>
+          </thead>
+          <tbody id="evo-stocks-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Saved Experiments & Permanent Approved Algorithms Registry -->
+    <div class="bt-charts-grid">
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Saved Evolution Experiments (Compare &amp; Recover)</div>
+        <div class="table-responsive">
+          <table class="stock-table">
+            <thead><tr><th>Experiment</th><th>State</th><th>Progress</th><th>Holdout CAGR / Sharpe</th><th>PBO</th><th>Approved Stocks</th></tr></thead>
+            <tbody id="evo-experiments-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="chart-card" style="padding:1rem;">
+        <div class="section-head" style="margin-bottom:0.5rem;">Permanent Registry of Approved Algorithms</div>
+        <div class="table-responsive">
+          <table class="stock-table">
+            <thead><tr><th>Date</th><th>Mode</th><th>Holdout CAGR</th><th>Sharpe</th><th>Max DD</th><th>Validated Genome</th></tr></thead>
+            <tbody id="evo-registry-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <script src="/js/dashboard.js"></script>
   <script src="/js/trading-workbench.js"></script>
+  <script src="/js/evolution-lab.js"></script>
+  <script src="/js/top-picks.js"></script>
 </body>
 </html>

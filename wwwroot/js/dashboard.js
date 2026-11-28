@@ -55,7 +55,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function switchDashboardTab(tab) {
-  const tabs = ['analysis', 'backtest', 'paper', 'portfolio', 'sectors'];
+  const tabs = ['analysis', 'picks', 'evolution', 'backtest', 'paper', 'portfolio', 'sectors'];
   tabs.forEach(name => {
     const panel = document.getElementById(`${name}-panel`);
     const btn = document.getElementById(`tab-${name}`);
@@ -71,8 +71,10 @@ function switchDashboardTab(tab) {
   if (quickBar) quickBar.hidden = tab !== 'analysis';
 
   if (tab === 'portfolio') refreshPortfolio();
+  if (tab === 'picks' && typeof loadUnifiedTopPicks === 'function') loadUnifiedTopPicks();
   if (tab === 'sectors' && typeof loadSectorStrength === 'function') loadSectorStrength();
   if (tab === 'paper' && typeof renderPaperAndJournal === 'function') renderPaperAndJournal();
+  if (tab === 'evolution' && typeof refreshEvolutionLab === 'function') refreshEvolutionLab();
 }
 
 function loadPortfolioPositions() {
