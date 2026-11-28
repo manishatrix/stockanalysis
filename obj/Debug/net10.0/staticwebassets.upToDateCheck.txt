@@ -1,0 +1,6 @@
+wwwroot\css\dashboard.css
+wwwroot\index.html
+wwwroot\js\dashboard.js
+C:\Users\admin\Desktop\antigravity project\wwwroot\js\dashboard.js
+C:\Users\admin\Desktop\antigravity project\wwwroot\index.html
+C:\Users\admin\Desktop\antigravity project\wwwroot\css\dashboard.css
