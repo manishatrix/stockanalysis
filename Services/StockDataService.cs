@@ -8,6 +8,7 @@ namespace IndianStockAnalyzer.Services;
 public class StockDataService : IStockDataService
 {
     private readonly IMarketDataProvider _marketDataProvider;
+    private readonly IStockIntelligenceService _intelligenceService;
     private readonly ITechnicalAnalysisService _taService;
     private readonly IPositionSizingService _positionSizingService;
     private readonly IUniverseAlgoOptimizerService _algoOptimizer;
@@ -79,6 +80,7 @@ public class StockDataService : IStockDataService
 
     public StockDataService(
         IMarketDataProvider marketDataProvider,
+        IStockIntelligenceService intelligenceService,
         ITechnicalAnalysisService taService,
         IPositionSizingService positionSizingService,
         IUniverseAlgoOptimizerService algoOptimizer,
@@ -88,6 +90,7 @@ public class StockDataService : IStockDataService
         IHostApplicationLifetime applicationLifetime)
     {
         _marketDataProvider = marketDataProvider;
+        _intelligenceService = intelligenceService;
         _taService = taService;
         _positionSizingService = positionSizingService;
         _algoOptimizer = algoOptimizer;
@@ -114,6 +117,61 @@ public class StockDataService : IStockDataService
     }
 
     private (MarketRegimeInfo Info, DateTime CachedAt)? _cachedRegime;
+
+    public void InvalidateCaches()
+    {
+        _cache.Clear();
+        _cachedRegime = null;
+        _intelligenceService.InvalidateCache();
+        lock (_watchlistScansLock)
+        {
+            _watchlistScans.Clear();
+        }
+    }
+
+    public Task<StockIntelligenceReport> GetStockIntelligenceAsync(string rawSymbol, bool forceRefresh = false, CancellationToken ct = default)
+    {
+        string symbol = NormalizeSymbol(rawSymbol);
+        var meta = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+        return _intelligenceService.GetStockIntelligenceAsync(symbol, meta?.Name, forceRefresh, ct, allowGemini: false);
+    }
+
+    public async Task<GeminiStockVerdictInfo> RunGeminiStockAnalysisAsync(
+        string rawSymbol,
+        string range = "1y",
+        string marketRegime = "auto",
+        bool forceRefresh = false,
+        CancellationToken ct = default)
+    {
+        var analysis = await GetStockAnalysisAsync(rawSymbol, range, marketRegime, ct, refreshFromSource: false, includeExtendedData: true);
+        var verdict = await _intelligenceService.AnalyzeStockWithGeminiAsync(analysis, forceRefresh, ct);
+        analysis.GeminiVerdict = verdict;
+
+        // Keep cached analysis and watchlist items in sync with the explicit Gemini rating
+        string symbol = analysis.Symbol;
+        _latestAnalysisBySymbol[symbol] = analysis;
+        foreach (var kv in _cache)
+        {
+            if (kv.Key.StartsWith(symbol + "_", StringComparison.OrdinalIgnoreCase))
+            {
+                kv.Value.Response.GeminiVerdict = verdict;
+            }
+        }
+        if (verdict.AnalyzedByGemini)
+        {
+            foreach (var scan in _watchlistScans.Values)
+            {
+                if (scan.Items.TryGetValue(symbol, out var wItem))
+                {
+                    wItem.GeminiOverallRating = verdict.OverallRating;
+                    wItem.GeminiSwingRating = verdict.SwingEntryRating;
+                    wItem.GeminiPositionalRating = verdict.PositionalEntryRating;
+                }
+            }
+        }
+
+        return verdict;
+    }
 
     public async Task<MarketRegimeInfo> GetMarketRegimeAsync(CancellationToken ct = default)
     {
@@ -336,9 +394,24 @@ public class StockDataService : IStockDataService
         if (!refreshFromSource && _cache.TryGetValue(cacheKey, out var cached) && (DateTime.UtcNow - cached.CachedAt) < CacheDuration)
         {
             var cachedResp = CloneAsCachedResponse(cached.Response, cached.CachedAt);
-            cachedResp.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol);
+            cachedResp.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol, marketRegime);
+            if (includeExtendedData && !symbol.StartsWith("^"))
+            {
+                var intel = _intelligenceService.TryGetCached(symbol)
+                            ?? await _intelligenceService.GetStockIntelligenceAsync(symbol, cachedResp.CompanyName, forceRefresh: false, ct, allowGemini: false);
+                cachedResp.NewsSentiment = intel.NewsSentiment;
+                cachedResp.RecentFinancials = intel.RecentFinancials;
+                // NEVER auto-call Gemini API on stock load; only reuse an already-cached Gemini verdict or show On-Demand prompt
+                cachedResp.GeminiVerdict = _intelligenceService.TryGetCachedGeminiVerdict(symbol, marketRegime)
+                    ?? _intelligenceService.BuildOnDemandGeminiVerdict(symbol, marketRegime);
+            }
             return cachedResp;
         }
+
+        var metaForIntel = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+        Task<StockIntelligenceReport>? intelTask = (includeExtendedData && !symbol.StartsWith("^"))
+            ? _intelligenceService.GetStockIntelligenceAsync(symbol, metaForIntel?.Name, refreshFromSource, ct, allowGemini: false)
+            : null;
 
         StockAnalysisResponse response;
         try
@@ -362,11 +435,32 @@ public class StockDataService : IStockDataService
             response = GenerateFallbackResponse(symbol, marketRegime);
         }
 
+        if (intelTask != null)
+        {
+            try
+            {
+                var intel = await intelTask;
+                response.NewsSentiment = intel.NewsSentiment;
+                response.RecentFinancials = intel.RecentFinancials;
+            }
+            catch (Exception intelEx) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(intelEx, "Intelligence fetch failed for {Symbol}", symbol);
+            }
+        }
+
         if (response.Quotes.Count >= 60)
         {
             _universeQuotes[symbol] = response.Quotes;
         }
-        response.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol);
+        response.AlgoConfirmation = ResolveStockAlgoConfirmation(symbol, marketRegime);
+
+        if (includeExtendedData && !symbol.StartsWith("^"))
+        {
+            // NEVER auto-call Gemini API on stock load; only reuse cached verdict or show On-Demand prompt
+            response.GeminiVerdict = _intelligenceService.TryGetCachedGeminiVerdict(symbol, marketRegime)
+                ?? _intelligenceService.BuildOnDemandGeminiVerdict(symbol, marketRegime);
+        }
 
         _latestAnalysisBySymbol[symbol] = response;
         _cache[cacheKey] = (response, DateTime.UtcNow);
@@ -489,6 +583,9 @@ public class StockDataService : IStockDataService
             CorporateEvents = original.CorporateEvents,
             DataQuality = clonedQuality,
             AlgoConfirmation = original.AlgoConfirmation,
+            NewsSentiment = original.NewsSentiment,
+            RecentFinancials = original.RecentFinancials,
+            GeminiVerdict = original.GeminiVerdict,
             IsLiveSource = false,
             DataSourceName = $"{clonedQuality.ProviderName} · Cached ({freshness})",
             LastUpdated = cachedAt
@@ -508,36 +605,77 @@ public class StockDataService : IStockDataService
         }
 
         var state = GetOrStartWatchlistScan(marketRegime);
-        ApplyOptimizationApprovals(state.Items.Values, _latestOptimizationResult, _evolutionEngine.GetCurrentExperiment());
+        ApplyOptimizationApprovals(state.Items.Values, _latestOptimizationResult, _evolutionEngine.GetLatestCompletedExperiment(marketRegime), _intelligenceService);
         return RankWatchlistItems(state.Items.Values, marketRegime);
     }
 
-    private StockAlgoApproval? ResolveStockAlgoConfirmation(string symbol)
+    private (EvolutionExperimentRecord? EvoExp, UniverseOptimizationResult? OptRes, bool PreferEvolution) SelectFreshestAlgoSource(string? marketRegime = null)
     {
-        var exp = _evolutionEngine.GetCurrentExperiment();
-        var stockReport = exp?.StockReports.FirstOrDefault(r => r.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
-        if (stockReport != null)
+        var evoExp = _evolutionEngine.GetLatestCompletedExperiment(marketRegime);
+        var optRes = _latestOptimizationResult;
+        bool hasEvo = evoExp != null && evoExp.StockReports.Count > 0;
+        bool hasOpt = optRes != null && optRes.StockApprovals.Count > 0;
+
+        // Evolution Lab (5-year multi-generation walk-forward + holdout) is ALWAYS the authoritative
+        // source of Evolution Validation approvals once completed, so the background 1-year watchlist
+        // quick-optimizer can never silently override it and cause Top Picks vs Evolution Lab mismatches.
+        if (hasEvo) return (evoExp, optRes, true);
+        if (hasOpt) return (evoExp, optRes, false);
+        return (evoExp, optRes, false);
+    }
+
+    private StockAlgoApproval? ResolveStockAlgoConfirmation(string symbol, string? marketRegime = null)
+    {
+        var (evoExp, optRes, preferEvo) = SelectFreshestAlgoSource(marketRegime);
+        if (preferEvo && evoExp != null)
         {
-            return new StockAlgoApproval
+            var stockReport = evoExp.StockReports.FirstOrDefault(r => r.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+            if (stockReport != null)
             {
-                Symbol = stockReport.Symbol,
-                BacktestedAlgoApproved = stockReport.BacktestedAlgoApproved,
-                ApprovalStatus = stockReport.ApprovalStatus,
-                ConfirmationProbability = stockReport.CalibratedProbabilityPct,
-                FullSampleReturnPct = stockReport.NetReturnPct,
-                OutOfSampleReturnPct = stockReport.OutOfSampleReturnPct,
-                WinRatePct = stockReport.WinRatePct,
-                ProfitFactor = stockReport.ProfitFactor,
-                TotalTrades = stockReport.TotalTrades,
-                EntryTriggeredNow = stockReport.EntryTriggeredNow,
-                Rationale = stockReport.Rationale
-            };
+                return new StockAlgoApproval
+                {
+                    Symbol = stockReport.Symbol,
+                    BacktestedAlgoApproved = stockReport.BacktestedAlgoApproved,
+                    ApprovalStatus = stockReport.ApprovalStatus,
+                    ConfirmationProbability = stockReport.CalibratedProbabilityPct,
+                    FullSampleReturnPct = stockReport.NetReturnPct,
+                    OutOfSampleReturnPct = stockReport.OutOfSampleReturnPct,
+                    WinRatePct = stockReport.WinRatePct,
+                    ProfitFactor = stockReport.ProfitFactor,
+                    TotalTrades = stockReport.TotalTrades,
+                    EntryTriggeredNow = stockReport.EntryTriggeredNow,
+                    Rationale = stockReport.Rationale
+                };
+            }
         }
 
-        if (_latestOptimizationResult != null && _latestOptimizationResult.StockApprovals.TryGetValue(symbol, out var approval))
+        if (optRes != null && optRes.StockApprovals.TryGetValue(symbol, out var approval))
         {
             return approval;
         }
+
+        if (!preferEvo && evoExp != null)
+        {
+            var stockReport = evoExp.StockReports.FirstOrDefault(r => r.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+            if (stockReport != null)
+            {
+                return new StockAlgoApproval
+                {
+                    Symbol = stockReport.Symbol,
+                    BacktestedAlgoApproved = stockReport.BacktestedAlgoApproved,
+                    ApprovalStatus = stockReport.ApprovalStatus,
+                    ConfirmationProbability = stockReport.CalibratedProbabilityPct,
+                    FullSampleReturnPct = stockReport.NetReturnPct,
+                    OutOfSampleReturnPct = stockReport.OutOfSampleReturnPct,
+                    WinRatePct = stockReport.WinRatePct,
+                    ProfitFactor = stockReport.ProfitFactor,
+                    TotalTrades = stockReport.TotalTrades,
+                    EntryTriggeredNow = stockReport.EntryTriggeredNow,
+                    Rationale = stockReport.Rationale
+                };
+            }
+        }
+
         return null;
     }
 
@@ -587,7 +725,7 @@ public class StockDataService : IStockDataService
             {
                 foreach (var scan in _watchlistScans.Values)
                 {
-                    ApplyOptimizationApprovals(scan.Items.Values, result, _evolutionEngine.GetCurrentExperiment());
+                    ApplyOptimizationApprovals(scan.Items.Values, result, _evolutionEngine.GetLatestCompletedExperiment(), _intelligenceService);
                 }
             }
 
@@ -599,17 +737,42 @@ public class StockDataService : IStockDataService
         }
     }
 
-    private static void ApplyOptimizationApprovals(
+    public static void ApplyOptimizationApprovals(
         IEnumerable<WatchlistItem> items,
         UniverseOptimizationResult? optimization,
-        EvolutionExperimentRecord? evolutionExperiment = null)
+        EvolutionExperimentRecord? evolutionExperiment = null,
+        IStockIntelligenceService? intelligenceService = null)
     {
-        var evoBySymbol = evolutionExperiment?.StockReports?
-            .ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase);
+        bool hasEvo = evolutionExperiment?.StockReports != null && evolutionExperiment.StockReports.Count > 0;
+        bool hasOpt = optimization?.StockApprovals != null && optimization.StockApprovals.Count > 0;
+        // Evolution Lab is always authoritative over the legacy 1-year quick optimizer whenever available
+        bool preferEvo = hasEvo;
+
+        var evoBySymbol = hasEvo
+            ? evolutionExperiment!.StockReports.ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase)
+            : null;
 
         foreach (var item in items)
         {
-            if (evoBySymbol != null && evoBySymbol.TryGetValue(item.Symbol, out var report))
+            if (intelligenceService != null)
+            {
+                var cachedIntel = intelligenceService.TryGetCached(item.Symbol);
+                if (cachedIntel != null)
+                {
+                    item.NewsSentimentRating = cachedIntel.NewsSentiment.Rating;
+                    item.IsNewsTrending = cachedIntel.NewsSentiment.IsTrending;
+                    item.FinancialsRating = cachedIntel.RecentFinancials.Rating;
+                }
+                var cachedGem = intelligenceService.TryGetCachedGeminiVerdict(item.Symbol);
+                if (cachedGem != null && cachedGem.AnalyzedByGemini)
+                {
+                    item.GeminiOverallRating = cachedGem.OverallRating;
+                    item.GeminiSwingRating = cachedGem.SwingEntryRating;
+                    item.GeminiPositionalRating = cachedGem.PositionalEntryRating;
+                }
+            }
+
+            if (preferEvo && evoBySymbol != null && evoBySymbol.TryGetValue(item.Symbol, out var report))
             {
                 item.BacktestedAlgoApproved = report.BacktestedAlgoApproved;
                 item.AlgoApprovalStatus = report.ApprovalStatus;
@@ -620,7 +783,7 @@ public class StockDataService : IStockDataService
                 continue;
             }
 
-            if (optimization != null && optimization.StockApprovals.TryGetValue(item.Symbol, out var approval))
+            if (hasOpt && optimization!.StockApprovals.TryGetValue(item.Symbol, out var approval))
             {
                 item.BacktestedAlgoApproved = approval.BacktestedAlgoApproved;
                 item.AlgoApprovalStatus = approval.ApprovalStatus;
@@ -628,7 +791,26 @@ public class StockDataService : IStockDataService
                 item.AlgoBacktestReturnPct = approval.FullSampleReturnPct;
                 item.AlgoBacktestWinRatePct = approval.WinRatePct;
                 item.AlgoEntryTriggeredNow = approval.EntryTriggeredNow;
+                continue;
             }
+
+            if (!preferEvo && evoBySymbol != null && evoBySymbol.TryGetValue(item.Symbol, out var fallbackReport))
+            {
+                item.BacktestedAlgoApproved = fallbackReport.BacktestedAlgoApproved;
+                item.AlgoApprovalStatus = fallbackReport.ApprovalStatus;
+                item.AlgoConfirmationProbability = fallbackReport.CalibratedProbabilityPct;
+                item.AlgoBacktestReturnPct = fallbackReport.NetReturnPct;
+                item.AlgoBacktestWinRatePct = fallbackReport.WinRatePct;
+                item.AlgoEntryTriggeredNow = fallbackReport.EntryTriggeredNow;
+                continue;
+            }
+
+            item.BacktestedAlgoApproved = false;
+            item.AlgoApprovalStatus = "PENDING";
+            item.AlgoConfirmationProbability = 0;
+            item.AlgoBacktestReturnPct = 0m;
+            item.AlgoBacktestWinRatePct = 0m;
+            item.AlgoEntryTriggeredNow = false;
         }
     }
 
@@ -642,8 +824,14 @@ public class StockDataService : IStockDataService
         string marketRegime = "auto",
         decimal capital = 500000m,
         decimal riskPerTradePct = 1.0m,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool forceRefresh = false)
     {
+        if (forceRefresh)
+        {
+            _cachedRegime = null;
+        }
+
         var regimeInfo = await GetMarketRegimeAsync(ct);
         string resolvedRegime = string.Equals(marketRegime, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(marketRegime)
             ? regimeInfo.DetectedRegime
@@ -653,17 +841,21 @@ public class StockDataService : IStockDataService
         var scanStatus = GetWatchlistScanStatus(resolvedRegime);
         var sectors = ComputeSectorStrength(watchlist).ToDictionary(s => s.Sector, StringComparer.OrdinalIgnoreCase);
 
-        var evoExp = _evolutionEngine.GetCurrentExperiment();
-        var evoReports = evoExp?.StockReports?
-            .ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase);
+        var (evoExp, optRes, preferEvo) = SelectFreshestAlgoSource(resolvedRegime);
+        var evoReports = (preferEvo && evoExp != null && evoExp.StockReports.Count > 0)
+            ? evoExp.StockReports.ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase)
+            : null;
 
-        var recommendations = new List<UnifiedBuyRecommendation>();
-        foreach (var item in watchlist.Where(w => w.IsAnalyzed))
+        // First pass: score all analyzed stocks with technicals + freshest evolution/optimizer approvals
+        var analyzedItems = watchlist.Where(w => w.IsAnalyzed).ToList();
+        var preliminary = new List<(WatchlistItem Item, StockAnalysisResponse? Analysis, SectorStrengthItem? Sector, StockResearchReport? EvoReport, UnifiedBuyRecommendation BaseRec)>(analyzedItems.Count);
+        foreach (var item in analyzedItems)
         {
             _latestAnalysisBySymbol.TryGetValue(item.Symbol, out var fullAnalysis);
             sectors.TryGetValue(item.Sector, out var sectorInfo);
             StockResearchReport? evoReport = null;
             evoReports?.TryGetValue(item.Symbol, out evoReport);
+            var cachedIntel = _intelligenceService.TryGetCached(item.Symbol);
 
             var rec = BuildUnifiedRecommendation(
                 item,
@@ -672,7 +864,65 @@ public class StockDataService : IStockDataService
                 evoReport,
                 capital,
                 riskPerTradePct,
-                _positionSizingService);
+                _positionSizingService,
+                cachedIntel);
+            preliminary.Add((item, fullAnalysis, sectorInfo, evoReport, rec));
+        }
+
+        // Enrich top 25 candidate stocks with live Internet News Sentiment & Recent Financials in parallel
+        var topCandidates = preliminary
+            .OrderByDescending(x => x.BaseRec.UnifiedScore)
+            .ThenByDescending(x => x.BaseRec.BacktestedAlgoApproved && x.BaseRec.EvolutionEntryTriggeredNow)
+            .Take(25)
+            .ToList();
+
+        var freshIntelMap = new ConcurrentDictionary<string, StockIntelligenceReport>(StringComparer.OrdinalIgnoreCase);
+        if (topCandidates.Count > 0)
+        {
+            await Parallel.ForEachAsync(
+                topCandidates,
+                new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct },
+                async (cand, token) =>
+                {
+                    try
+                    {
+                        var report = await _intelligenceService.GetStockIntelligenceAsync(
+                            cand.Item.Symbol,
+                            cand.Item.Name,
+                            forceRefresh,
+                            token);
+                        freshIntelMap[cand.Item.Symbol] = report;
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        _logger.LogDebug(ex, "Top Picks intelligence enrichment skipped for {Symbol}", cand.Item.Symbol);
+                    }
+                });
+        }
+
+        var recommendations = new List<UnifiedBuyRecommendation>(preliminary.Count);
+        foreach (var entry in preliminary)
+        {
+            var rec = freshIntelMap.TryGetValue(entry.Item.Symbol, out var freshIntel)
+                ? BuildUnifiedRecommendation(
+                    entry.Item,
+                    entry.Analysis,
+                    entry.Sector,
+                    entry.EvoReport,
+                    capital,
+                    riskPerTradePct,
+                    _positionSizingService,
+                    freshIntel)
+                : entry.BaseRec;
+
+            var cachedGem = _intelligenceService.TryGetCachedGeminiVerdict(entry.Item.Symbol, resolvedRegime);
+            if (cachedGem != null && cachedGem.AnalyzedByGemini)
+            {
+                rec.GeminiOverallRating = cachedGem.OverallRating;
+                rec.GeminiSwingRating = cachedGem.SwingEntryRating;
+                rec.GeminiPositionalRating = cachedGem.PositionalEntryRating;
+                rec.GeminiSummary = cachedGem.Summary;
+            }
             recommendations.Add(rec);
         }
 
@@ -688,16 +938,31 @@ public class StockDataService : IStockDataService
             ordered[i].Rank = i + 1;
         }
 
+        string evolutionSummary;
+        if (preferEvo && evoExp != null)
+        {
+            var istStamp = TimeZoneInfo.ConvertTimeFromUtc(evoExp.CompletedAtUtc ?? evoExp.StartedAtUtc, TimeZoneInfo.Utc).AddHours(5.5).ToString("hh:mm tt");
+            string evoRegimeTag = FormatTargetRegimeLabel(evoExp.Config?.TargetMarketRegime);
+            evolutionSummary = $"Evolution #{evoExp.ExperimentId} [{evoRegimeTag}] ({istStamp} IST) · {evoExp.StockReports.Count(r => r.BacktestedAlgoApproved)} Approved · {evoExp.BestOverallGenome?.Summary ?? ""}";
+        }
+        else if (optRes != null)
+        {
+            var istStamp = optRes.GeneratedAtUtc.AddHours(5.5).ToString("hh:mm tt");
+            evolutionSummary = $"500-Stock Algo Optimizer ({istStamp} IST) · {optRes.ApprovedStocksCount} Approved · {optRes.BestGenome.Describe()}";
+        }
+        else
+        {
+            evolutionSummary = "Evolution Lab not completed yet (ranking uses live technicals, entry zones, MTF, news & financials).";
+        }
+
         return new UnifiedBuyRankingsResponse
         {
             GeneratedAtUtc = DateTime.UtcNow,
             MarketRegime = resolvedRegime,
             RegimeDisplayName = regimeInfo.DisplayName,
             RegimeGuidance = regimeInfo.RecommendedStrategy,
-            EvolutionDataAvailable = evoReports != null && evoReports.Count > 0,
-            EvolutionSummary = evoExp != null
-                ? $"{evoExp.LifecycleState} · {evoExp.StockReports.Count(r => r.BacktestedAlgoApproved)} Approved · {evoExp.BestOverallGenome?.Summary ?? ""}"
-                : "Evolution Lab not run yet (ranking uses live technicals, entry zones, MTF & sector strength).",
+            EvolutionDataAvailable = (evoReports != null && evoReports.Count > 0) || optRes != null,
+            EvolutionSummary = evolutionSummary,
             TotalScannedStocks = ordered.Count,
             TopBuyTodayCount = ordered.Count(r => r.ActionVerdict == "🔥 TOP BUY TODAY"),
             StrongCandidateCount = ordered.Count(r => r.ActionVerdict == "✅ STRONG CANDIDATE"),
@@ -714,7 +979,8 @@ public class StockDataService : IStockDataService
         StockResearchReport? evoReport,
         decimal capital,
         decimal riskPerTradePct,
-        IPositionSizingService sizingService)
+        IPositionSizingService sizingService,
+        StockIntelligenceReport? intelligence = null)
     {
         var swing = fullAnalysis?.SwingSignal;
         var pos = fullAnalysis?.PositionalSignal;
@@ -788,6 +1054,28 @@ public class StockDataService : IStockDataService
         if (exceedsRisk) score -= 7m;
         if (isExtended) score -= 9m;
 
+        // Incorporate Live Internet News Sentiment & Recent Financials Health
+        string newsRating = intelligence?.NewsSentiment?.Rating ?? "Not Scanned";
+        int newsScore = intelligence?.NewsSentiment?.SentimentScore ?? 0;
+        bool newsTrending = intelligence?.NewsSentiment?.IsTrending ?? false;
+        string newsSnippet = intelligence?.NewsSentiment?.Headlines.FirstOrDefault()?.Title ?? string.Empty;
+
+        string finRating = intelligence?.RecentFinancials?.Rating ?? "Not Scanned";
+        int finScore = intelligence?.RecentFinancials?.FinancialScore ?? 0;
+        string finSummary = intelligence?.RecentFinancials?.Summary ?? string.Empty;
+
+        if (newsRating == "Extremely Good News") score += newsTrending ? 8m : 6.5m;
+        else if (newsRating == "Good News") score += 3.5m;
+        else if (newsRating == "Bad News") score -= 5m;
+        else if (newsRating == "Extremely Bad News") score -= 14m;
+
+        if (finRating == "Excellent") score += 7m;
+        else if (finRating == "Good") score += 3m;
+        else if (finRating == "Bad") score -= 5m;
+        else if (finRating == "Pathetic") score -= 12m;
+
+        bool severeNewsOrFinRedFlag = newsRating == "Extremely Bad News" || finRating == "Pathetic";
+
         decimal finalScore = Math.Round(Math.Clamp(score, 1m, 99m), 1);
 
         string verdict;
@@ -799,11 +1087,11 @@ public class StockDataService : IStockDataService
         {
             verdict = "👀 WAIT PULLBACK";
         }
-        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && evoStatus != "REJECTED")
+        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && evoStatus != "REJECTED" && !severeNewsOrFinRedFlag)
         {
             verdict = "🔥 TOP BUY TODAY";
         }
-        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved))
+        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !severeNewsOrFinRedFlag)
         {
             verdict = "✅ STRONG CANDIDATE";
         }
@@ -831,6 +1119,10 @@ public class StockDataService : IStockDataService
             reasons.Add($"Evolution Approved ({unseenProb}% unseen prob, n={unseenN}{(evoEntryNow ? ", Active Now" : "")})");
         else if (evoStatus == "REJECTED")
             reasons.Add($"Evolution Rejected ({unseenProb}% unseen prob)");
+        if (newsRating is not "Not Scanned" and not "Neutral")
+            reasons.Add($"{(newsTrending ? "Trending: " : "")}{newsRating} ({newsScore:+#;-#;0})");
+        if (finRating is not "Not Scanned" and not "Unavailable")
+            reasons.Add($"Financials: {finRating} ({finScore}/100)");
         if (secRating is "Leading" or "Improving")
             reasons.Add($"{secRating} Sector ({item.Sector})");
         if (isExtended)
@@ -879,6 +1171,13 @@ public class StockDataService : IStockDataService
             PositionValueInr = sizing.PositionValue,
             RiskAmountInr = sizing.ActualRiskAmount,
             FreshnessStatus = item.FreshnessStatus,
+            NewsSentimentRating = newsRating,
+            NewsSentimentScore = newsScore,
+            IsNewsTrending = newsTrending,
+            NewsHeadlineSnippet = newsSnippet,
+            FinancialsRating = finRating,
+            FinancialsScore = finScore,
+            FinancialsSummary = finSummary,
             WhyRankedHere = string.Join(" · ", reasons)
         };
     }
@@ -1061,7 +1360,7 @@ public class StockDataService : IStockDataService
                 {
                     var optResult = _algoOptimizer.OptimizeUniverse(_universeQuotes, _stockUniverse.Count, iterations: 8);
                     _latestOptimizationResult = optResult;
-                    ApplyOptimizationApprovals(state.Items.Values, optResult, _evolutionEngine.GetCurrentExperiment());
+                    ApplyOptimizationApprovals(state.Items.Values, optResult, _evolutionEngine.GetLatestCompletedExperiment(), _intelligenceService);
                 }
                 finally
                 {
@@ -1320,6 +1619,18 @@ public class StockDataService : IStockDataService
             IsLiveSource = false,
             DataSourceName = "Synthetic Fallback Model",
             LastUpdated = DateTime.UtcNow
+        };
+    }
+
+    private static string FormatTargetRegimeLabel(string? targetRegime)
+    {
+        return GeneticOperatorsService.NormalizeTargetRegime(targetRegime) switch
+        {
+            "strong_bullish" => "🚀 STRONG BULL",
+            "weak_bullish" => "🐂 WEAK BULL",
+            "sideways" => "🦀 SIDEWAYS",
+            "bearish" => "🐻 BEARISH",
+            _ => "🌐 ALL REGIMES"
         };
     }
 

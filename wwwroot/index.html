@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
-  <link rel="stylesheet" href="/css/dashboard.css">
+  <link rel="stylesheet" href="/css/dashboard.css?v=20261129b">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -12,6 +12,121 @@
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
+
+  <!-- Opening Welcome / Trader Name Gate (persists portfolio & workbench per user on local server across devices) -->
+  <div id="user-welcome-overlay" class="user-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+    <div class="user-welcome-card">
+      <div class="welcome-brand">
+        <div class="brand-logo" style="width:44px; height:44px; font-size:1.35rem;">₹</div>
+        <div>
+          <h1 id="welcome-title">Welcome to BharatStock AI</h1>
+          <p>Enter your name to load your saved portfolio positions, risk rules, paper trades &amp; alerts from the local server across any device.</p>
+        </div>
+      </div>
+
+      <form class="welcome-form" id="welcome-user-form" onsubmit="submitWelcomeUser(event)">
+        <label for="welcome-user-name">Your Name</label>
+        <div class="welcome-input-row">
+          <input type="text" id="welcome-user-name" class="search-input" placeholder="e.g. Rahul, Priya, Amit..." autocomplete="name" maxlength="60" required autofocus>
+          <button type="submit" class="btn-search" id="welcome-continue-btn">Continue →</button>
+        </div>
+        <div id="welcome-error-msg" class="welcome-error" hidden></div>
+      </form>
+
+      <div id="welcome-existing-section" class="welcome-existing-section" hidden>
+        <div class="welcome-existing-label">Or pick an existing profile on this server:</div>
+        <div id="welcome-existing-users" class="welcome-profiles-list"></div>
+      </div>
+
+      <div class="welcome-footer-note">
+        <span>💾 Saved locally on this server under <code>data/users/&lt;your-name&gt;.json</code> — accessible from phone, laptop, or any browser on the network.</span>
+        <span id="welcome-evo-bg-status" style="color:#38bdf8;">🧬 Evolution warming up in background...</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gemini AI Settings Modal (saves API key locally to data/app_settings.json) -->
+  <div id="gemini-settings-overlay" class="user-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="gemini-modal-title" hidden>
+    <div class="user-welcome-card">
+      <div class="welcome-brand">
+        <div class="brand-logo" style="width:42px; height:42px; font-size:1.25rem;">✨</div>
+        <div>
+          <h1 id="gemini-modal-title">Google Gemini AI Analysis &amp; Entry Rating</h1>
+          <p>Paste your Google Gemini API key to enable on-demand Gemini AI entry ratings (<b>Excellent / Good / Cautious / Bad</b>) on <b>Market Analysis</b>, <b>Scanner</b>, and <b>Today's Top Picks</b>. Gemini is <b>only called when you explicitly click "✨ Gemini Analysis"</b> to protect your API quota.</p>
+        </div>
+      </div>
+
+      <form class="welcome-form" id="gemini-settings-form" onsubmit="saveGeminiSettings(event)">
+        <label for="gemini-api-key-input">Gemini API Key (saved locally on your hard disk in <code>data/app_settings.json</code>)</label>
+        <div class="welcome-input-row">
+          <input type="password" id="gemini-api-key-input" class="search-input" placeholder="AIzaSy... or AQ..." autocomplete="off">
+          <button type="submit" class="btn-search" id="gemini-save-btn">Save Settings</button>
+        </div>
+        <label style="margin-top:0.45rem;">Model
+          <select id="gemini-model-select" class="signal-filter-select">
+            <option value="gemini-3-flash-preview" selected>gemini-3-flash-preview (Fast &amp; Recommended)</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Ultra-Fast &amp; High Quota)</option>
+            <option value="gemini-flash-latest">gemini-flash-latest (Auto-Latest Flash)</option>
+            <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Deeper Reasoning)</option>
+          </select>
+        </label>
+        <div id="gemini-status-msg" class="portfolio-notice" style="margin-top:0.3rem;">Status: Checking...</div>
+      </form>
+
+      <div class="startup-evo-actions">
+        <button type="button" class="portfolio-action-button remove" onclick="clearGeminiKey()">Remove Key</button>
+        <button type="button" class="btn-table-action" onclick="closeGeminiSettingsModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Startup Evolution Gate Overlay (runs fresh evolution first before showing dashboard) -->
+  <div id="startup-evolution-overlay" class="startup-evo-overlay" role="dialog" aria-modal="true" aria-labelledby="startup-evo-title" hidden>
+    <div class="startup-evo-card">
+      <div class="startup-evo-header">
+        <div class="spinner" aria-hidden="true"></div>
+        <div>
+          <h2 id="startup-evo-title">🧬 Running Fresh Nifty 500 Evolution</h2>
+          <p>Running multi-generation strategy evolution first so the dashboard loads fresh evolved results instead of cached data.</p>
+        </div>
+      </div>
+
+      <div class="startup-evo-status-row">
+        <span class="tbl-badge buy" id="startup-evo-badge">INITIALIZING</span>
+        <span id="startup-evo-msg">Starting fresh 500-stock evolution pipeline...</span>
+      </div>
+
+      <div class="startup-evo-progress-wrap">
+        <div class="startup-evo-progress-track">
+          <div class="startup-evo-progress-fill" id="startup-evo-progress-fill" style="width: 4%;"></div>
+        </div>
+        <div class="startup-evo-progress-meta">
+          <span id="startup-evo-pct">0%</span>
+          <span id="startup-evo-elapsed">Elapsed: 00:00</span>
+        </div>
+      </div>
+
+      <div class="startup-evo-kpis">
+        <div class="startup-evo-kpi">
+          <span>Generation</span>
+          <strong id="startup-evo-gen">0 / 120</strong>
+        </div>
+        <div class="startup-evo-kpi">
+          <span>Stocks Validated</span>
+          <strong id="startup-evo-stocks">-- / 501</strong>
+        </div>
+        <div class="startup-evo-kpi">
+          <span>Best Fitness</span>
+          <strong id="startup-evo-fit">--</strong>
+        </div>
+      </div>
+
+      <div class="startup-evo-actions">
+        <small>Dashboard data will display automatically once evolution completes.</small>
+        <button type="button" class="btn-table-action" id="startup-evo-skip-btn" onclick="skipStartupEvolutionGate()">Skip &amp; Load Dashboard Now</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Top Navigation Header -->
   <header class="app-header">
@@ -60,15 +175,27 @@
         <span class="search-icon">🔍</span>
         <input type="text" id="symbol-search" class="search-input" placeholder="Type ANY stock ticker (e.g. SUZLON, TRENT, BEL, RELIANCE)..." value="RELIANCE" onkeydown="if(event.key==='Enter') searchStock()">
       </div>
-      <button class="btn-search" onclick="searchStock()">Analyze</button>
+      <div style="display:flex; flex-direction:column; gap:0.25rem;">
+        <button class="btn-search" onclick="searchStock()">Analyze</button>
+        <button type="button" class="btn-table-action" style="padding:0.22rem 0.55rem; font-size:0.7rem;" onclick="addSearchedStockToPortfolio(this)">+ Add Position</button>
+      </div>
     </div>
 
-    <!-- Market Status Box -->
-    <div class="market-status-box" id="market-status-box">
-      <div class="status-dot" id="market-status-dot"></div>
-      <div>
-        <div id="market-status-text" style="font-weight:700;">NSE Live Market</div>
-        <div id="market-status-sub" style="font-size:0.68rem; color:var(--text-dim);">IST Session</div>
+    <!-- Right Utility Controls: Active User, Gemini AI, Market Status -->
+    <div class="header-utilities">
+      <div class="user-profile-pill" id="active-user-box" hidden>
+        <span id="active-user-name">👤 Trader</span>
+        <button type="button" class="btn-table-action" style="padding:0.2rem 0.5rem; font-size:0.68rem;" onclick="openUserSwitcher()">Switch</button>
+      </div>
+
+      <button type="button" class="btn-table-action" id="btn-gemini-ai-settings" style="padding:0.35rem 0.65rem; font-size:0.72rem; white-space:nowrap;" onclick="openGeminiSettingsModal()" title="Configure Google Gemini API key for AI news sentiment and entry ratings">✨ Gemini AI</button>
+
+      <div class="market-status-box" id="market-status-box">
+        <div class="status-dot" id="market-status-dot"></div>
+        <div>
+          <div id="market-status-text" style="font-weight:700;">NSE Live Market</div>
+          <div id="market-status-sub" style="font-size:0.68rem; color:var(--text-dim);">IST Session</div>
+        </div>
       </div>
     </div>
   </header>
@@ -199,6 +326,10 @@
         <span class="d-q">5. Exit &amp; Why</span>
         <strong id="ds-exit">--</strong>
       </div>
+      <div class="decision-cell">
+        <span class="d-q">6. ✨ Gemini AI Entry</span>
+        <strong id="ds-gemini">--</strong>
+      </div>
     </section>
 
     <!-- Main Workspace Grid: Chart & Signal Analysis -->
@@ -271,6 +402,64 @@
             </div>
           </div>
         </div>
+
+        <!-- Gemini AI Independent Holistic Entry Verdict (Technicals + News + Recent Financials) -->
+        <div class="gemini-verdict-panel" id="gemini-verdict-card">
+          <div class="gemini-verdict-head">
+            <div>
+              <span class="section-head">✨ Gemini AI Independent Entry Verdict</span>
+              <span id="gemini-verdict-meta" class="badge-mini" style="margin-left:0.45rem;">Technicals + News + Financials</span>
+            </div>
+            <div class="gemini-entry-pills">
+              <span id="gemini-overall-badge" class="tbl-badge hold">ON DEMAND</span>
+              <span id="gemini-swing-badge" class="badge-mini">Swing: --</span>
+              <span id="gemini-pos-badge" class="badge-mini">Positional: --</span>
+              <button type="button" id="btn-run-gemini-analysis" class="btn-search" style="padding:0.24rem 0.65rem; font-size:0.72rem;" onclick="runExplicitGeminiAnalysis()">✨ Gemini Analysis</button>
+              <button type="button" id="gemini-setup-inline-btn" class="btn-table-action" style="padding:0.2rem 0.55rem; font-size:0.68rem;" onclick="openGeminiSettingsModal()" hidden>✨ Setup Gemini AI</button>
+            </div>
+          </div>
+          <div id="gemini-verdict-summary" class="intel-summary">On-demand mode: click '✨ Gemini Analysis' to evaluate technicals, fresh news, and recent financials with Gemini AI.</div>
+          <div class="gemini-pros-cons" id="gemini-pros-cons" hidden>
+            <div>
+              <div class="gemini-sub-head pos">Bullish Drivers</div>
+              <ul id="gemini-bullish-list" class="fin-highlights"></ul>
+            </div>
+            <div>
+              <div class="gemini-sub-head neg">Risks &amp; Cautions</div>
+              <ul id="gemini-risks-list" class="fin-highlights"></ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Internet News Trend & Recent Financials Health -->
+        <div class="intel-grid" id="stock-intelligence-grid">
+          <div class="intel-panel">
+            <div class="intel-panel-head">
+              <span class="section-head">🌐 Fresh News Trend (Last 14d)</span>
+              <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                <button type="button" id="intel-news-ai-badge" class="badge-mini" style="cursor:pointer;" onclick="openGeminiSettingsModal()">✨ Gemini AI</button>
+                <span id="intel-news-trending" class="badge-mini intel-trending-pill" hidden>🔥 TRENDING</span>
+                <span id="intel-news-badge" class="tbl-badge hold">SCANNING...</span>
+              </div>
+            </div>
+            <div id="intel-news-summary" class="intel-summary">Scouring fresh (≤14d) Google News &amp; Yahoo Finance headlines...</div>
+            <div id="intel-news-headlines" class="intel-headlines"></div>
+          </div>
+
+          <div class="intel-panel">
+            <div class="intel-panel-head">
+              <span class="section-head">📊 Recent Financials Health</span>
+              <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                <span id="intel-fin-source" class="badge-mini">--</span>
+                <span id="intel-fin-period" class="badge-mini">--</span>
+                <span id="intel-fin-badge" class="tbl-badge hold">LOADING...</span>
+              </div>
+            </div>
+            <div id="intel-fin-summary" class="intel-summary">Analyzing recent quarterly &amp; annual filings (Screener.in + Yahoo)...</div>
+            <div id="intel-fin-metrics" class="fin-metrics-grid"></div>
+            <ul id="intel-fin-highlights" class="fin-highlights"></ul>
+          </div>
+        </div>
       </div>
 
       <!-- Actionable Quantitative Trade Plan Card -->
@@ -288,6 +477,9 @@
             <span class="stat-pill ev-badge" id="ev-metric">--% EV</span>
             <span class="stat-pill inst-badge" id="inst-vol-badge">Volume Activity</span>
             <span class="stat-pill algo-pill" id="signal-algo-badge" hidden>🧬 Algo: --</span>
+            <span class="stat-pill" id="signal-news-badge" hidden>📰 News: --</span>
+            <span class="stat-pill" id="signal-fin-badge" hidden>📊 Financials: --</span>
+            <span class="stat-pill" id="signal-gemini-badge" hidden>✨ Gemini: --</span>
           </div>
         </div>
 
@@ -376,6 +568,7 @@
           <div id="ps-guidance" class="ps-guidance">Configure trading capital to calculate exact share quantity.</div>
           <div class="signal-actions-row">
             <button type="button" class="btn-search" style="flex:1;" onclick="createPaperTradeFromCurrentSignal()">📝 Paper Trade</button>
+            <button type="button" class="btn-table-action" style="flex:1; padding:0.5rem;" onclick="addCurrentStockToPortfolio(this)">+ Add Position</button>
             <button type="button" class="btn-table-action" style="flex:1; padding:0.5rem;" onclick="openQuickAlertFromCurrentStock()">🔔 Set Alert</button>
             <button type="button" class="btn-table-action" style="padding:0.5rem;" onclick="runBacktestForCurrentStock()">📈 Backtest</button>
           </div>
@@ -410,6 +603,10 @@
         </div>
 
         <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:0.35rem;">
+            <input type="search" id="scanner-stock-search" class="search-input" style="width:230px; padding:0.38rem 0.7rem; font-size:0.78rem;" placeholder="🔍 Search stock, symbol or sector..." aria-label="Search Nifty 500 scanner stocks" oninput="onScannerSearchInput(this.value)">
+            <button type="button" id="scanner-search-clear" class="btn-table-action" style="padding:0.35rem 0.55rem;" onclick="clearScannerSearch()" hidden title="Clear search">✕</button>
+          </div>
           <button type="button" id="btn-run-universe-algo" class="btn-search" style="font-size:0.75rem; padding:0.4rem 0.8rem;" onclick="runUniverseAlgoOptimizer()">🧬 Auto-Evolve 500-Stock Algo</button>
           <div class="filter-pills">
             <button class="f-pill active" onclick="setScannerFilter('all', this)">All Equities</button>
@@ -483,6 +680,7 @@
                   <option value="pending">Pending</option>
                 </select>
               </th>
+              <th>✨ Gemini Rating</th>
               <th>Target 1</th>
               <th>Stop Loss</th>
               <th>Action</th>
@@ -490,7 +688,7 @@
           </thead>
           <tbody id="scanner-tbody">
             <tr>
-              <td colspan="13" style="text-align:center; padding:2rem; color:var(--text-dim);">
+              <td colspan="14" style="text-align:center; padding:2rem; color:var(--text-dim);">
                 Loading and analyzing Nifty 500 constituents...
               </td>
             </tr>
@@ -742,8 +940,8 @@
   <section id="portfolio-panel" class="main-container portfolio-panel dashboard-panel" hidden>
     <div class="portfolio-heading">
       <div>
-        <h1>My Portfolio &amp; Capital Risk Management</h1>
-        <p>Track positions, capital allocation, sector concentration, concurrent limits, and stop-loss risk exposure.</p>
+        <h1>My Portfolio &amp; Capital Risk Management <span id="portfolio-owner-badge" class="badge-mini" style="vertical-align:middle; margin-left:0.4rem;">--</span></h1>
+        <p>Positions, risk limits, paper trades &amp; alerts are stored on this server under your name so they persist across all devices.</p>
       </div>
       <button class="btn-search portfolio-refresh" id="portfolio-refresh" type="button" onclick="refreshPortfolio()">Refresh prices</button>
     </div>
@@ -885,7 +1083,7 @@
         <p>Synthesizes Live Technical Quality, Entry Zones (No-Chase), Sector Leadership, Multi-Timeframe Alignment, Evolution Lab Unseen Validation, and your Capital Position Sizing into one ranked buy list.</p>
       </div>
       <div style="display:flex; gap:0.5rem; align-items:center;">
-        <button class="btn-search" type="button" onclick="loadUnifiedTopPicks()">Refresh Rankings</button>
+        <button class="btn-search" id="picks-refresh-btn" type="button" onclick="loadUnifiedTopPicks(true)">Refresh Rankings</button>
       </div>
     </div>
 
@@ -906,6 +1104,8 @@
           <option value="actionable" selected>Actionable (Top Buy + Strong Candidates)</option>
           <option value="top-buy">🔥 Top Buy Today Only</option>
           <option value="evo-approved">🧬 Evolution Approved Only</option>
+          <option value="good-news">🌐 Good / Extremely Good News</option>
+          <option value="strong-fin">📊 Excellent / Good Financials</option>
           <option value="wait">👀 Wait Pullback Only</option>
           <option value="all">All 501 Ranked Stocks</option>
         </select>
@@ -914,10 +1114,10 @@
     </div>
 
     <div class="portfolio-guidance" id="picks-disclaimer">
-      Quantitative decision-support ranking combining live technicals, entry zones, sector strength, and unseen historical validation. Not guaranteed financial advice.
+      Quantitative decision-support ranking combining live technicals, entry zones, sector strength, unseen historical validation, live internet news sentiment, and recent financials. Not guaranteed financial advice.
     </div>
 
-    <div class="portfolio-table-wrap">
+    <div class="table-responsive portfolio-table-wrap">
       <table class="stock-table">
         <thead>
           <tr>
@@ -930,12 +1130,15 @@
             <th>SL / T1 / T2 (RRR)</th>
             <th>Pos. Size (Your Capital)</th>
             <th>Evolution Validation</th>
+            <th>News Trend</th>
+            <th>Recent Financials</th>
+            <th>✨ Gemini Rating</th>
             <th>Why Ranked Here</th>
             <th>Actions</th>
           </tr>
         </thead>
         <tbody id="picks-tbody">
-          <tr><td colspan="11" class="portfolio-empty">Loading unified rankings...</td></tr>
+          <tr><td colspan="14" class="portfolio-empty">Loading unified rankings...</td></tr>
         </tbody>
       </table>
     </div>
@@ -950,6 +1153,7 @@
       </div>
       <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
         <button class="btn-search" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()">▶ Start Evolution</button>
+        <button class="btn-table-action" id="evo-btn-seeds" type="button" onclick="randomizeEvolutionSeeds()" title="Generate fresh random seeds for new strategy exploration">🎲 New Seeds</button>
         <button class="btn-table-action" id="evo-btn-pause" type="button" onclick="pauseEvolutionExperiment()">⏸ Pause</button>
         <button class="btn-table-action" id="evo-btn-resume" type="button" onclick="resumeEvolutionExperiment()">⏯ Resume</button>
         <button class="btn-table-action" id="evo-btn-cancel" type="button" onclick="cancelEvolutionExperiment()">⏹ Cancel</button>
@@ -965,17 +1169,26 @@
           <option value="1">Positional Only</option>
         </select>
       </label>
-      <label>Population Size <input id="evo-pop" type="number" min="12" max="120" value="60"></label>
-      <label>Generations / Seed <input id="evo-gens" type="number" min="3" max="100" value="50"></label>
-      <label>Seeds (comma sep.) <input id="evo-seeds" type="text" value="20261128, 133742"></label>
+      <label>Target Market Regime
+        <select id="evo-target-regime">
+          <option value="all" selected>🌐 All Regimes (Auto)</option>
+          <option value="strong_bullish">🚀 Strong Bullish</option>
+          <option value="weak_bullish">🐂 Weak Bullish</option>
+          <option value="sideways">🦀 Sideways / Range</option>
+          <option value="bearish">🐻 Bearish Market</option>
+        </select>
+      </label>
+      <label>Population Size <input id="evo-pop" type="number" min="12" max="120" value="64"></label>
+      <label>Generations / Seed <input id="evo-gens" type="number" min="3" max="100" value="30"></label>
+      <label>Seeds (comma sep.) <input id="evo-seeds" type="text" value="20261128, 133742, 424242, 777333"></label>
       <label>History Range
         <select id="evo-range">
           <option value="5y" selected>5 Years (Full Cycle)</option>
           <option value="2y">2 Years</option>
         </select>
       </label>
-      <label>Walk-Forward Folds <input id="evo-folds" type="number" min="2" max="5" value="3"></label>
-      <label>Untouched Holdout (%) <input id="evo-holdout" type="number" min="10" max="30" value="15"></label>
+      <label>Walk-Forward Folds <input id="evo-folds" type="number" min="2" max="5" value="4"></label>
+      <label>Untouched Holdout (%) <input id="evo-holdout" type="number" min="10" max="30" value="20"></label>
       <label>Capital (₹) <input id="evo-capital" type="number" min="100000" step="50000" value="1000000"></label>
     </form>
 
@@ -990,7 +1203,7 @@
 
     <!-- KPIs -->
     <div class="bt-kpi-grid">
-      <article class="portfolio-summary-card"><span>Generation / Population</span><strong id="evo-kpi-gen">0 / 0 (Pop 60)</strong></article>
+      <article class="portfolio-summary-card"><span>Generation / Population</span><strong id="evo-kpi-gen">0 / 0 (Pop 64)</strong></article>
       <article class="portfolio-summary-card"><span>Stocks Evaluated</span><strong id="evo-kpi-stocks">0 / 501</strong></article>
       <article class="portfolio-summary-card"><span>Best Historical Fitness</span><strong id="evo-kpi-best-fit">--</strong></article>
       <article class="portfolio-summary-card"><span>Gen Median / Worst Fitness</span><strong id="evo-kpi-med-worst">--</strong></article>
@@ -1129,9 +1342,9 @@
     </div>
   </section>
 
-  <script src="/js/dashboard.js"></script>
-  <script src="/js/trading-workbench.js"></script>
-  <script src="/js/evolution-lab.js"></script>
-  <script src="/js/top-picks.js"></script>
+  <script src="/js/dashboard.js?v=20261129b"></script>
+  <script src="/js/trading-workbench.js?v=20261129b"></script>
+  <script src="/js/evolution-lab.js?v=20261129b"></script>
+  <script src="/js/top-picks.js?v=20261129b"></script>
 </body>
 </html>

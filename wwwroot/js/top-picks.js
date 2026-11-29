@@ -3,14 +3,16 @@
 let unifiedPicksResponse = null;
 let picksPollTimer = null;
 
-document.addEventListener('DOMContentLoaded', () => {
-  setTimeout(() => loadUnifiedTopPicks(), 1500);
-});
-
-async function loadUnifiedTopPicks() {
+async function loadUnifiedTopPicks(forceRefresh = false) {
   if (picksPollTimer) {
     clearTimeout(picksPollTimer);
     picksPollTimer = null;
+  }
+
+  const refreshBtn = document.getElementById('picks-refresh-btn');
+  if (refreshBtn && forceRefresh) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = 'Refreshing...';
   }
 
   const cfg = typeof getRiskSettings === 'function'
@@ -18,7 +20,8 @@ async function loadUnifiedTopPicks() {
     : { capital: 500000, riskPerTradePercent: 1.0 };
 
   try {
-    const res = await fetch(`/api/recommendations/today?regime=${encodeURIComponent(currentMarketRegime)}&capital=${cfg.capital}&riskPct=${cfg.riskPerTradePercent}`);
+    const url = `/api/recommendations/today?regime=${encodeURIComponent(currentMarketRegime)}&capital=${cfg.capital}&riskPct=${cfg.riskPerTradePercent}&refresh=${forceRefresh ? 'true' : 'false'}&_t=${Date.now()}`;
+    const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error(`Failed loading unified rankings (${res.status}).`);
     const data = await res.json();
     unifiedPicksResponse = data;
@@ -39,16 +42,22 @@ async function loadUnifiedTopPicks() {
     if (elStrong) elStrong.textContent = String(data.strongCandidateCount || 0);
     if (elWait) elWait.textContent = String(data.waitPullbackCount || 0);
     if (elBanner) {
-      elBanner.textContent = `${data.regimeDisplayName || data.marketRegime} · ${data.totalScannedStocks} stocks scored · ${data.evolutionSummary || ''}`;
+      const updatedStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      elBanner.textContent = `${data.regimeDisplayName || data.marketRegime} · ${data.totalScannedStocks} stocks scored · ${data.evolutionSummary || ''} · Refreshed ${updatedStr}`;
     }
 
     renderUnifiedTopPicks();
 
     if (data.isScanning) {
-      picksPollTimer = setTimeout(() => loadUnifiedTopPicks(), 3500);
+      picksPollTimer = setTimeout(() => loadUnifiedTopPicks(false), 3500);
     }
   } catch (err) {
     console.error('Unified Top Picks error:', err);
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = 'Refresh Rankings';
+    }
   }
 }
 
@@ -63,6 +72,8 @@ function renderUnifiedTopPicks() {
     if (filter === 'actionable' && r.actionVerdict !== '🔥 TOP BUY TODAY' && r.actionVerdict !== '✅ STRONG CANDIDATE') return false;
     if (filter === 'top-buy' && r.actionVerdict !== '🔥 TOP BUY TODAY') return false;
     if (filter === 'evo-approved' && !r.backtestedAlgoApproved) return false;
+    if (filter === 'good-news' && r.newsSentimentRating !== 'Good News' && r.newsSentimentRating !== 'Extremely Good News') return false;
+    if (filter === 'strong-fin' && r.financialsRating !== 'Excellent' && r.financialsRating !== 'Good') return false;
     if (filter === 'wait' && r.actionVerdict !== '👀 WAIT PULLBACK') return false;
     if (query) {
       const hay = `${r.symbol} ${r.companyName} ${r.sector}`.toUpperCase();
@@ -72,7 +83,7 @@ function renderUnifiedTopPicks() {
   });
 
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="11" class="portfolio-empty">No stocks match this filter right now. Try switching the filter to "All 501 Ranked Stocks" or "Wait Pullback Only".</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="14" class="portfolio-empty">No stocks match this filter right now. Try switching the filter to "All 501 Ranked Stocks" or "Wait Pullback Only".</td></tr>';
     return;
   }
 
@@ -86,6 +97,12 @@ function renderUnifiedTopPicks() {
           : 'sell';
 
     const evoBadgeClass = r.backtestedAlgoApproved ? 'strong-buy' : (r.evolutionStatus === 'REJECTED' ? 'sell' : 'hold');
+    const newsRating = r.newsSentimentRating || 'Not Scanned';
+    const newsClass = typeof getNewsBadgeClass === 'function' ? getNewsBadgeClass(newsRating) : 'hold';
+    const finRating = r.financialsRating || 'Not Scanned';
+    const finClass = typeof getFinancialsBadgeClass === 'function' ? getFinancialsBadgeClass(finRating) : 'hold';
+    const gemOverall = r.geminiOverallRating || '';
+    const gemClass = typeof getGeminiVerdictBadgeClass === 'function' ? getGeminiVerdictBadgeClass(gemOverall) : 'hold';
     const isPos = Number(r.changePercent) >= 0;
 
     return `
@@ -121,10 +138,25 @@ function renderUnifiedTopPicks() {
           <span class="tbl-badge ${evoBadgeClass}">${r.evolutionStatus}</span>
           <div style="font-size:0.66rem; color:var(--text-muted); margin-top:2px;">${r.unseenProbabilityPct}% Prob (n=${r.unseenSampleSize}) · HO ${Number(r.holdoutReturnPct).toFixed(1)}%</div>
         </td>
+        <td title="${typeof escapeHtmlAttr === 'function' ? escapeHtmlAttr(r.newsHeadlineSnippet || '') : ''}">
+          <span class="tbl-badge ${newsClass}">${newsRating}</span>
+          ${r.isNewsTrending ? '<div style="font-size:0.65rem; color:#fbbf24; font-weight:700; margin-top:2px;">🔥 Trending</div>' : ''}
+          ${newsRating !== 'Not Scanned' ? `<div style="font-size:0.64rem; color:var(--text-dim); margin-top:2px;">Score ${r.newsSentimentScore >= 0 ? '+' : ''}${r.newsSentimentScore}</div>` : ''}
+        </td>
+        <td title="${typeof escapeHtmlAttr === 'function' ? escapeHtmlAttr(r.financialsSummary || '') : ''}">
+          <span class="tbl-badge ${finClass}">${finRating}</span>
+          ${finRating !== 'Not Scanned' && finRating !== 'Unavailable' ? `<div style="font-size:0.64rem; color:var(--text-dim); margin-top:2px;">${r.financialsScore}/100</div>` : ''}
+        </td>
+        <td title="${typeof escapeHtmlAttr === 'function' ? escapeHtmlAttr(r.geminiSummary || 'Click Gemini Analysis to run an on-demand Gemini AI evaluation') : ''}">
+          ${gemOverall
+            ? `<span class="tbl-badge ${gemClass}">✨ ${gemOverall}</span><div style="font-size:0.64rem; color:var(--text-dim); margin-top:2px;">Sw: ${r.geminiSwingRating || '--'} · Pos: ${r.geminiPositionalRating || '--'}</div>`
+            : `<button type="button" class="btn-table-action" style="white-space:nowrap;" onclick="event.stopPropagation(); runExplicitGeminiAnalysisForSymbol('${r.symbol}', this)">✨ Gemini Analysis</button>`}
+        </td>
         <td style="font-size:0.71rem; color:#cbd5e1; max-width:250px;">${r.whyRankedHere}</td>
         <td>
           <div style="display:flex; flex-direction:column; gap:0.25rem;">
             <button type="button" class="btn-table-action" onclick="event.stopPropagation(); loadStock('${r.symbol}'); switchDashboardTab('analysis');">Analyze</button>
+            ${typeof renderQuickAddPositionButton === 'function' ? renderQuickAddPositionButton(r.symbol, r.currentPrice, r.companyName || r.displayName, r.sector) : ''}
             <button type="button" class="btn-table-action" onclick="event.stopPropagation(); paperTradeFromUnifiedPick('${r.symbol}');">Paper Trade</button>
           </div>
         </td>

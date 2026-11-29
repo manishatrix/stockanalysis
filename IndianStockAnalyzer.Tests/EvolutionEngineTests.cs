@@ -282,6 +282,36 @@ public class EvolutionEngineTests
     }
 
     [Fact]
+    public void GeneticOperators_TargetMarketRegime_LocksGenomeToRequestedRegime()
+    {
+        var genomeSvc = new StrategyGenomeService();
+        var ops = new GeneticOperatorsService(genomeSvc);
+        var rng = new Random(123);
+
+        var bearPop = ops.CreateInitialPopulation(16, StrategyMode.Combined, rng, "bearish");
+        Assert.All(bearPop, g =>
+        {
+            Assert.False(g.AllowInStrongBullish);
+            Assert.False(g.AllowInWeakBullish);
+            Assert.False(g.AllowInSideways);
+            Assert.True(g.AllowInWeakBearish);
+            Assert.True(g.AllowInStrongBearish);
+        });
+
+        var bearMut = ops.Mutate(bearPop[0], rng, 0.9, injectNewFamily: true, "bearish");
+        Assert.True(bearMut.AllowInWeakBearish && bearMut.AllowInStrongBearish);
+        Assert.False(bearMut.AllowInStrongBullish);
+
+        var sidePop = ops.CreateInitialPopulation(12, StrategyMode.Swing, rng, "sideways");
+        Assert.All(sidePop, g =>
+        {
+            Assert.True(g.AllowInSideways);
+            Assert.False(g.AllowInStrongBullish);
+            Assert.False(g.AllowInStrongBearish);
+        });
+    }
+
+    [Fact]
     public async Task PersistenceAndApproval_RecoverCheckpointsAndRequireStatisticalEvidence()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_evo_{Guid.NewGuid():N}");
@@ -317,6 +347,60 @@ public class EvolutionEngineTests
             var (status, approved, _, _, _, _) = approvalSvc.EvaluateStockApproval(sparse, sparse, sparse, eligible: true, entryTriggeredNow: true);
             Assert.False(approved);
             Assert.Equal("INSUFFICIENT EVIDENCE", status);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Persistence_ConcurrentSavesAndReads_NeverThrowAccessDeniedOrLeakTempFiles()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_evo_conc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var persistence = new EvolutionPersistenceService(new TestHostEnvironment(tempRoot));
+            var exp = new EvolutionExperimentRecord
+            {
+                ExperimentId = "conc001",
+                CurrentGeneration = 0,
+                TotalGenerations = 40,
+                IsRunning = true,
+                LifecycleState = "TRAINING"
+            };
+            await persistence.SaveExperimentAsync(exp);
+
+            using var cts = new CancellationTokenSource();
+            var readerTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var all = await persistence.ListExperimentsAsync(cts.Token);
+                    Assert.NotEmpty(all);
+                    var one = await persistence.LoadExperimentAsync("conc001", cts.Token);
+                    Assert.NotNull(one);
+                }
+            });
+
+            for (int gen = 1; gen <= 40; gen++)
+            {
+                exp.CurrentGeneration = gen;
+                exp.GenerationHistory.Add(new GenerationHistoryRecord { Generation = gen, BestFitness = 50m + gen * 0.5m });
+                await persistence.SaveExperimentAsync(exp);
+            }
+
+            cts.Cancel();
+            try { await readerTask; } catch (OperationCanceledException) { }
+
+            var expDir = Path.Combine(tempRoot, "data", "evolution", "experiments");
+            Assert.Empty(Directory.GetFiles(expDir, "*.tmp"));
+
+            var finalRec = await persistence.LoadExperimentAsync("conc001");
+            Assert.NotNull(finalRec);
+            Assert.Equal(40, finalRec!.CurrentGeneration);
+            Assert.Equal(40, finalRec.GenerationHistory.Count);
         }
         finally
         {
@@ -390,5 +474,51 @@ public class EvolutionEngineTests
         var metrics = portSim.SimulateUniversePortfolio(outcomes, cfg, new DateTime(2024, 1, 1), new DateTime(2024, 6, 30), 4, includePortfolioCurve: true);
         // With 10% per slot and 25% sector cap, at most 2-3 same-sector positions can enter => capped return < uncapped 7.5%
         Assert.InRange(metrics.PortfolioTotalReturnPercent, 0.1m, 3.0m);
+    }
+
+    [Fact]
+    public async Task UserProfilePersistence_IsolatesAndPersistsPositionsPerUserAcrossSessions()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_users_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var svc = new UserProfilePersistenceService(new TestHostEnvironment(tempRoot));
+
+            var rahul = await svc.SelectOrCreateUserAsync("Rahul Sharma");
+            rahul.PortfolioPositions.Add(new UserPortfolioPosition
+            {
+                Id = "p1", Symbol = "RELIANCE.NS", Name = "Reliance", Sector = "Energy", BuyPrice = 1350m, Quantity = 10m
+            });
+            rahul.RiskSettings.Capital = 800000m;
+            await svc.SaveUserAsync(rahul.UserId, rahul);
+
+            var priya = await svc.SelectOrCreateUserAsync("Priya Nair");
+            priya.PortfolioPositions.Add(new UserPortfolioPosition
+            {
+                Id = "p2", Symbol = "TCS.NS", Name = "TCS", Sector = "IT", BuyPrice = 3900m, Quantity = 5m
+            });
+            await svc.SaveUserAsync(priya.UserId, priya);
+
+            // Simulate another device / fresh service instance logging in with different casing
+            var freshSvc = new UserProfilePersistenceService(new TestHostEnvironment(tempRoot));
+            var rahulReloaded = await freshSvc.SelectOrCreateUserAsync("  rahul sharma ");
+            var priyaReloaded = await freshSvc.SelectOrCreateUserAsync("PRIYA NAIR");
+
+            Assert.Single(rahulReloaded.PortfolioPositions);
+            Assert.Equal("RELIANCE.NS", rahulReloaded.PortfolioPositions[0].Symbol);
+            Assert.Equal(800000m, rahulReloaded.RiskSettings.Capital);
+
+            Assert.Single(priyaReloaded.PortfolioPositions);
+            Assert.Equal("TCS.NS", priyaReloaded.PortfolioPositions[0].Symbol);
+
+            var allUsers = await freshSvc.ListUsersAsync();
+            Assert.Equal(2, allUsers.Count);
+            Assert.Empty(Directory.GetFiles(Path.Combine(tempRoot, "data", "users"), "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
     }
 }

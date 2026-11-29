@@ -86,17 +86,18 @@ public class IndianEquityChargesConfig
 public class EvolutionConfig
 {
     public StrategyMode Mode { get; set; } = StrategyMode.Combined;
-    public int PopulationSize { get; set; } = 60;
-    public int Generations { get; set; } = 50;
+    public string TargetMarketRegime { get; set; } = "all"; // all, strong_bullish, weak_bullish, sideways, bearish
+    public int PopulationSize { get; set; } = 64;
+    public int Generations { get; set; } = 30;
     public decimal EliteFraction { get; set; } = 0.10m;                // Top 10%
     public decimal InitialMutationRate { get; set; } = 0.30m;
     public decimal InitialCrossoverRate { get; set; } = 0.65m;
     public decimal RandomExplorationFraction { get; set; } = 0.12m;    // 10-15% fresh random exploration
-    public int[] RandomSeeds { get; set; } = new[] { 20261128, 133742 };
+    public int[] RandomSeeds { get; set; } = new[] { 20261128, 133742, 424242, 777333 };
     public string HistoricalRange { get; set; } = "5y";
-    public int WalkForwardFolds { get; set; } = 3;
+    public int WalkForwardFolds { get; set; } = 4;
     public int EmbargoBars { get; set; } = 5;
-    public decimal HoldoutFraction { get; set; } = 0.15m;              // Final untouched 15% holdout
+    public decimal HoldoutFraction { get; set; } = 0.20m;              // Final untouched 20% (~1y) holdout
     public decimal InitialCapital { get; set; } = 1_000_000m;
     public decimal RiskPerTradePercent { get; set; } = 1.0m;
     public int MaxSimultaneousPositions { get; set; } = 12;

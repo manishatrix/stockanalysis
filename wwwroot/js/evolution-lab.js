@@ -2,32 +2,70 @@
 
 let evoPollTimer = null;
 let evoStockReportsCache = [];
+let evoWasRunning = false;
+let evoLastRunSeedsRaw = '';
 
-document.addEventListener('DOMContentLoaded', () => {
-  refreshEvolutionLab();
-});
+function randomizeEvolutionSeeds() {
+  const input = document.getElementById('evo-seeds');
+  if (!input) return;
+  const seeds = Array.from({ length: 4 }, () => Math.floor(100000 + Math.random() * 899999));
+  input.value = seeds.join(', ');
+}
 
-async function refreshEvolutionLab() {
+function buildEvolutionPayload() {
+  const seedsRaw = (document.getElementById('evo-seeds')?.value || '20261128,133742,424242,777333')
+    .split(',')
+    .map(s => parseInt(s.trim(), 10))
+    .filter(n => Number.isFinite(n));
+
+  return {
+    mode: parseInt(document.getElementById('evo-mode')?.value || '2', 10),
+    targetMarketRegime: document.getElementById('evo-target-regime')?.value || 'all',
+    populationSize: parseInt(document.getElementById('evo-pop')?.value || '64', 10),
+    generations: parseInt(document.getElementById('evo-gens')?.value || '30', 10),
+    randomSeeds: seedsRaw.length > 0 ? seedsRaw : [20261128, 133742, 424242, 777333],
+    historicalRange: document.getElementById('evo-range')?.value || '5y',
+    walkForwardFolds: parseInt(document.getElementById('evo-folds')?.value || '4', 10),
+    holdoutFraction: (parseFloat(document.getElementById('evo-holdout')?.value || '20') / 100),
+    initialCapital: parseFloat(document.getElementById('evo-capital')?.value || '1000000')
+  };
+}
+
+async function refreshEvolutionLab(includeLists = true) {
   try {
-    const [curRes, expRes, regRes] = await Promise.all([
-      fetch('/api/evolution/current'),
-      fetch('/api/evolution/experiments'),
-      fetch('/api/evolution/approved')
-    ]);
+    const curRes = await fetch('/api/evolution/current');
+    let cur = null;
     if (curRes.ok) {
-      const cur = await curRes.json();
-      renderCurrentEvolution(cur);
+      cur = await curRes.json();
+      const justFinished = evoWasRunning && !(cur.hasExperiment && cur.isRunning);
+      evoWasRunning = Boolean(cur.hasExperiment && cur.isRunning);
+
+      await renderCurrentEvolution(cur);
       if (cur.hasExperiment && cur.isRunning) {
         scheduleEvoPoll();
       } else {
         clearEvoPoll();
       }
+
+      if (justFinished) {
+        includeLists = true;
+        if (typeof reloadDashboardFreshAfterEvolution === 'function') {
+          reloadDashboardFreshAfterEvolution();
+        }
+      }
     }
-    if (expRes.ok) {
-      renderExperimentsList(await expRes.json());
-    }
-    if (regRes.ok) {
-      renderApprovedRegistry(await regRes.json());
+
+    if (includeLists) {
+      const [expRes, regRes] = await Promise.all([
+        fetch('/api/evolution/experiments'),
+        fetch('/api/evolution/approved')
+      ]);
+      if (expRes.ok) {
+        renderExperimentsList(await expRes.json());
+      }
+      if (regRes.ok) {
+        renderApprovedRegistry(await regRes.json());
+      }
     }
   } catch (e) {
     console.debug('Evolution Lab refresh error:', e);
@@ -38,7 +76,7 @@ function scheduleEvoPoll() {
   if (evoPollTimer) return;
   evoPollTimer = setTimeout(async () => {
     evoPollTimer = null;
-    await refreshEvolutionLab();
+    await refreshEvolutionLab(false);
   }, 2000);
 }
 
@@ -50,43 +88,47 @@ function clearEvoPoll() {
 }
 
 async function startEvolutionExperiment() {
-  const seedsRaw = (document.getElementById('evo-seeds')?.value || '20261128,133742')
-    .split(',')
-    .map(s => parseInt(s.trim(), 10))
-    .filter(n => Number.isFinite(n));
+  const seedsInput = document.getElementById('evo-seeds');
+  const currentSeedsRaw = (seedsInput?.value || '').trim();
+  // Automatically advance seeds when re-running with the same previous seeds so evolution explores fresh strategies
+  if (seedsInput && evoLastRunSeedsRaw && currentSeedsRaw === evoLastRunSeedsRaw) {
+    randomizeEvolutionSeeds();
+  }
+  evoLastRunSeedsRaw = (seedsInput?.value || '').trim();
 
-  const payload = {
-    mode: parseInt(document.getElementById('evo-mode')?.value || '2', 10),
-    populationSize: parseInt(document.getElementById('evo-pop')?.value || '60', 10),
-    generations: parseInt(document.getElementById('evo-gens')?.value || '50', 10),
-    randomSeeds: seedsRaw.length > 0 ? seedsRaw : [20261128],
-    historicalRange: document.getElementById('evo-range')?.value || '5y',
-    walkForwardFolds: parseInt(document.getElementById('evo-folds')?.value || '3', 10),
-    holdoutFraction: (parseFloat(document.getElementById('evo-holdout')?.value || '15') / 100),
-    initialCapital: parseFloat(document.getElementById('evo-capital')?.value || '1000000')
-  };
-
-  await fetch('/api/evolution/start', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  await refreshEvolutionLab();
+  const payload = buildEvolutionPayload();
+  const msgEl = document.getElementById('evo-status-msg');
+  try {
+    const res = await fetch('/api/evolution/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to start evolution (${res.status}).`);
+    }
+    evoWasRunning = true;
+    await refreshEvolutionLab(true);
+  } catch (err) {
+    console.error('Start evolution failed:', err);
+    if (msgEl) msgEl.textContent = `Could not start evolution: ${err.message}`;
+  }
 }
 
 async function pauseEvolutionExperiment() {
   await fetch('/api/evolution/pause', { method: 'POST' });
-  await refreshEvolutionLab();
+  await refreshEvolutionLab(true);
 }
 
 async function resumeEvolutionExperiment() {
   await fetch('/api/evolution/resume', { method: 'POST' });
-  await refreshEvolutionLab();
+  evoWasRunning = true;
+  await refreshEvolutionLab(true);
 }
 
 async function cancelEvolutionExperiment() {
   await fetch('/api/evolution/cancel', { method: 'POST' });
-  await refreshEvolutionLab();
+  await refreshEvolutionLab(true);
 }
 
 async function renderCurrentEvolution(data) {
@@ -154,7 +196,6 @@ async function renderCurrentEvolution(data) {
     if (stRes.ok) {
       evoStockReportsCache = await stRes.json();
       renderEvolutionStockReports();
-      if (typeof loadWatchlist === 'function') loadWatchlist();
     }
   }
 }
@@ -361,10 +402,25 @@ function renderEvolutionStockReports() {
         <td>-${r.maxDrawdownPct}%</td>
         <td style="font-size:0.7rem;">${r.bestSwingStrategy}<br>${r.bestPositionalStrategy}</td>
         <td>${r.dataQualityStatus}</td>
-        <td><button type="button" class="btn-table-action" onclick="event.stopPropagation(); loadStock('${r.symbol}'); switchDashboardTab('analysis');">Analyze</button></td>
+        <td>
+          <div style="display:flex; flex-direction:column; gap:0.25rem;">
+            <button type="button" class="btn-table-action" onclick="event.stopPropagation(); loadStock('${r.symbol}'); switchDashboardTab('analysis');">Analyze</button>
+            ${typeof renderQuickAddPositionButton === 'function' ? renderQuickAddPositionButton(r.symbol, 0, r.companyName || r.symbol, r.sector || r.sectorGroup || '') : ''}
+          </div>
+        </td>
       </tr>
     `;
   }).join('');
+}
+
+function formatEvoTargetRegime(r) {
+  switch (String(r || 'all').toLowerCase()) {
+    case 'strong_bullish': return '🚀 Strong Bull';
+    case 'weak_bullish': return '🐂 Weak Bull';
+    case 'sideways': return '🦀 Sideways';
+    case 'bearish': return '🐻 Bearish';
+    default: return '🌐 All Regimes';
+  }
 }
 
 function renderExperimentsList(list) {
@@ -372,7 +428,7 @@ function renderExperimentsList(list) {
   if (!tbody) return;
   tbody.innerHTML = (list || []).map(e => `
     <tr>
-      <td><b>${e.experimentId}</b><div class="tbl-name">${e.mode} · Pop ${e.populationSize}</div></td>
+      <td><b>${e.experimentId}</b><div class="tbl-name">${e.mode} · ${formatEvoTargetRegime(e.targetMarketRegime)} · Pop ${e.populationSize}</div></td>
       <td>${e.lifecycleState}</td>
       <td>${e.currentGeneration}/${e.totalGenerations}</td>
       <td>${e.holdoutCagr ?? '--'}% / ${e.holdoutSharpe ?? '--'}</td>

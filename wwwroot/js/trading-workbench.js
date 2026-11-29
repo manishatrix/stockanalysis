@@ -10,6 +10,13 @@ let lastComputedSizing = null;
 let paperTrades = [];
 let journalEntries = [];
 let alertRules = [];
+let activeRiskSettings = {
+  capital: 500000,
+  riskPerTradePercent: 1.0,
+  maxPortfolioExposurePercent: 80,
+  maxSectorExposurePercent: 25,
+  maxConcurrentPositions: 10
+};
 
 function initWorkbenchState() {
   const cfg = getRiskSettings();
@@ -19,12 +26,38 @@ function initWorkbenchState() {
   setInputVal('rs-max-sector', cfg.maxSectorExposurePercent);
   setInputVal('rs-max-pos', cfg.maxConcurrentPositions);
 
-  paperTrades = loadJsonArray(PAPER_TRADES_KEY);
-  journalEntries = loadJsonArray(JOURNAL_KEY);
-  alertRules = loadJsonArray(ALERTS_KEY);
+  paperTrades = [];
+  journalEntries = [];
+  alertRules = [];
 
   renderPaperAndJournal();
   renderAlerts();
+}
+
+function applyWorkbenchProfileData(profile) {
+  const rs = profile?.riskSettings || {};
+  activeRiskSettings = {
+    capital: Math.max(10000, Number(rs.capital) || 500000),
+    riskPerTradePercent: Math.min(10, Math.max(0.1, Number(rs.riskPerTradePercent) || 1.0)),
+    maxPortfolioExposurePercent: Math.min(100, Math.max(5, Number(rs.maxPortfolioExposurePercent) || 80)),
+    maxSectorExposurePercent: Math.min(100, Math.max(5, Number(rs.maxSectorExposurePercent) || 25)),
+    maxConcurrentPositions: Math.max(1, Number(rs.maxConcurrentPositions) || 10)
+  };
+  setInputVal('rs-capital', activeRiskSettings.capital);
+  setInputVal('rs-risk-pct', activeRiskSettings.riskPerTradePercent);
+  setInputVal('rs-max-port', activeRiskSettings.maxPortfolioExposurePercent);
+  setInputVal('rs-max-sector', activeRiskSettings.maxSectorExposurePercent);
+  setInputVal('rs-max-pos', activeRiskSettings.maxConcurrentPositions);
+
+  paperTrades = Array.isArray(profile?.paperTrades) ? [...profile.paperTrades] : [];
+  journalEntries = Array.isArray(profile?.journalEntries) ? [...profile.journalEntries] : [];
+  alertRules = Array.isArray(profile?.alerts) ? [...profile.alerts] : [];
+
+  renderPaperAndJournal();
+  renderAlerts();
+  if (typeof updatePositionSizingForCurrentSignal === 'function') {
+    updatePositionSizingForCurrentSignal();
+  }
 }
 
 function loadJsonArray(key) {
@@ -38,6 +71,10 @@ function loadJsonArray(key) {
 }
 
 function saveJsonArray(key, data) {
+  if (typeof activeUserProfile !== 'undefined' && activeUserProfile && activeUserProfile.userId && typeof persistActiveUserProfileToServer === 'function') {
+    persistActiveUserProfileToServer();
+    return;
+  }
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch (e) {
@@ -53,43 +90,27 @@ function setInputVal(id, val) {
 // ---------- 1. Capital & Risk Settings + Position Sizing ----------
 
 function getRiskSettings() {
-  const defaults = {
-    capital: 500000,
-    riskPerTradePercent: 1.0,
-    maxPortfolioExposurePercent: 80,
-    maxSectorExposurePercent: 25,
-    maxConcurrentPositions: 10
-  };
-  try {
-    const raw = localStorage.getItem(RISK_SETTINGS_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    return {
-      capital: Math.max(10000, Number(parsed.capital) || defaults.capital),
-      riskPerTradePercent: Math.min(10, Math.max(0.1, Number(parsed.riskPerTradePercent) || defaults.riskPerTradePercent)),
-      maxPortfolioExposurePercent: Math.min(100, Math.max(5, Number(parsed.maxPortfolioExposurePercent) || defaults.maxPortfolioExposurePercent)),
-      maxSectorExposurePercent: Math.min(100, Math.max(5, Number(parsed.maxSectorExposurePercent) || defaults.maxSectorExposurePercent)),
-      maxConcurrentPositions: Math.max(1, Number(parsed.maxConcurrentPositions) || defaults.maxConcurrentPositions)
-    };
-  } catch {
-    return defaults;
-  }
+  return { ...activeRiskSettings };
 }
 
 function saveRiskSettings(event) {
   event.preventDefault();
-  const cfg = {
-    capital: Number(document.getElementById('rs-capital').value) || 500000,
-    riskPerTradePercent: Number(document.getElementById('rs-risk-pct').value) || 1.0,
-    maxPortfolioExposurePercent: Number(document.getElementById('rs-max-port').value) || 80,
-    maxSectorExposurePercent: Number(document.getElementById('rs-max-sector').value) || 25,
-    maxConcurrentPositions: Number(document.getElementById('rs-max-pos').value) || 10
+  activeRiskSettings = {
+    capital: Math.max(10000, Number(document.getElementById('rs-capital').value) || 500000),
+    riskPerTradePercent: Math.min(10, Math.max(0.1, Number(document.getElementById('rs-risk-pct').value) || 1.0)),
+    maxPortfolioExposurePercent: Math.min(100, Math.max(5, Number(document.getElementById('rs-max-port').value) || 80)),
+    maxSectorExposurePercent: Math.min(100, Math.max(5, Number(document.getElementById('rs-max-sector').value) || 25)),
+    maxConcurrentPositions: Math.max(1, Number(document.getElementById('rs-max-pos').value) || 10)
   };
-  localStorage.setItem(RISK_SETTINGS_KEY, JSON.stringify(cfg));
+  if (typeof persistActiveUserProfileToServer === 'function' && typeof activeUserProfile !== 'undefined' && activeUserProfile) {
+    persistActiveUserProfileToServer();
+  } else {
+    localStorage.setItem(RISK_SETTINGS_KEY, JSON.stringify(activeRiskSettings));
+  }
   renderPortfolio();
   updatePositionSizingForCurrentSignal();
   const notice = document.getElementById('portfolio-notice');
-  if (notice) notice.textContent = 'Capital & risk management rules saved.';
+  if (notice) notice.textContent = 'Capital & risk management rules saved to server profile.';
 }
 
 async function updatePositionSizingForCurrentSignal() {
@@ -718,6 +739,7 @@ async function runUniverseAlgoOptimizer() {
     renderUniverseOptimization(data);
     if (typeof loadWatchlist === 'function') await loadWatchlist();
     if (typeof loadStock === 'function' && currentSymbol) await loadStock(currentSymbol);
+    if (typeof loadUnifiedTopPicks === 'function') await loadUnifiedTopPicks(true);
   } catch (err) {
     console.error('Universe algo optimization error:', err);
     if (headline) headline.textContent = `Optimization failed: ${err.message}`;

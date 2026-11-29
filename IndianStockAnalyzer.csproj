@@ -10,6 +10,7 @@
   <ItemGroup>
     <Content Include="data\nifty500.csv" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="data\nifty50.csv" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Remove="data\evolution\**;data\ohlcv_cache\**;data\users\**;data\intelligence_cache\**;data\app_settings.json" />
   </ItemGroup>
 
 </Project>

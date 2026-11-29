@@ -1,0 +1,17 @@
+{
+  "UserId": "shambhu_chauhan",
+  "DisplayName": "Shambhu Chauhan",
+  "CreatedAtUtc": "2026-11-28T17:19:43.8270812Z",
+  "LastUpdatedUtc": "2026-11-28T17:19:43.8270812Z",
+  "PortfolioPositions": [],
+  "RiskSettings": {
+    "Capital": 500000,
+    "RiskPerTradePercent": 1.0,
+    "MaxPortfolioExposurePercent": 80,
+    "MaxSectorExposurePercent": 25,
+    "MaxConcurrentPositions": 10
+  },
+  "PaperTrades": [],
+  "JournalEntries": [],
+  "Alerts": []
+}

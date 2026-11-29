@@ -4,10 +4,11 @@ namespace IndianStockAnalyzer.Services.Evolution;
 
 public interface IGeneticOperatorsService
 {
-    List<StrategyGenome> CreateInitialPopulation(int populationSize, StrategyMode mode, Random rng);
-    StrategyGenome Mutate(StrategyGenome parent, Random rng, double mutationRate, bool injectNewFamily);
-    StrategyGenome Crossover(StrategyGenome parentA, StrategyGenome parentB, Random rng);
-    StrategyGenome CreateRandomGenome(StrategyMode mode, Random rng, string origin = "Exploration");
+    List<StrategyGenome> CreateInitialPopulation(int populationSize, StrategyMode mode, Random rng, string targetMarketRegime = "all");
+    StrategyGenome Mutate(StrategyGenome parent, Random rng, double mutationRate, bool injectNewFamily, string targetMarketRegime = "all");
+    StrategyGenome Crossover(StrategyGenome parentA, StrategyGenome parentB, Random rng, string targetMarketRegime = "all");
+    StrategyGenome CreateRandomGenome(StrategyMode mode, Random rng, string origin = "Exploration", string targetMarketRegime = "all");
+    void ApplyTargetRegimeConstraints(StrategyGenome genome, string targetMarketRegime);
 }
 
 public class GeneticOperatorsService : IGeneticOperatorsService
@@ -19,7 +20,7 @@ public class GeneticOperatorsService : IGeneticOperatorsService
         _genomeService = genomeService;
     }
 
-    public List<StrategyGenome> CreateInitialPopulation(int populationSize, StrategyMode mode, Random rng)
+    public List<StrategyGenome> CreateInitialPopulation(int populationSize, StrategyMode mode, Random rng, string targetMarketRegime = "all")
     {
         var pop = new List<StrategyGenome>(populationSize);
         var swingFamilies = Enum.GetValues<SwingStrategyFamily>();
@@ -37,6 +38,12 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             pop.Add(BuildQuantSeed(StrategyMode.Swing, SwingStrategyFamily.LowVolMomentumPullback, PositionalStrategyFamily.Stage2TrendFollowing, 55m, 42m, 0.75m, 40m, 72m, 1.5m, 1.8m, 3.0m, 15, true, true));
             pop.Add(BuildQuantSeed(StrategyMode.Swing, SwingStrategyFamily.CrossSectionalMomentumBreakout, PositionalStrategyFamily.Stage2TrendFollowing, 65m, 52m, 0.90m, 45m, 76m, 1.6m, 1.9m, 3.2m, 14, true, false));
             pop.Add(BuildQuantSeed(StrategyMode.Swing, SwingStrategyFamily.TrendContinuation, PositionalStrategyFamily.Stage2TrendFollowing, 50m, 55m, 0.85m, 44m, 74m, 1.6m, 1.8m, 3.0m, 15, true, false));
+            if (string.Equals(targetMarketRegime, "sideways", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(targetMarketRegime, "bearish", StringComparison.OrdinalIgnoreCase))
+            {
+                pop.Add(BuildQuantSeed(StrategyMode.Swing, SwingStrategyFamily.MeanReversionOversoldBounce, PositionalStrategyFamily.TrendPullback, 35m, 58m, 0.80m, 32m, 52m, 1.4m, 1.5m, 2.5m, 12, true, false));
+                pop.Add(BuildQuantSeed(StrategyMode.Swing, SwingStrategyFamily.SupportBounce, PositionalStrategyFamily.TrendPullback, 40m, 55m, 0.85m, 35m, 58m, 1.4m, 1.6m, 2.6m, 12, true, false));
+            }
         }
 
         // Ensure every strategy family gets initial representation
@@ -45,11 +52,10 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             foreach (var fam in swingFamilies)
             {
                 if (pop.Count >= populationSize) break;
-                var g = CreateRandomGenome(StrategyMode.Swing, rng, "Seed");
+                var g = CreateRandomGenome(StrategyMode.Swing, rng, "Seed", targetMarketRegime);
                 g.SwingFamily = fam;
                 g.MaxHoldingBars = rng.Next(7, 18);
-                g.ComplexityScore = _genomeService.ComputeComplexity(g);
-                g.Summary = _genomeService.DescribeGenome(g);
+                ApplyTargetRegimeConstraints(g, targetMarketRegime);
                 pop.Add(g);
             }
         }
@@ -59,14 +65,13 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             foreach (var fam in posFamilies)
             {
                 if (pop.Count >= populationSize) break;
-                var g = CreateRandomGenome(StrategyMode.Positional, rng, "Seed");
+                var g = CreateRandomGenome(StrategyMode.Positional, rng, "Seed", targetMarketRegime);
                 g.PositionalFamily = fam;
                 g.MaxHoldingBars = rng.Next(20, 46);
                 g.AtrStopMultiplier = Math.Round(1.4m + (decimal)rng.NextDouble() * 0.9m, 2);
                 g.Target1R = Math.Round(1.8m + (decimal)rng.NextDouble() * 1.0m, 2);
                 g.Target2R = Math.Round(g.Target1R + 1.0m + (decimal)rng.NextDouble() * 1.2m, 2);
-                g.ComplexityScore = _genomeService.ComputeComplexity(g);
-                g.Summary = _genomeService.DescribeGenome(g);
+                ApplyTargetRegimeConstraints(g, targetMarketRegime);
                 pop.Add(g);
             }
         }
@@ -76,13 +81,18 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             var gMode = mode == StrategyMode.Combined
                 ? (pop.Count % 2 == 0 ? StrategyMode.Swing : StrategyMode.Positional)
                 : mode;
-            pop.Add(CreateRandomGenome(gMode, rng, "Seed"));
+            pop.Add(CreateRandomGenome(gMode, rng, "Seed", targetMarketRegime));
+        }
+
+        foreach (var g in pop)
+        {
+            ApplyTargetRegimeConstraints(g, targetMarketRegime);
         }
 
         return pop;
     }
 
-    public StrategyGenome CreateRandomGenome(StrategyMode mode, Random rng, string origin = "Exploration")
+    public StrategyGenome CreateRandomGenome(StrategyMode mode, Random rng, string origin = "Exploration", string targetMarketRegime = "all")
     {
         if (mode == StrategyMode.Combined)
         {
@@ -132,12 +142,11 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             UsePartialExitAtT1 = rng.NextDouble() < 0.70
         };
 
-        g.ComplexityScore = _genomeService.ComputeComplexity(g);
-        g.Summary = _genomeService.DescribeGenome(g);
+        ApplyTargetRegimeConstraints(g, targetMarketRegime);
         return g;
     }
 
-    public StrategyGenome Mutate(StrategyGenome parent, Random rng, double mutationRate, bool injectNewFamily)
+    public StrategyGenome Mutate(StrategyGenome parent, Random rng, double mutationRate, bool injectNewFamily, string targetMarketRegime = "all")
     {
         var g = _genomeService.CloneWithNewId(parent, "Mutation");
         double scale = Math.Clamp(mutationRate * 1.8, 0.25, 1.0);
@@ -196,12 +205,11 @@ public class GeneticOperatorsService : IGeneticOperatorsService
         if (rng.NextDouble() < mutationRate * 0.3) g.TrailToBreakevenOnT1 = !g.TrailToBreakevenOnT1;
         if (rng.NextDouble() < mutationRate * 0.3) g.UsePartialExitAtT1 = !g.UsePartialExitAtT1;
 
-        g.ComplexityScore = _genomeService.ComputeComplexity(g);
-        g.Summary = _genomeService.DescribeGenome(g);
+        ApplyTargetRegimeConstraints(g, targetMarketRegime);
         return g;
     }
 
-    public StrategyGenome Crossover(StrategyGenome a, StrategyGenome b, Random rng)
+    public StrategyGenome Crossover(StrategyGenome a, StrategyGenome b, Random rng, string targetMarketRegime = "all")
     {
         bool pick(double p = 0.5) => rng.NextDouble() < p;
 
@@ -246,9 +254,60 @@ public class GeneticOperatorsService : IGeneticOperatorsService
             UsePartialExitAtT1 = pick() ? a.UsePartialExitAtT1 : b.UsePartialExitAtT1
         };
 
+        ApplyTargetRegimeConstraints(g, targetMarketRegime);
+        return g;
+    }
+
+    public void ApplyTargetRegimeConstraints(StrategyGenome g, string targetMarketRegime)
+    {
+        string norm = NormalizeTargetRegime(targetMarketRegime);
+        switch (norm)
+        {
+            case "strong_bullish":
+                g.AllowInStrongBullish = true;
+                g.AllowInWeakBullish = false;
+                g.AllowInSideways = false;
+                g.AllowInWeakBearish = false;
+                g.AllowInStrongBearish = false;
+                break;
+            case "weak_bullish":
+                g.AllowInStrongBullish = false;
+                g.AllowInWeakBullish = true;
+                g.AllowInSideways = false;
+                g.AllowInWeakBearish = false;
+                g.AllowInStrongBearish = false;
+                break;
+            case "sideways":
+                g.AllowInStrongBullish = false;
+                g.AllowInWeakBullish = false;
+                g.AllowInSideways = true;
+                g.AllowInWeakBearish = false;
+                g.AllowInStrongBearish = false;
+                break;
+            case "bearish":
+                g.AllowInStrongBullish = false;
+                g.AllowInWeakBullish = false;
+                g.AllowInSideways = false;
+                g.AllowInWeakBearish = true;
+                g.AllowInStrongBearish = true;
+                break;
+        }
+
         g.ComplexityScore = _genomeService.ComputeComplexity(g);
         g.Summary = _genomeService.DescribeGenome(g);
-        return g;
+    }
+
+    public static string NormalizeTargetRegime(string? regime)
+    {
+        if (string.IsNullOrWhiteSpace(regime)) return "all";
+        return regime.Trim().ToLowerInvariant() switch
+        {
+            "strong_bullish" or "strong_bull" or "bull" or "bullish" => "strong_bullish",
+            "weak_bullish" or "weak_bull" or "slight_bull" => "weak_bullish",
+            "sideways" or "range" => "sideways",
+            "bearish" or "bear" or "weak_bearish" or "strong_bearish" => "bearish",
+            _ => "all"
+        };
     }
 
     private StrategyGenome BuildQuantSeed(

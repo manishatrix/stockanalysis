@@ -81,7 +81,7 @@ public class EvolutionReportingService : IEvolutionReportingService
             // Try 12 localized sector mutations strictly on dev window (first 85%)
             for (int m = 0; m < 12; m++)
             {
-                var candidate = _operators.Mutate(globalGenome, rng, 0.35, injectNewFamily: m < 4);
+                var candidate = _operators.Mutate(globalGenome, rng, 0.35, injectNewFamily: m < 4, config.TargetMarketRegime);
                 candidate.Origin = "SectorAdapted";
                 var metrics = EvaluateOnDevWindow(sectorStocks, candidate, config);
                 if (metrics.CompositeFitness > bestMetrics.CompositeFitness + 1.0m)
@@ -186,7 +186,7 @@ public class EvolutionReportingService : IEvolutionReportingService
                 double baseScore = baseIs.TotalTrades >= 5 ? baseIs.NetReturnPct - (baseIs.MaxDrawdownPct * 0.4) : -50.0;
                 for (int k = 0; k < 4; k++)
                 {
-                    var cand = _operators.Mutate(chosenGenome, localRng, 0.25, injectNewFamily: false);
+                    var cand = _operators.Mutate(chosenGenome, localRng, 0.25, injectNewFamily: false, config.TargetMarketRegime);
                     cand.Origin = "StockAdapted";
                     var candIs = _backtester.SimulateSingleStock(s, cand, 60, wfStart, config);
                     double candScore = candIs.TotalTrades >= 6

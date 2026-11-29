@@ -149,6 +149,81 @@ public class TradeSignal
     public MultiTimeframeConfirmation? MultiTimeframe { get; set; }
 }
 
+public class StockNewsHeadline
+{
+    public string Title { get; set; } = string.Empty;
+    public string Source { get; set; } = string.Empty;
+    public string Url { get; set; } = string.Empty;
+    public DateTime? PublishedAtUtc { get; set; }
+    public string SentimentLabel { get; set; } = "Neutral"; // Positive, Negative, Neutral
+    public int HeadlineScore { get; set; }
+}
+
+public class StockNewsSentimentInfo
+{
+    public string Symbol { get; set; } = string.Empty;
+    public string Rating { get; set; } = "Neutral"; // Extremely Good News, Good News, Neutral, Bad News, Extremely Bad News
+    public int SentimentScore { get; set; } // -100 to +100
+    public bool IsTrending { get; set; }
+    public int RecentHeadlines7d { get; set; }
+    public int TotalHeadlines { get; set; }
+    public int PositiveCount { get; set; }
+    public int NegativeCount { get; set; }
+    public int NeutralCount { get; set; }
+    public string Summary { get; set; } = "No recent trending news found.";
+    public bool AnalyzedByAi { get; set; }
+    public string DataSource { get; set; } = "Google News + Yahoo Finance (14d)";
+    public DateTime FetchedAtUtc { get; set; } = DateTime.UtcNow;
+    public List<StockNewsHeadline> Headlines { get; set; } = new();
+}
+
+public class StockFinancialHealthInfo
+{
+    public string Symbol { get; set; } = string.Empty;
+    public string Rating { get; set; } = "Unavailable"; // Excellent, Good, Bad, Pathetic, Unavailable
+    public int FinancialScore { get; set; } // 0 - 100
+    public string LatestPeriod { get; set; } = string.Empty;
+    public decimal? LatestQuarterlyRevenueCr { get; set; }
+    public decimal? LatestQuarterlyNetIncomeCr { get; set; }
+    public decimal? RevenueGrowthYoYPct { get; set; }
+    public decimal? ProfitGrowthYoYPct { get; set; }
+    public decimal? NetProfitMarginPct { get; set; }
+    public decimal? OperatingMarginPct { get; set; }
+    public decimal? DebtToEquity { get; set; }
+    public decimal? TrailingPe { get; set; }
+    public decimal? RocePct { get; set; }
+    public decimal? RoePct { get; set; }
+    public decimal? OperatingCashFlowCr { get; set; }
+    public string Summary { get; set; } = "Recent financial statement data unavailable.";
+    public List<string> Highlights { get; set; } = new();
+    public string DataSource { get; set; } = "Screener.in + Yahoo Finance";
+    public DateTime FetchedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public class GeminiStockVerdictInfo
+{
+    public string Symbol { get; set; } = string.Empty;
+    public string MarketRegime { get; set; } = string.Empty;
+    public string OverallRating { get; set; } = "Not Configured"; // Excellent, Good, Cautious, Bad, Not Configured, Unavailable
+    public string SwingEntryRating { get; set; } = "Not Configured"; // Excellent, Good, Cautious, Bad
+    public string PositionalEntryRating { get; set; } = "Not Configured"; // Excellent, Good, Cautious, Bad
+    public string PreferredStyle { get; set; } = "None"; // Swing, Positional, Both, Avoid, None
+    public int ConfidenceScore { get; set; } // 0 - 100
+    public string Summary { get; set; } = "Configure a Google Gemini API key to get holistic AI entry ratings across technicals, news, and recent financials.";
+    public List<string> BullishPoints { get; set; } = new();
+    public List<string> RiskFactors { get; set; } = new();
+    public bool AnalyzedByGemini { get; set; }
+    public string ModelUsed { get; set; } = string.Empty;
+    public DateTime AnalyzedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public class StockIntelligenceReport
+{
+    public string Symbol { get; set; } = string.Empty;
+    public StockNewsSentimentInfo NewsSentiment { get; set; } = new();
+    public StockFinancialHealthInfo RecentFinancials { get; set; } = new();
+}
+
 public class StockAnalysisResponse
 {
     public string Symbol { get; set; } = string.Empty;
@@ -174,6 +249,9 @@ public class StockAnalysisResponse
     public List<CorporateEventInfo> CorporateEvents { get; set; } = new();
     public DataQualityInfo DataQuality { get; set; } = new();
     public StockAlgoApproval? AlgoConfirmation { get; set; }
+    public StockNewsSentimentInfo? NewsSentiment { get; set; }
+    public StockFinancialHealthInfo? RecentFinancials { get; set; }
+    public GeminiStockVerdictInfo? GeminiVerdict { get; set; }
     public bool IsLiveSource { get; set; } = true;
     public string DataSourceName { get; set; } = "Yahoo Finance (NSE)";
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
@@ -211,6 +289,12 @@ public class WatchlistItem
     public decimal AlgoBacktestReturnPct { get; set; }
     public decimal AlgoBacktestWinRatePct { get; set; }
     public bool AlgoEntryTriggeredNow { get; set; }
+    public string NewsSentimentRating { get; set; } = string.Empty;
+    public bool IsNewsTrending { get; set; }
+    public string FinancialsRating { get; set; } = string.Empty;
+    public string GeminiOverallRating { get; set; } = string.Empty;
+    public string GeminiSwingRating { get; set; } = string.Empty;
+    public string GeminiPositionalRating { get; set; } = string.Empty;
     public bool IsAnalyzed { get; set; }
 }
 
@@ -510,6 +594,17 @@ public class UnifiedBuyRecommendation
     public decimal PositionValueInr { get; set; }
     public decimal RiskAmountInr { get; set; }
     public string FreshnessStatus { get; set; } = "EndOfDay";
+    public string NewsSentimentRating { get; set; } = "Not Scanned";
+    public int NewsSentimentScore { get; set; }
+    public bool IsNewsTrending { get; set; }
+    public string NewsHeadlineSnippet { get; set; } = string.Empty;
+    public string FinancialsRating { get; set; } = "Not Scanned";
+    public int FinancialsScore { get; set; }
+    public string FinancialsSummary { get; set; } = string.Empty;
+    public string GeminiOverallRating { get; set; } = string.Empty;
+    public string GeminiSwingRating { get; set; } = string.Empty;
+    public string GeminiPositionalRating { get; set; } = string.Empty;
+    public string GeminiSummary { get; set; } = string.Empty;
     public string WhyRankedHere { get; set; } = string.Empty;
 }
 

@@ -1,0 +1,50 @@
+{
+  "UserId": "manish",
+  "DisplayName": "Manish",
+  "CreatedAtUtc": "2026-11-28T16:59:17.2157322Z",
+  "LastUpdatedUtc": "2026-11-28T17:05:26.4980851Z",
+  "PortfolioPositions": [
+    {
+      "Id": "1795885491510-q6r8rq",
+      "Symbol": "BOSCHLTD.NS",
+      "Name": "Bosch Limited",
+      "Sector": "Automobile and Auto Components",
+      "BuyPrice": 49170,
+      "Quantity": 1
+    },
+    {
+      "Id": "1795885492157-46uvi6",
+      "Symbol": "NYKAA.NS",
+      "Name": "FSN E-Commerce Ventures Limited",
+      "Sector": "Consumer Services",
+      "BuyPrice": 350.65,
+      "Quantity": 1
+    },
+    {
+      "Id": "1795885509911-1o9x1h",
+      "Symbol": "ETERNAL.NS",
+      "Name": "Eternal Limited",
+      "Sector": "Consumer Services",
+      "BuyPrice": 363,
+      "Quantity": 1
+    },
+    {
+      "Id": "1795885521487-ywu7vd",
+      "Symbol": "LALPATHLAB.NS",
+      "Name": "Dr. Lal PathLabs Limited",
+      "Sector": "Healthcare",
+      "BuyPrice": 1983.3,
+      "Quantity": 1
+    }
+  ],
+  "RiskSettings": {
+    "Capital": 500000,
+    "RiskPerTradePercent": 1,
+    "MaxPortfolioExposurePercent": 80,
+    "MaxSectorExposurePercent": 25,
+    "MaxConcurrentPositions": 10
+  },
+  "PaperTrades": [],
+  "JournalEntries": [],
+  "Alerts": []
+}

@@ -1,0 +1,13 @@
+# Local secrets and runtime user/cache data (NEVER commit API keys!)
+data/app_settings.json
+data/users/
+data/intelligence_cache/
+data/ohlcv_cache/
+data/evolution/
+
+# Build outputs & IDE state
+bin/
+obj/
+.vs/
+*.user
+*.suo

@@ -6,7 +6,8 @@ namespace IndianStockAnalyzer.Services.Evolution;
 public interface IEvolutionEngineService
 {
     EvolutionExperimentRecord? GetCurrentExperiment();
-    Task<EvolutionExperimentRecord> StartExperimentAsync(EvolutionConfig? config = null, CancellationToken ct = default);
+    EvolutionExperimentRecord? GetLatestCompletedExperiment(string? marketRegime = null);
+    Task<EvolutionExperimentRecord> StartExperimentAsync(EvolutionConfig? config = null, CancellationToken ct = default, bool ifNotRunning = false);
     bool PauseCurrentExperiment();
     Task<bool> ResumeExperimentAsync(string? experimentId = null, CancellationToken ct = default);
     bool CancelCurrentExperiment();
@@ -39,6 +40,8 @@ public class EvolutionEngineService : IEvolutionEngineService
 
     private readonly object _runLock = new();
     private EvolutionExperimentRecord? _currentExperiment;
+    private EvolutionExperimentRecord? _lastCompletedExperiment;
+    private readonly ConcurrentDictionary<string, EvolutionExperimentRecord> _completedByRegime = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _runCts;
 
     public EvolutionEngineService(
@@ -75,10 +78,41 @@ public class EvolutionEngineService : IEvolutionEngineService
 
     public EvolutionExperimentRecord? GetCurrentExperiment() => _currentExperiment;
 
+    public EvolutionExperimentRecord? GetLatestCompletedExperiment(string? marketRegime = null)
+    {
+        if (!string.IsNullOrWhiteSpace(marketRegime))
+        {
+            string norm = GeneticOperatorsService.NormalizeTargetRegime(marketRegime);
+            if (norm != "all" && _completedByRegime.TryGetValue(norm, out var regimeExp) && regimeExp.StockReports.Count > 0)
+            {
+                return regimeExp;
+            }
+            if (_completedByRegime.TryGetValue("all", out var allExp) && allExp.StockReports.Count > 0)
+            {
+                return allExp;
+            }
+        }
+
+        if (_currentExperiment != null && !_currentExperiment.IsRunning && _currentExperiment.StockReports.Count > 0)
+        {
+            return _currentExperiment;
+        }
+        return _lastCompletedExperiment ?? _currentExperiment;
+    }
+
     public async Task<EvolutionExperimentRecord?> InitializeFromPersistenceAsync(CancellationToken ct = default)
     {
         if (_currentExperiment != null) return _currentExperiment;
         var all = await _persistence.ListExperimentsAsync(ct);
+        foreach (var exp in all
+                     .Where(e => e.StockReports.Count > 0)
+                     .OrderByDescending(e => e.CompletedAtUtc ?? e.StartedAtUtc))
+        {
+            string key = GeneticOperatorsService.NormalizeTargetRegime(exp.Config?.TargetMarketRegime);
+            _completedByRegime.TryAdd(key, exp);
+            _lastCompletedExperiment ??= exp;
+        }
+
         var latest = all
             .OrderByDescending(e => e.StockReports.Count > 0 || e.IsRunning)
             .ThenByDescending(e => e.StartedAtUtc)
@@ -104,23 +138,37 @@ public class EvolutionEngineService : IEvolutionEngineService
     public Task<List<ApprovedAlgorithmRecord>> GetApprovedRegistryAsync(CancellationToken ct = default)
         => _persistence.LoadApprovedRegistryAsync(ct);
 
-    public async Task<EvolutionExperimentRecord> StartExperimentAsync(EvolutionConfig? config = null, CancellationToken ct = default)
+    public async Task<EvolutionExperimentRecord> StartExperimentAsync(EvolutionConfig? config = null, CancellationToken ct = default, bool ifNotRunning = false)
     {
-        CancelCurrentExperiment();
         var cfg = NormalizeConfig(config ?? new EvolutionConfig());
 
-        var record = new EvolutionExperimentRecord
-        {
-            Config = cfg,
-            TotalGenerations = cfg.Generations * cfg.RandomSeeds.Length,
-            LifecycleState = "RESEARCHING",
-            IsRunning = true,
-            StatusMessage = "Loading & validating full Nifty 500 historical OHLCV dataset..."
-        };
-
+        EvolutionExperimentRecord record;
         CancellationTokenSource linkedCts;
         lock (_runLock)
         {
+            if (ifNotRunning && _currentExperiment != null && _currentExperiment.IsRunning)
+            {
+                return _currentExperiment;
+            }
+
+            if (_currentExperiment != null && _currentExperiment.IsRunning)
+            {
+                _currentExperiment.IsCancelled = true;
+                _currentExperiment.IsRunning = false;
+                _currentExperiment.LifecycleState = "CANCELLED";
+                _currentExperiment.StatusMessage = "Superseded by a new evolution experiment.";
+                _runCts?.Cancel();
+            }
+
+            record = new EvolutionExperimentRecord
+            {
+                Config = cfg,
+                TotalGenerations = cfg.Generations * cfg.RandomSeeds.Length,
+                LifecycleState = "RESEARCHING",
+                IsRunning = true,
+                StatusMessage = "Loading & validating full Nifty 500 historical OHLCV dataset..."
+            };
+
             _currentExperiment = record;
             _runCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.ApplicationStopping);
             linkedCts = _runCts;
@@ -257,7 +305,7 @@ public class EvolutionEngineService : IEvolutionEngineService
             {
                 int seed = cfg.RandomSeeds[seedIdx];
                 var rng = new Random(seed);
-                var population = _operators.CreateInitialPopulation(cfg.PopulationSize, cfg.Mode, rng);
+                var population = _operators.CreateInitialPopulation(cfg.PopulationSize, cfg.Mode, rng, cfg.TargetMarketRegime);
                 double adaptiveMutationRate = (double)cfg.InitialMutationRate;
                 decimal seedBestFitness = 0m;
                 int stagnantGens = 0;
@@ -441,6 +489,8 @@ public class EvolutionEngineService : IEvolutionEngineService
             record.StatusMessage = approvalReason;
             record.IsRunning = false;
             record.CompletedAtUtc = DateTime.UtcNow;
+            _lastCompletedExperiment = record;
+            _completedByRegime[GeneticOperatorsService.NormalizeTargetRegime(cfg.TargetMarketRegime)] = record;
 
             await _persistence.SaveExperimentAsync(record, ct);
 
@@ -470,7 +520,14 @@ public class EvolutionEngineService : IEvolutionEngineService
                 record.LifecycleState = "PAUSED";
                 record.StatusMessage = $"Paused at Generation {record.CurrentGeneration}/{record.TotalGenerations}.";
             }
-            await _persistence.SaveExperimentAsync(record, CancellationToken.None);
+            try
+            {
+                await _persistence.SaveExperimentAsync(record, CancellationToken.None);
+            }
+            catch (Exception saveEx)
+            {
+                _logger.LogWarning(saveEx, "Failed saving paused/cancelled state for experiment {ExperimentId}.", record.ExperimentId);
+            }
         }
         catch (Exception ex)
         {
@@ -478,7 +535,14 @@ public class EvolutionEngineService : IEvolutionEngineService
             record.IsRunning = false;
             record.LifecycleState = "REJECTED";
             record.StatusMessage = $"Evolution error: {ex.Message}";
-            await _persistence.SaveExperimentAsync(record, CancellationToken.None);
+            try
+            {
+                await _persistence.SaveExperimentAsync(record, CancellationToken.None);
+            }
+            catch (Exception saveEx)
+            {
+                _logger.LogWarning(saveEx, "Failed saving error state for experiment {ExperimentId}.", record.ExperimentId);
+            }
         }
     }
 
@@ -548,7 +612,7 @@ public class EvolutionEngineService : IEvolutionEngineService
         int targetExploration = Math.Max(2, (int)Math.Round(cfg.PopulationSize * (double)cfg.RandomExplorationFraction));
         for (int i = 0; i < targetExploration && next.Count < cfg.PopulationSize; i++)
         {
-            next.Add(_operators.CreateRandomGenome(cfg.Mode, rng, "Exploration"));
+            next.Add(_operators.CreateRandomGenome(cfg.Mode, rng, "Exploration", cfg.TargetMarketRegime));
             explorationCount++;
         }
 
@@ -558,17 +622,17 @@ public class EvolutionEngineService : IEvolutionEngineService
             if (rng.NextDouble() < (double)cfg.InitialCrossoverRate && elites.Count >= 2)
             {
                 var p2 = elites[rng.Next(elites.Count)].Genome;
-                var child = _operators.Crossover(p1, p2, rng);
+                var child = _operators.Crossover(p1, p2, rng, cfg.TargetMarketRegime);
                 if (rng.NextDouble() < mutationRate)
                 {
-                    child = _operators.Mutate(child, rng, mutationRate * 0.7, injectNewFamily);
+                    child = _operators.Mutate(child, rng, mutationRate * 0.7, injectNewFamily, cfg.TargetMarketRegime);
                 }
                 next.Add(child);
                 crossoverCount++;
             }
             else
             {
-                next.Add(_operators.Mutate(p1, rng, mutationRate, injectNewFamily));
+                next.Add(_operators.Mutate(p1, rng, mutationRate, injectNewFamily, cfg.TargetMarketRegime));
                 mutationCount++;
             }
         }
@@ -578,6 +642,7 @@ public class EvolutionEngineService : IEvolutionEngineService
 
     private static EvolutionConfig NormalizeConfig(EvolutionConfig cfg)
     {
+        cfg.TargetMarketRegime = GeneticOperatorsService.NormalizeTargetRegime(cfg.TargetMarketRegime);
         cfg.PopulationSize = Math.Clamp(cfg.PopulationSize, 12, 120);
         cfg.Generations = Math.Clamp(cfg.Generations, 3, 100);
         cfg.EliteFraction = Math.Clamp(cfg.EliteFraction, 0.05m, 0.30m);

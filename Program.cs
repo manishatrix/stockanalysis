@@ -11,6 +11,8 @@ builder.Services.AddHttpClient("MarketData", client =>
     client.Timeout = TimeSpan.FromSeconds(15);
 });
 builder.Services.AddSingleton<IMarketDataProvider, YahooFinanceMarketDataProvider>();
+builder.Services.AddSingleton<IAppSettingsService, AppSettingsService>();
+builder.Services.AddSingleton<IStockIntelligenceService, StockIntelligenceService>();
 builder.Services.AddSingleton<ITechnicalAnalysisService, TechnicalAnalysisService>();
 builder.Services.AddSingleton<IPositionSizingService, PositionSizingService>();
 builder.Services.AddSingleton<IUniverseAlgoOptimizerService, UniverseAlgoOptimizerService>();
@@ -33,6 +35,7 @@ builder.Services.AddSingleton<IEvolutionEngineService, EvolutionEngineService>()
 
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
 builder.Services.AddSingleton<IBacktestService, BacktestService>();
+builder.Services.AddSingleton<IUserProfilePersistenceService, UserProfilePersistenceService>();
 
 // Enable CORS for flexibility
 builder.Services.AddCors(options =>
@@ -50,7 +53,21 @@ await app.Services.GetRequiredService<IEvolutionEngineService>().InitializeFromP
 
 app.UseCors();
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = ctx =>
+    {
+        var ext = Path.GetExtension(ctx.File.Name);
+        if (ext.Equals(".html", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".css", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".js", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+            ctx.Context.Response.Headers["Pragma"] = "no-cache";
+            ctx.Context.Response.Headers["Expires"] = "0";
+        }
+    }
+});
 
 // REST API Endpoints
 
@@ -256,10 +273,16 @@ app.MapGet("/api/evolution/current", (IEvolutionEngineService evo) =>
     });
 });
 
-app.MapPost("/api/evolution/start", async ([FromBody] EvolutionConfig? config, IEvolutionEngineService evo, CancellationToken ct) =>
+app.MapPost("/api/evolution/start", async ([FromQuery] bool? ifNotRunning, [FromBody] EvolutionConfig? config, IEvolutionEngineService evo, CancellationToken ct) =>
 {
-    var exp = await evo.StartExperimentAsync(config, ct);
-    return Results.Ok(new { exp.ExperimentId, exp.LifecycleState, exp.StatusMessage });
+    var exp = await evo.StartExperimentAsync(config, ct, ifNotRunning ?? false);
+    return Results.Ok(new { exp.ExperimentId, exp.LifecycleState, exp.StatusMessage, exp.IsRunning });
+});
+
+app.MapPost("/api/dashboard/refresh-cache", (IStockDataService stockService) =>
+{
+    stockService.InvalidateCaches();
+    return Results.Ok(new { cleared = true });
 });
 
 app.MapPost("/api/evolution/pause", (IEvolutionEngineService evo) =>
@@ -306,6 +329,7 @@ app.MapGet("/api/evolution/experiments", async (IEvolutionEngineService evo, Can
         e.Config.PopulationSize,
         e.Config.Generations,
         mode = e.Config.Mode.ToString(),
+        targetMarketRegime = e.Config.TargetMarketRegime,
         bestSummary = e.BestOverallGenome?.Summary,
         holdoutCagr = e.WalkForwardReport?.FinalHoldoutMetrics.PortfolioCagrPercent,
         holdoutSharpe = e.WalkForwardReport?.FinalHoldoutMetrics.PortfolioSharpeRatio,
@@ -321,11 +345,55 @@ app.MapGet("/api/evolution/approved", async (IEvolutionEngineService evo, Cancel
     return Results.Ok(registry);
 });
 
-// 2.11 Unified Buy Conviction Rankings (combines Market Analysis + Entry Zones + Sectors + Evolution Lab + Position Sizing)
+// 1.5 Live Internet News Sentiment & Recent Financials Intelligence
+app.MapGet("/api/stocks/{symbol}/intelligence", async (
+    string symbol,
+    [FromQuery] bool? refresh,
+    IStockDataService stockService,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var report = await stockService.GetStockIntelligenceAsync(symbol, refresh ?? false, ct);
+        return Results.Ok(report);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to fetch stock intelligence");
+    }
+});
+
+// 1.6 Explicit On-Demand Gemini AI Stock Analysis (ONLY runs when user clicks Gemini Analysis)
+app.MapPost("/api/stocks/{symbol}/gemini-analysis", async (
+    string symbol,
+    [FromQuery] string? range,
+    [FromQuery] string? regime,
+    [FromQuery] bool? refresh,
+    IStockDataService stockService,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var verdict = await stockService.RunGeminiStockAnalysisAsync(
+            symbol,
+            range ?? "1y",
+            regime ?? "auto",
+            refresh ?? false,
+            ct);
+        return Results.Ok(verdict);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to run Gemini AI analysis");
+    }
+});
+
+// 2.11 Unified Buy Conviction Rankings (combines Market Analysis + Entry Zones + Sectors + Evolution Lab + News/Financials + Position Sizing)
 app.MapGet("/api/recommendations/today", async (
     [FromQuery] string? regime,
     [FromQuery] decimal? capital,
     [FromQuery] decimal? riskPct,
+    [FromQuery] bool? refresh,
     IStockDataService stockService,
     CancellationToken ct) =>
 {
@@ -335,7 +403,8 @@ app.MapGet("/api/recommendations/today", async (
             regime ?? "auto",
             capital ?? 500000m,
             riskPct ?? 1.0m,
-            ct);
+            ct,
+            forceRefresh: refresh ?? false);
         return Results.Ok(result);
     }
     catch (Exception ex)
@@ -372,4 +441,76 @@ app.MapGet("/api/market-status", () =>
     });
 });
 
+// 5. Multi-User Local Profile Persistence (Portfolio Positions, Risk Settings, Paper Trades, Journal & Alerts)
+app.MapGet("/api/users", async (IUserProfilePersistenceService users, CancellationToken ct) =>
+{
+    var list = await users.ListUsersAsync(ct);
+    return Results.Ok(list);
+});
+
+app.MapPost("/api/users/select", async ([FromBody] SelectUserRequest request, IUserProfilePersistenceService users, CancellationToken ct) =>
+{
+    if (request == null || string.IsNullOrWhiteSpace(request.Name))
+    {
+        return Results.BadRequest(new { error = "Please enter your name." });
+    }
+    try
+    {
+        var profile = await users.SelectOrCreateUserAsync(request.Name, ct);
+        return Results.Ok(profile);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapGet("/api/users/{userId}", async (string userId, IUserProfilePersistenceService users, CancellationToken ct) =>
+{
+    var profile = await users.GetUserAsync(userId, ct);
+    return profile == null ? Results.NotFound() : Results.Ok(profile);
+});
+
+app.MapPut("/api/users/{userId}", async (string userId, [FromBody] UserProfileData data, IUserProfilePersistenceService users, CancellationToken ct) =>
+{
+    try
+    {
+        var saved = await users.SaveUserAsync(userId, data, ct);
+        return Results.Ok(saved);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+// 6. Gemini AI Configuration Settings (stored locally on disk in data/app_settings.json)
+app.MapGet("/api/settings/ai", (IAppSettingsService settings) =>
+{
+    return Results.Ok(new
+    {
+        configured = settings.HasGeminiApiKey(),
+        model = settings.GetGeminiModel(),
+        source = settings.GetGeminiKeySource()
+    });
+});
+
+app.MapPost("/api/settings/ai", async ([FromBody] GeminiSettingsRequest req, IAppSettingsService settings, IStockIntelligenceService intel, CancellationToken ct) =>
+{
+    await settings.SaveGeminiSettingsAsync(req?.ApiKey, req?.Model, ct);
+    intel.InvalidateCache();
+    return Results.Ok(new
+    {
+        configured = settings.HasGeminiApiKey(),
+        model = settings.GetGeminiModel(),
+        source = settings.GetGeminiKeySource()
+    });
+});
+
 app.Run();
+
+public sealed class GeminiSettingsRequest
+{
+    public string? ApiKey { get; set; }
+    public string? Model { get; set; }
+}

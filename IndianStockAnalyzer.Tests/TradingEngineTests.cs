@@ -334,4 +334,429 @@ public class TradingEngineTests
         Assert.True(topRec.UnifiedScore > rejRec.UnifiedScore);
         Assert.NotEqual("🔥 TOP BUY TODAY", rejRec.ActionVerdict);
     }
+
+    [Fact]
+    public void StockIntelligence_ClassifiesAllNewsSentimentTiers()
+    {
+        var now = DateTime.UtcNow;
+
+        var extremelyGood = StockIntelligenceService.ClassifyNewsSentiment("TEST.NS", new[]
+        {
+            new StockNewsHeadline { Title = "Company posts blockbuster Q4 with record profit and mega order win", PublishedAtUtc = now.AddHours(-6) },
+            new StockNewsHeadline { Title = "Brokerage upgrades to buy after stellar results and share buyback", PublishedAtUtc = now.AddDays(-1) },
+            new StockNewsHeadline { Title = "Shares hit all-time high on USFDA approval and bonus issue", PublishedAtUtc = now.AddDays(-2) }
+        });
+        Assert.Equal("Extremely Good News", extremelyGood.Rating);
+        Assert.True(extremelyGood.IsTrending);
+        Assert.True(extremelyGood.SentimentScore >= 42);
+
+        var good = StockIntelligenceService.ClassifyNewsSentiment("TEST.NS", new[]
+        {
+            new StockNewsHeadline { Title = "Company reports steady growth and new partnership expansion", PublishedAtUtc = now.AddDays(-3) },
+            new StockNewsHeadline { Title = "Analysts maintain upbeat outlook on margin expansion", PublishedAtUtc = now.AddDays(-5) }
+        });
+        Assert.Equal("Good News", good.Rating);
+
+        var bad = StockIntelligenceService.ClassifyNewsSentiment("TEST.NS", new[]
+        {
+            new StockNewsHeadline { Title = "Stock slips on margin pressure and weak demand slowdown", PublishedAtUtc = now.AddDays(-2) },
+            new StockNewsHeadline { Title = "Brokerage cuts target citing headwinds", PublishedAtUtc = now.AddDays(-4) }
+        });
+        Assert.Equal("Bad News", bad.Rating);
+
+        var extremelyBad = StockIntelligenceService.ClassifyNewsSentiment("TEST.NS", new[]
+        {
+            new StockNewsHeadline { Title = "SEBI ban and ED raid trigger crash amid accounting irregularity fraud", PublishedAtUtc = now.AddHours(-5) },
+            new StockNewsHeadline { Title = "Auditor resigns as net loss widens and company defaults", PublishedAtUtc = now.AddDays(-1) },
+            new StockNewsHeadline { Title = "Stock plummets to 52-week low after whistleblower probe", PublishedAtUtc = now.AddDays(-2) }
+        });
+        Assert.Equal("Extremely Bad News", extremelyBad.Rating);
+        Assert.True(extremelyBad.IsTrending);
+        Assert.True(extremelyBad.SentimentScore <= -42);
+    }
+
+    [Fact]
+    public void StockIntelligence_GradesRecentFinancialsAcrossAllFourTiers()
+    {
+        var excellent = StockIntelligenceService.EvaluateFinancialHealth("EXC.NS", new FinancialMetricsInput
+        {
+            LatestPeriod = "2026-06-30",
+            LatestQuarterlyRevenue = 125_000_000_000m,
+            PriorYearQuarterlyRevenue = 100_000_000_000m,
+            LatestQuarterlyNetIncome = 24_000_000_000m,
+            PriorYearQuarterlyNetIncome = 17_000_000_000m,
+            TotalDebt = 15_000_000_000m,
+            StockholdersEquity = 120_000_000_000m,
+            OperatingCashFlow = 30_000_000_000m,
+            RecentQuartersChecked = 4,
+            RecentLossQuartersCount = 0
+        });
+        Assert.Equal("Excellent", excellent.Rating);
+        Assert.True(excellent.FinancialScore >= 75);
+
+        var good = StockIntelligenceService.EvaluateFinancialHealth("GOOD.NS", new FinancialMetricsInput
+        {
+            LatestPeriod = "2026-06-30",
+            LatestQuarterlyRevenue = 108_000_000_000m,
+            PriorYearQuarterlyRevenue = 100_000_000_000m,
+            LatestQuarterlyNetIncome = 9_500_000_000m,
+            PriorYearQuarterlyNetIncome = 9_000_000_000m,
+            TotalDebt = 50_000_000_000m,
+            StockholdersEquity = 90_000_000_000m,
+            RecentQuartersChecked = 4,
+            RecentLossQuartersCount = 0
+        });
+        Assert.Equal("Good", good.Rating);
+        Assert.InRange(good.FinancialScore, 55, 77);
+
+        var bad = StockIntelligenceService.EvaluateFinancialHealth("BAD.NS", new FinancialMetricsInput
+        {
+            LatestPeriod = "2026-06-30",
+            LatestQuarterlyRevenue = 94_000_000_000m,
+            PriorYearQuarterlyRevenue = 100_000_000_000m,
+            LatestQuarterlyNetIncome = 3_500_000_000m,
+            PriorYearQuarterlyNetIncome = 5_000_000_000m,
+            TotalDebt = 95_000_000_000m,
+            StockholdersEquity = 60_000_000_000m,
+            RecentQuartersChecked = 4,
+            RecentLossQuartersCount = 0
+        });
+        Assert.Equal("Bad", bad.Rating);
+        Assert.InRange(bad.FinancialScore, 35, 54);
+
+        var pathetic = StockIntelligenceService.EvaluateFinancialHealth("PATH.NS", new FinancialMetricsInput
+        {
+            LatestPeriod = "2026-06-30",
+            LatestQuarterlyRevenue = 70_000_000_000m,
+            PriorYearQuarterlyRevenue = 100_000_000_000m,
+            LatestQuarterlyNetIncome = -12_000_000_000m,
+            PriorYearQuarterlyNetIncome = 4_000_000_000m,
+            TotalDebt = 200_000_000_000m,
+            StockholdersEquity = 50_000_000_000m,
+            OperatingCashFlow = -15_000_000_000m,
+            RecentQuartersChecked = 4,
+            RecentLossQuartersCount = 3
+        });
+        Assert.Equal("Pathetic", pathetic.Rating);
+        Assert.True(pathetic.FinancialScore < 35);
+    }
+
+    [Fact]
+    public void UnifiedBuyRanking_IncorporatesNewsAndFinancialsAndBlocksSevereRedFlags()
+    {
+        var sizing = new PositionSizingService();
+        var item = new WatchlistItem
+        {
+            Symbol = "LEAD.NS", DisplayName = "LEAD", Name = "Leader Corp", Sector = "IT", Category = "NIFTY 50",
+            Price = 500m, ChangePercent = 1.8m, SwingAction = "STRONG BUY", PositionalAction = "BUY",
+            TradeQualityScore = 82, StopLoss = 480m, Target1 = 540m, RiskReward = 2.0m, IsAnalyzed = true
+        };
+        var full = new StockAnalysisResponse
+        {
+            Symbol = "LEAD.NS",
+            SwingSignal = new TradeSignal
+            {
+                Action = "STRONG BUY", StopLoss = 480m, StopLossPercent = 4.0m, Target1 = 540m, Target2 = 570m, RiskRewardRatio = 2.0m,
+                QualityScore = new TradeQualityScore { TotalScore = 82 },
+                EntryZone = new EntryZone { IdealEntry = 500m, AcceptableRangeMin = 496m, AcceptableRangeMax = 504m, NoChasePrice = 510m, IsExtendedAboveNoChase = false },
+                MultiTimeframe = new MultiTimeframeConfirmation { AlignedCount = 3, TotalCount = 3 }
+            }
+        };
+        var evo = new StockResearchReport
+        {
+            Symbol = "LEAD.NS", BacktestedAlgoApproved = true, ApprovalStatus = "APPROVED FOR PAPER TRADING",
+            EntryTriggeredNow = true, CalibratedProbabilityPct = 65, ProbabilitySampleSize = 10, HoldoutReturnPct = 7.0m
+        };
+
+        var bullishIntel = new StockIntelligenceReport
+        {
+            Symbol = "LEAD.NS",
+            NewsSentiment = new StockNewsSentimentInfo { Rating = "Extremely Good News", SentimentScore = 68, IsTrending = true },
+            RecentFinancials = new StockFinancialHealthInfo { Rating = "Excellent", FinancialScore = 88 }
+        };
+        var redFlagIntel = new StockIntelligenceReport
+        {
+            Symbol = "LEAD.NS",
+            NewsSentiment = new StockNewsSentimentInfo { Rating = "Extremely Bad News", SentimentScore = -72, IsTrending = true },
+            RecentFinancials = new StockFinancialHealthInfo { Rating = "Pathetic", FinancialScore = 18 }
+        };
+
+        var bullRec = StockDataService.BuildUnifiedRecommendation(item, full, null, evo, 500000m, 1.0m, sizing, bullishIntel);
+        var redRec = StockDataService.BuildUnifiedRecommendation(item, full, null, evo, 500000m, 1.0m, sizing, redFlagIntel);
+
+        Assert.Equal("🔥 TOP BUY TODAY", bullRec.ActionVerdict);
+        Assert.Equal("Extremely Good News", bullRec.NewsSentimentRating);
+        Assert.Equal("Excellent", bullRec.FinancialsRating);
+        Assert.True(bullRec.UnifiedScore > redRec.UnifiedScore);
+        Assert.NotEqual("🔥 TOP BUY TODAY", redRec.ActionVerdict);
+    }
+
+    [Fact]
+    public void ApplyOptimizationApprovals_AlwaysPrefersEvolutionLabOverNewerLegacyQuickOptimizer()
+    {
+        var item = new WatchlistItem { Symbol = "TEST.NS", DisplayName = "TEST", IsAnalyzed = true };
+
+        var evoExp = new EvolutionExperimentRecord
+        {
+            ExperimentId = "evo-auth",
+            CompletedAtUtc = DateTime.UtcNow.AddMinutes(-2),
+            StockReports = new List<StockResearchReport>
+            {
+                new()
+                {
+                    Symbol = "TEST.NS",
+                    BacktestedAlgoApproved = false,
+                    ApprovalStatus = "REJECTED",
+                    CalibratedProbabilityPct = 38,
+                    NetReturnPct = -4.2m
+                }
+            }
+        };
+
+        var newerLegacyOpt = new UniverseOptimizationResult
+        {
+            GeneratedAtUtc = DateTime.UtcNow, // newer than Evolution Lab (e.g., finished after watchlist scan)
+            StockApprovals = new Dictionary<string, StockAlgoApproval>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TEST.NS"] = new()
+                {
+                    Symbol = "TEST.NS",
+                    BacktestedAlgoApproved = true,
+                    ApprovalStatus = "APPROVED",
+                    ConfirmationProbability = 72,
+                    FullSampleReturnPct = 15.0m
+                }
+            }
+        };
+
+        StockDataService.ApplyOptimizationApprovals(new[] { item }, newerLegacyOpt, evoExp);
+
+        Assert.False(item.BacktestedAlgoApproved);
+        Assert.Equal("REJECTED", item.AlgoApprovalStatus);
+        Assert.Equal(38, item.AlgoConfirmationProbability);
+    }
+
+    [Fact]
+    public void StockIntelligence_DropsStaleNewsOlderThan21Days_AndKeepsFresh14dNews()
+    {
+        var now = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
+        var mixed = new[]
+        {
+            new StockNewsHeadline { Title = "RELIANCE promoters buy shares amid rebound", PublishedAtUtc = now.AddDays(-3) },
+            new StockNewsHeadline { Title = "RELIANCE crashed 6 months ago", PublishedAtUtc = now.AddDays(-170) },
+            new StockNewsHeadline { Title = "RELIANCE old news 40 days ago", PublishedAtUtc = now.AddDays(-40) }
+        };
+
+        var fresh = StockIntelligenceService.FilterToFreshRelevantHeadlines("RELIANCE.NS", "Reliance Industries Ltd", mixed, now);
+        Assert.Single(fresh);
+        Assert.Contains("promoters buy", fresh[0].Title);
+    }
+
+    [Fact]
+    public void StockIntelligence_ParsesGeminiAiStructuredJsonAnalysis()
+    {
+        var headlines = new List<StockNewsHeadline>
+        {
+            new() { Title = "Reliance promoters buy 4.26 lakh shares as stock rebounds", Source = "Kotak Neo", PublishedAtUtc = DateTime.UtcNow.AddDays(-2) },
+            new() { Title = "JPMorgan sets target Rs 1,675 on Reliance", Source = "ET", PublishedAtUtc = DateTime.UtcNow.AddDays(-3) }
+        };
+
+        string aiJson = """
+        {
+          "rating": "Extremely Good News",
+          "sentimentScore": 74,
+          "isTrending": true,
+          "summary": "Strong promoter accumulation backed by a major JPMorgan bullish target signals high institutional confidence.",
+          "headlineLabels": ["Positive", "Positive"]
+        }
+        """;
+
+        var parsed = StockIntelligenceService.TryParseGeminiNewsAnalysis(aiJson, "RELIANCE.NS", headlines, "gemini-2.5-flash");
+        Assert.NotNull(parsed);
+        Assert.True(parsed!.AnalyzedByAi);
+        Assert.Equal("Extremely Good News", parsed.Rating);
+        Assert.Equal(74, parsed.SentimentScore);
+        Assert.True(parsed.IsTrending);
+        Assert.Equal(2, parsed.PositiveCount);
+        Assert.Contains("promoter accumulation", parsed.Summary);
+    }
+
+    [Fact]
+    public void StockIntelligence_ParsesScreenerInFinancialTablesCorrectly()
+    {
+        string sampleHtml = """
+        <ul id="top-ratios">
+          <li><span class="name">Stock P/E</span><span class="value"><span class="number">22.5</span></span></li>
+          <li><span class="name">ROCE</span><span class="value"><span class="number">24.8</span>%</span></li>
+          <li><span class="name">ROE</span><span class="value"><span class="number">19.2</span>%</span></li>
+        </ul>
+        <section id="quarters">
+          <table>
+            <thead><tr><th></th><th>Sep 2025</th><th>Dec 2025</th><th>Mar 2026</th><th>Jun 2026</th><th>Sep 2026</th></tr></thead>
+            <tbody>
+              <tr><td>Sales +</td><td>1,000</td><td>1,050</td><td>1,100</td><td>1,180</td><td>1,260</td></tr>
+              <tr><td>Operating Profit</td><td>220</td><td>240</td><td>260</td><td>280</td><td>310</td></tr>
+              <tr><td>Net Profit</td><td>150</td><td>165</td><td>180</td><td>195</td><td>215</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section id="balance-sheet">
+          <table>
+            <thead><tr><th></th><th>Mar 2025</th><th>Mar 2026</th></tr></thead>
+            <tbody>
+              <tr><td>Equity Capital</td><td>100</td><td>100</td></tr>
+              <tr><td>Reserves</td><td>1,900</td><td>2,400</td></tr>
+              <tr><td>Borrowings</td><td>600</td><td>500</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section id="cash-flow">
+          <table>
+            <thead><tr><th></th><th>Mar 2025</th><th>Mar 2026</th></tr></thead>
+            <tbody>
+              <tr><td>Cash from Operating Activity</td><td>520</td><td>680</td></tr>
+            </tbody>
+          </table>
+        </section>
+        """;
+
+        var parsed = StockIntelligenceService.ParseScreenerHtml(sampleHtml, "Screener.in (Consolidated)");
+        Assert.NotNull(parsed);
+        Assert.Equal("Sep 2026", parsed!.LatestPeriod);
+        Assert.Equal(22.5m, parsed.TrailingPe);
+        Assert.Equal(24.8m, parsed.RocePct);
+
+        var health = StockIntelligenceService.EvaluateFinancialHealth("SUZLON.NS", parsed);
+        Assert.Equal("Excellent", health.Rating);
+        Assert.Equal(26.0m, health.RevenueGrowthYoYPct);
+        Assert.Equal(43.3m, health.ProfitGrowthYoYPct);
+        Assert.Equal(0.20m, health.DebtToEquity);
+        Assert.Equal("Screener.in (Consolidated)", health.DataSource);
+    }
+
+    private sealed class CountingHttpHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
+    }
+
+    [Fact]
+    public async Task StockIntelligence_Persists12HourCacheAndCapsFetchesToTwiceDaily()
+    {
+        string tempCache = Path.Combine(Path.GetTempPath(), $"bharatstock_intel_cache_{Guid.NewGuid():N}");
+        try
+        {
+            var handler = new CountingHttpHandler();
+            using var client = new HttpClient(handler);
+            var svc1 = StockIntelligenceService.WithHttpClient(client, NullLogger<StockIntelligenceService>.Instance, appSettings: null, cacheDir: tempCache);
+
+            await svc1.GetStockIntelligenceAsync("RELIANCE.NS", "Reliance Industries");
+            int countAfterFirst = handler.RequestCount;
+            Assert.True(countAfterFirst > 0);
+
+            // Second call (even with forceRefresh: true) within 12h must reuse disk/memory cache => ZERO new external requests!
+            await svc1.GetStockIntelligenceAsync("RELIANCE.NS", "Reliance Industries", forceRefresh: true);
+            Assert.Equal(countAfterFirst, handler.RequestCount);
+
+            // Fresh service instance (simulating app restart) must load from disk cache => ZERO new external requests!
+            var svc2 = StockIntelligenceService.WithHttpClient(client, NullLogger<StockIntelligenceService>.Instance, appSettings: null, cacheDir: tempCache);
+            await svc2.GetStockIntelligenceAsync("RELIANCE.NS", "Reliance Industries", forceRefresh: true);
+            Assert.Equal(countAfterFirst, handler.RequestCount);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCache)) Directory.Delete(tempCache, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StockIntelligence_ParsesGeminiHolisticEntryVerdictAcrossAllFourTiers()
+    {
+        string json = """
+        {
+          "overallRating": "Good",
+          "swingEntryRating": "Cautious",
+          "positionalEntryRating": "Excellent",
+          "preferredStyle": "Positional",
+          "confidenceScore": 82,
+          "summary": "Strong Stage-2 trend backed by +24% profit growth and promoter buying, though slightly extended short-term for swing.",
+          "bullishPoints": ["24% YoY profit growth with 22% ROCE", "Fresh promoter buying news"],
+          "riskFactors": ["Near 20D resistance; avoid chasing gap-ups"]
+        }
+        """;
+
+        var verdict = StockIntelligenceService.TryParseGeminiStockVerdict(json, "RELIANCE.NS", "strong_bullish", "gemini-2.5-flash");
+        Assert.NotNull(verdict);
+        Assert.True(verdict!.AnalyzedByGemini);
+        Assert.Equal("Good", verdict.OverallRating);
+        Assert.Equal("Cautious", verdict.SwingEntryRating);
+        Assert.Equal("Excellent", verdict.PositionalEntryRating);
+        Assert.Equal("Positional", verdict.PreferredStyle);
+        Assert.Equal(82, verdict.ConfidenceScore);
+        Assert.Equal(2, verdict.BullishPoints.Count);
+        Assert.Single(verdict.RiskFactors);
+
+        string badJson = """{"overallRating":"Bad","swingEntryRating":"Bad","positionalEntryRating":"Bad","preferredStyle":"Avoid","confidenceScore":78,"summary":"Weak earnings and bearish breakdown."}""";
+        var badVerdict = StockIntelligenceService.TryParseGeminiStockVerdict(badJson, "WEAK.NS", "bearish", "gemini-2.5-flash");
+        Assert.NotNull(badVerdict);
+        Assert.Equal("Bad", badVerdict!.OverallRating);
+        Assert.Equal("Avoid", badVerdict.PreferredStyle);
+    }
+
+    private sealed class FakeGeminiAppSettings : IAppSettingsService
+    {
+        public string? GetGeminiApiKey() => "test-gemini-api-key-placeholder";
+        public string GetGeminiModel() => "gemini-3-flash-preview";
+        public bool HasGeminiApiKey() => true;
+        public string GetGeminiKeySource() => "Test";
+        public Task SaveGeminiSettingsAsync(string? apiKey, string? model = null, CancellationToken ct = default) => Task.CompletedTask;
+    }
+
+    private sealed class TrackingHttpHandler : HttpMessageHandler
+    {
+        public int GeminiCallCount { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri?.Host.Contains("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                GeminiCallCount++;
+            }
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"news":[{"title":"Reliance Industries wins mega order","publisher":"Mint","link":"https://example.com/r","providerPublishTime":1795900000}]}""")
+            });
+        }
+    }
+
+    [Fact]
+    public async Task StockIntelligence_DoesNotCallGeminiAutomaticallyByDefault()
+    {
+        string tempCache = Path.Combine(Path.GetTempPath(), $"bharatstock_noautogem_{Guid.NewGuid():N}");
+        try
+        {
+            var handler = new TrackingHttpHandler();
+            using var client = new HttpClient(handler);
+            var svc = StockIntelligenceService.WithHttpClient(
+                client,
+                NullLogger<StockIntelligenceService>.Instance,
+                appSettings: new FakeGeminiAppSettings(),
+                cacheDir: tempCache);
+
+            var report = await svc.GetStockIntelligenceAsync("RELIANCE.NS", "Reliance Industries");
+            Assert.Equal(0, handler.GeminiCallCount);
+            Assert.False(report.NewsSentiment.AnalyzedByAi);
+
+            var onDemand = svc.BuildOnDemandGeminiVerdict("RELIANCE.NS", "strong_bullish");
+            Assert.Equal("On Demand", onDemand.OverallRating);
+            Assert.False(onDemand.AnalyzedByGemini);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCache)) Directory.Delete(tempCache, recursive: true);
+        }
+    }
 }
