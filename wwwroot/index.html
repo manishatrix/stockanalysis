@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
-  <link rel="stylesheet" href="/css/dashboard.css?v=20261129b">
+  <link rel="stylesheet" href="/css/dashboard.css?v=20261130">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -77,6 +77,67 @@
         <button type="button" class="portfolio-action-button remove" onclick="clearGeminiKey()">Remove Key</button>
         <button type="button" class="btn-table-action" onclick="closeGeminiSettingsModal()">Close</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Edit / Lock Portfolio Trade Plan Modal (persisted in data/users/<name>.json) -->
+  <div id="edit-position-overlay" class="user-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="edit-pos-title" hidden>
+    <div class="user-welcome-card" style="width:min(620px, 100%);">
+      <div class="welcome-brand">
+        <div class="brand-logo" style="width:42px; height:42px; font-size:1.25rem;">🔒</div>
+        <div>
+          <h1 id="edit-pos-title">Locked Trade Plan &amp; Exit Rules</h1>
+          <p id="edit-pos-subtitle">Freeze your entry Stop-Loss, Target 1, and Target 2 so tomorrow's price never shifts your goalposts. Active Trailing Stop ratchets up only.</p>
+        </div>
+      </div>
+
+      <form class="edit-pos-form" id="edit-position-form" onsubmit="saveEditedPortfolioPosition(event)">
+        <input type="hidden" id="ep-id">
+        <div class="edit-pos-grid">
+          <label>Buy Price (₹)
+            <input type="number" id="ep-buy" min="0.01" step="0.01" required>
+          </label>
+          <label>Quantity (shares)
+            <input type="number" id="ep-qty" min="0.0001" step="any" required>
+          </label>
+          <label>Trading Style
+            <select id="ep-style">
+              <option value="swing">⚡ Swing (15D Time-Stop)</option>
+              <option value="positional">🎯 Positional (45D Time-Stop)</option>
+            </select>
+          </label>
+          <label>Opened Date
+            <input type="date" id="ep-opened">
+          </label>
+          <label>Max Hold Days (Time-Stop)
+            <input type="number" id="ep-max-days" min="3" max="365" step="1" value="15">
+          </label>
+          <label>Initial Stop-Loss (₹ · Frozen 1R)
+            <input type="number" id="ep-init-sl" min="0.01" step="0.05" required>
+          </label>
+          <label>Active Trailing SL (₹ · Moves ↑ Only)
+            <input type="number" id="ep-trail-sl" min="0.01" step="0.05" required>
+          </label>
+          <label>Frozen Target 1 (₹ · Book 50%)
+            <input type="number" id="ep-t1" min="0.01" step="0.05" required>
+          </label>
+          <label>Frozen Target 2 (₹ · Runner)
+            <input type="number" id="ep-t2" min="0.01" step="0.05">
+          </label>
+        </div>
+        <label style="display:flex; flex-direction:column; gap:0.3rem; font-size:0.72rem; font-weight:700; color:var(--text-muted); margin-top:0.5rem;">
+          Trade Thesis / Notes
+          <input type="text" id="ep-notes" placeholder="e.g. Stage-2 breakout pullback on high volume">
+        </label>
+
+        <div class="startup-evo-actions" style="margin-top:0.75rem;">
+          <button type="button" class="btn-table-action" onclick="fillEditPositionFromLiveModel()">⚡ Fill from Live Model</button>
+          <div style="display:flex; gap:0.5rem;">
+            <button type="button" class="btn-table-action" onclick="closeEditPositionModal()">Cancel</button>
+            <button type="submit" class="btn-search">🔒 Save Locked Plan</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -966,7 +1027,7 @@
 
     <div id="portfolio-sector-exposure" class="sector-exposure-bar"></div>
 
-    <form class="portfolio-form" id="portfolio-form" onsubmit="addPortfolioPosition(event)">
+    <form class="portfolio-form portfolio-form-quant" id="portfolio-form" onsubmit="addPortfolioPosition(event)">
       <label>
         Stock name or NSE ticker
         <input id="portfolio-symbol" type="text" list="portfolio-symbol-options" placeholder="e.g. RELIANCE or Reliance Industries" autocomplete="off" required>
@@ -977,31 +1038,48 @@
         <input id="portfolio-buy-price" type="number" min="0.01" step="0.01" placeholder="e.g. 1250.00" required>
       </label>
       <label>
-        Quantity (shares)
+        Quantity
         <input id="portfolio-quantity" type="number" min="0.0001" step="any" value="1" required>
       </label>
-      <button class="btn-search" id="portfolio-add" type="submit">Add position</button>
+      <label>
+        Style
+        <select id="portfolio-style">
+          <option value="swing" selected>⚡ Swing (15D)</option>
+          <option value="positional">🎯 Positional (45D)</option>
+        </select>
+      </label>
+      <label>
+        Initial SL (₹)
+        <input id="portfolio-init-sl" type="number" min="0.01" step="0.05" placeholder="Auto from model">
+      </label>
+      <label>
+        Target 1 (₹)
+        <input id="portfolio-t1" type="number" min="0.01" step="0.05" placeholder="Auto from model">
+      </label>
+      <label>
+        Target 2 (₹)
+        <input id="portfolio-t2" type="number" min="0.01" step="0.05" placeholder="Auto from model">
+      </label>
+      <button class="btn-search" id="portfolio-add" type="submit">🔒 Add &amp; Lock</button>
     </form>
 
-    <p class="portfolio-notice" id="portfolio-notice" role="status">Positions &amp; risk settings are saved in browser local storage.</p>
+    <p class="portfolio-notice" id="portfolio-notice" role="status">Positions &amp; locked trade plans are persisted on this server under your profile.</p>
     <div class="portfolio-guidance">
-      <strong>Break-even &amp; Freshness Guide:</strong> Nominal break-even excludes taxes, brokerage, and slippage. Quotes display explicit freshness (`Live`, `Delayed`, `EndOfDay`, or `Fallback`) and never mislabel cached quotes as live.
+      <strong>Institutional Position Lifecycle (No Shifting Goalposts):</strong> Entry <b>Stop-Loss (1R)</b>, <b>Target 1</b>, and <b>Target 2</b> are frozen in your profile when added. Your <b>Active Stop-Loss is ratchet-only (moves UP only, never down)</b>—booking 50% at T1 automatically locks your stop to Break-Even. Today's live model signal is displayed separately as a <b>Thesis Health</b> check.
     </div>
 
     <div class="table-responsive portfolio-table-wrap">
       <table class="stock-table portfolio-table">
         <thead>
           <tr>
-            <th>Stock &amp; Sector</th>
-            <th>Quantity</th>
-            <th>Buy price</th>
-            <th>Current price</th>
-            <th>Unrealized P&amp;L</th>
-            <th>Break-even exit</th>
-            <th>Model stop-loss</th>
-            <th>Target 1 / 2</th>
-            <th>Signal / Freshness</th>
-            <th>Action</th>
+            <th>Stock &amp; Plan</th>
+            <th>Qty &amp; Entry</th>
+            <th>Current &amp; High</th>
+            <th>Unrealized P&amp;L · R</th>
+            <th>Active SL (Ratchet ↑)</th>
+            <th>Locked Targets (T1 / T2)</th>
+            <th>Exit Lifecycle &amp; Live Thesis</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody id="portfolio-tbody"></tbody>
@@ -1342,9 +1420,9 @@
     </div>
   </section>
 
-  <script src="/js/dashboard.js?v=20261129b"></script>
-  <script src="/js/trading-workbench.js?v=20261129b"></script>
-  <script src="/js/evolution-lab.js?v=20261129b"></script>
-  <script src="/js/top-picks.js?v=20261129b"></script>
+  <script src="/js/dashboard.js?v=20261130"></script>
+  <script src="/js/trading-workbench.js?v=20261130"></script>
+  <script src="/js/evolution-lab.js?v=20261130"></script>
+  <script src="/js/top-picks.js?v=20261130"></script>
 </body>
 </html>

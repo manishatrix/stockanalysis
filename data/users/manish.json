@@ -2,7 +2,7 @@
   "UserId": "manish",
   "DisplayName": "Manish",
   "CreatedAtUtc": "2026-11-28T16:59:17.2157322Z",
-  "LastUpdatedUtc": "2026-11-28T17:05:26.4980851Z",
+  "LastUpdatedUtc": "2026-11-30T12:16:54.2001684Z",
   "PortfolioPositions": [
     {
       "Id": "1795885491510-q6r8rq",
@@ -10,7 +10,19 @@
       "Name": "Bosch Limited",
       "Sector": "Automobile and Auto Components",
       "BuyPrice": 49170,
-      "Quantity": 1
+      "Quantity": 1,
+      "Style": "swing",
+      "OpenedAt": "2026-11-30",
+      "MaxHoldDays": 15,
+      "InitialStopLoss": 46524.8,
+      "TrailingStopLoss": 46524.8,
+      "Target1": 53959.95,
+      "Target2": 57069.19,
+      "HighestPriceSeen": 53600,
+      "Target1Booked": false,
+      "RealizedPartialPnl": 0,
+      "PlanLocked": true,
+      "Notes": ""
     },
     {
       "Id": "1795885492157-46uvi6",
@@ -18,7 +30,19 @@
       "Name": "FSN E-Commerce Ventures Limited",
       "Sector": "Consumer Services",
       "BuyPrice": 350.65,
-      "Quantity": 1
+      "Quantity": 1,
+      "Style": "swing",
+      "OpenedAt": "2026-11-30",
+      "MaxHoldDays": 15,
+      "InitialStopLoss": 339.31,
+      "TrailingStopLoss": 339.31,
+      "Target1": 401.57,
+      "Target2": 427.61,
+      "HighestPriceSeen": 361.95,
+      "Target1Booked": false,
+      "RealizedPartialPnl": 0,
+      "PlanLocked": true,
+      "Notes": ""
     },
     {
       "Id": "1795885509911-1o9x1h",
@@ -26,7 +50,19 @@
       "Name": "Eternal Limited",
       "Sector": "Consumer Services",
       "BuyPrice": 363,
-      "Quantity": 1
+      "Quantity": 1,
+      "Style": "swing",
+      "OpenedAt": "2026-11-30",
+      "MaxHoldDays": 15,
+      "InitialStopLoss": 332.52,
+      "TrailingStopLoss": 332.52,
+      "Target1": 409.14,
+      "Target2": 441.17,
+      "HighestPriceSeen": 381.8,
+      "Target1Booked": false,
+      "RealizedPartialPnl": 0,
+      "PlanLocked": true,
+      "Notes": ""
     },
     {
       "Id": "1795885521487-ywu7vd",
@@ -34,7 +70,19 @@
       "Name": "Dr. Lal PathLabs Limited",
       "Sector": "Healthcare",
       "BuyPrice": 1983.3,
-      "Quantity": 1
+      "Quantity": 1,
+      "Style": "swing",
+      "OpenedAt": "2026-11-30",
+      "MaxHoldDays": 15,
+      "InitialStopLoss": 1837.08,
+      "TrailingStopLoss": 1837.08,
+      "Target1": 2302.16,
+      "Target2": 2496.65,
+      "HighestPriceSeen": 2045,
+      "Target1Booked": false,
+      "RealizedPartialPnl": 0,
+      "PlanLocked": true,
+      "Notes": ""
     }
   ],
   "RiskSettings": {

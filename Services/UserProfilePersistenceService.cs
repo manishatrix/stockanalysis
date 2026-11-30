@@ -102,6 +102,7 @@ public class UserProfilePersistenceService : IUserProfilePersistenceService
                     existing.UserId = userId;
                     if (string.IsNullOrWhiteSpace(existing.DisplayName)) existing.DisplayName = cleanName;
                     existing.PortfolioPositions ??= new();
+                    NormalizePortfolioPositions(existing.PortfolioPositions);
                     existing.RiskSettings ??= new();
                     existing.PaperTrades ??= new();
                     existing.JournalEntries ??= new();
@@ -137,7 +138,13 @@ public class UserProfilePersistenceService : IUserProfilePersistenceService
             string path = GetUserFilePath(norm);
             if (!File.Exists(path)) return null;
             var json = await ReadFileSharedAsync(path, ct);
-            return JsonSerializer.Deserialize<UserProfileData>(json, JsonOpts);
+            var loaded = JsonSerializer.Deserialize<UserProfileData>(json, JsonOpts);
+            if (loaded != null)
+            {
+                loaded.PortfolioPositions ??= new();
+                NormalizePortfolioPositions(loaded.PortfolioPositions);
+            }
+            return loaded;
         }
         finally
         {
@@ -186,6 +193,7 @@ public class UserProfilePersistenceService : IUserProfilePersistenceService
             data.CreatedAtUtc = createdAt;
             data.LastUpdatedUtc = DateTime.UtcNow;
             data.PortfolioPositions ??= new();
+            NormalizePortfolioPositions(data.PortfolioPositions);
             data.RiskSettings ??= new();
             data.PaperTrades ??= new();
             data.JournalEntries ??= new();
@@ -197,6 +205,42 @@ public class UserProfilePersistenceService : IUserProfilePersistenceService
         finally
         {
             _ioLock.Release();
+        }
+    }
+
+    public static void NormalizePortfolioPositions(List<UserPortfolioPosition> positions)
+    {
+        foreach (var p in positions)
+        {
+            p.Style = string.Equals(p.Style, "positional", StringComparison.OrdinalIgnoreCase)
+                ? "positional"
+                : "swing";
+
+            if (p.MaxHoldDays <= 0)
+            {
+                p.MaxHoldDays = p.Style == "positional" ? 45 : 15;
+            }
+
+            if (p.InitialStopLoss < 0) p.InitialStopLoss = 0;
+            if (p.TrailingStopLoss < 0) p.TrailingStopLoss = 0;
+            if (p.Target1 < 0) p.Target1 = 0;
+            if (p.Target2 < 0) p.Target2 = 0;
+
+            // Ratchet invariant: active trailing stop can NEVER be lower than the frozen initial stop-loss
+            if (p.InitialStopLoss > 0 && p.TrailingStopLoss < p.InitialStopLoss)
+            {
+                p.TrailingStopLoss = p.InitialStopLoss;
+            }
+
+            if (p.BuyPrice > 0 && p.HighestPriceSeen < p.BuyPrice)
+            {
+                p.HighestPriceSeen = p.BuyPrice;
+            }
+
+            if (!p.PlanLocked && p.InitialStopLoss > 0 && p.Target1 > 0)
+            {
+                p.PlanLocked = true;
+            }
         }
     }
 

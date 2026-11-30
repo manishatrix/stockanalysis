@@ -49,7 +49,8 @@ function syncBodyModalLock() {
   const welcomeOpen = !document.getElementById('user-welcome-overlay')?.hidden;
   const evoOpen = !document.getElementById('startup-evolution-overlay')?.hidden;
   const geminiOpen = !document.getElementById('gemini-settings-overlay')?.hidden;
-  document.body.classList.toggle('modal-open', welcomeOpen || evoOpen || geminiOpen);
+  const editPosOpen = !document.getElementById('edit-position-overlay')?.hidden;
+  document.body.classList.toggle('modal-open', welcomeOpen || evoOpen || geminiOpen || editPosOpen);
 }
 
 function resizeCandlestickChart() {
@@ -213,17 +214,51 @@ async function migrateLegacyLocalStorageIfProfileEmpty(profile) {
   }
 }
 
+function normalizePortfolioPositionRecord(p) {
+  const buyPrice = Number(p.buyPrice || 0);
+  const style = String(p.style || 'swing').toLowerCase() === 'positional' ? 'positional' : 'swing';
+  const initSl = Math.max(0, Number(p.initialStopLoss || 0));
+  const rawTrail = Math.max(0, Number(p.trailingStopLoss || 0));
+  const trailSl = initSl > 0 ? Math.max(initSl, rawTrail) : rawTrail;
+  const t1 = Math.max(0, Number(p.target1 || 0));
+  const t2 = Math.max(0, Number(p.target2 || 0));
+  const high = Math.max(buyPrice, Number(p.highestPriceSeen || 0));
+  const maxHoldDays = Number(p.maxHoldDays || 0) > 0 ? Math.round(Number(p.maxHoldDays)) : (style === 'positional' ? 45 : 15);
+  return {
+    id: String(p.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+    symbol: String(p.symbol || ''),
+    name: String(p.name || p.symbol || ''),
+    sector: String(p.sector || 'Indian Equity'),
+    buyPrice,
+    quantity: Number(p.quantity || 0),
+    style,
+    openedAt: String(p.openedAt || ''),
+    maxHoldDays,
+    initialStopLoss: initSl,
+    trailingStopLoss: trailSl,
+    target1: t1,
+    target2: t2,
+    highestPriceSeen: high,
+    target1Booked: Boolean(p.target1Booked),
+    realizedPartialPnl: Number(p.realizedPartialPnl || 0),
+    planLocked: Boolean(p.planLocked || (initSl > 0 && t1 > 0)),
+    notes: String(p.notes || '')
+  };
+}
+
 function applyUserProfileToDashboard(profile) {
   activeUserProfile = profile;
   portfolioQuotes.clear();
   portfolioErrors.clear();
 
   portfolioPositions = Array.isArray(profile.portfolioPositions)
-    ? profile.portfolioPositions.filter(p =>
-        p && typeof p.id === 'string' && typeof p.symbol === 'string' &&
-        Number.isFinite(Number(p.buyPrice)) && Number(p.buyPrice) > 0 &&
-        Number.isFinite(Number(p.quantity)) && Number(p.quantity) > 0
-      )
+    ? profile.portfolioPositions
+        .filter(p =>
+          p && typeof p.id === 'string' && typeof p.symbol === 'string' &&
+          Number.isFinite(Number(p.buyPrice)) && Number(p.buyPrice) > 0 &&
+          Number.isFinite(Number(p.quantity)) && Number(p.quantity) > 0
+        )
+        .map(normalizePortfolioPositionRecord)
     : [];
 
   if (typeof applyWorkbenchProfileData === 'function') {
@@ -270,14 +305,29 @@ function persistActiveUserProfileToServer() {
   const payload = {
     userId: activeUserProfile.userId,
     displayName: activeUserProfile.displayName,
-    portfolioPositions: (portfolioPositions || []).map(p => ({
-      id: String(p.id || ''),
-      symbol: String(p.symbol || ''),
-      name: String(p.name || p.symbol || ''),
-      sector: String(p.sector || 'Indian Equity'),
-      buyPrice: Number(p.buyPrice || 0),
-      quantity: Number(p.quantity || 0)
-    })),
+    portfolioPositions: (portfolioPositions || []).map(p => {
+      const n = normalizePortfolioPositionRecord(p);
+      return {
+        id: n.id,
+        symbol: n.symbol,
+        name: n.name,
+        sector: n.sector,
+        buyPrice: n.buyPrice,
+        quantity: n.quantity,
+        style: n.style,
+        openedAt: n.openedAt,
+        maxHoldDays: n.maxHoldDays,
+        initialStopLoss: n.initialStopLoss,
+        trailingStopLoss: n.trailingStopLoss,
+        target1: n.target1,
+        target2: n.target2,
+        highestPriceSeen: n.highestPriceSeen,
+        target1Booked: n.target1Booked,
+        realizedPartialPnl: n.realizedPartialPnl,
+        planLocked: n.planLocked,
+        notes: n.notes
+      };
+    }),
     riskSettings: {
       capital: Number(riskCfg.capital || 500000),
       riskPerTradePercent: Number(riskCfg.riskPerTradePercent || 1.0),
@@ -581,11 +631,116 @@ function searchPortfolioSymbols(event) {
   }, 250);
 }
 
+function getTodayIsoDate() {
+  return new Date().toISOString().split('T')[0];
+}
+
+function getDaysHeld(openedAt) {
+  if (!openedAt) return null;
+  const start = new Date(`${openedAt}T00:00:00`);
+  if (Number.isNaN(start.getTime())) return null;
+  const diffMs = Date.now() - start.getTime();
+  return Math.max(0, Math.floor(diffMs / 86400000));
+}
+
+function roundPrice2(val) {
+  return Math.round(Number(val || 0) * 100) / 100;
+}
+
+function deriveLockedPlanFromAnalysis(buyPrice, style, analysis, customSl = 0, customT1 = 0, customT2 = 0) {
+  const cleanStyle = String(style || 'swing').toLowerCase() === 'positional' ? 'positional' : 'swing';
+  const sig = analysis ? (cleanStyle === 'positional' ? analysis.positionalSignal : analysis.swingSignal) : null;
+  const atr = Number(analysis?.indicators?.atr14 || 0);
+
+  let initSl = Number(customSl || 0);
+  if (!(initSl > 0)) {
+    const modelSl = Number(sig?.stopLoss || 0);
+    if (modelSl > 0 && modelSl < buyPrice * 0.995) {
+      initSl = modelSl;
+    } else if (atr > 0 && buyPrice - atr * (cleanStyle === 'positional' ? 2.2 : 1.5) > 0) {
+      initSl = buyPrice - atr * (cleanStyle === 'positional' ? 2.2 : 1.5);
+    } else {
+      initSl = buyPrice * (cleanStyle === 'positional' ? 0.91 : 0.95);
+    }
+  }
+  initSl = roundPrice2(initSl);
+
+  const oneR = Math.max(buyPrice * 0.02, buyPrice - initSl);
+
+  let t1 = Number(customT1 || 0);
+  if (!(t1 > 0)) {
+    const modelT1 = Number(sig?.target1 || 0);
+    t1 = (modelT1 > buyPrice * 1.005) ? modelT1 : (buyPrice + oneR * (cleanStyle === 'positional' ? 2.0 : 1.7));
+  }
+  t1 = roundPrice2(t1);
+
+  let t2 = Number(customT2 || 0);
+  if (!(t2 > 0)) {
+    const modelT2 = Number(sig?.target2 || 0);
+    t2 = (modelT2 > t1 * 1.005) ? modelT2 : (buyPrice + oneR * (cleanStyle === 'positional' ? 3.5 : 2.8));
+  }
+  t2 = roundPrice2(t2);
+
+  return {
+    style: cleanStyle,
+    maxHoldDays: cleanStyle === 'positional' ? 45 : 15,
+    initialStopLoss: initSl,
+    trailingStopLoss: initSl,
+    target1: t1,
+    target2: t2,
+    planLocked: initSl > 0 && t1 > 0
+  };
+}
+
+function computeSuggestedTrailingStop(position, analysis) {
+  if (!position || !position.planLocked || !analysis) return null;
+  const currentPrice = Number(analysis.currentPrice || 0);
+  if (!(currentPrice > 0)) return null;
+
+  const buyPrice = Number(position.buyPrice || 0);
+  const activeStop = Math.max(Number(position.initialStopLoss || 0), Number(position.trailingStopLoss || 0));
+  const highest = Math.max(buyPrice, Number(position.highestPriceSeen || 0), currentPrice, Number(analysis.dayHigh || 0));
+  const maxSafeStop = roundPrice2(currentPrice * 0.992);
+  if (!(maxSafeStop > activeStop + 0.05)) return null;
+
+  const candidates = [];
+
+  // 1. Break-Even Lock once T1 is reached or booked
+  if ((position.target1Booked || (position.target1 > 0 && highest >= position.target1)) && buyPrice > activeStop + 0.05 && buyPrice <= maxSafeStop) {
+    candidates.push({ price: roundPrice2(buyPrice), reason: 'Break-Even Lock (T1 Reached)' });
+  }
+
+  // 2. Chandelier / ATR Ratchet Trail once in profit
+  const atr = Number(analysis.indicators?.atr14 || 0);
+  if (atr > 0 && currentPrice > buyPrice * 1.01) {
+    const mult = position.style === 'positional' ? 2.2 : 1.6;
+    const chandelier = roundPrice2(highest - atr * mult);
+    if (chandelier > activeStop + 0.05 && chandelier <= maxSafeStop) {
+      candidates.push({ price: chandelier, reason: `Chandelier ATR Trail (${mult}x ATR from ₹${highest.toFixed(1)})` });
+    }
+  }
+
+  // 3. Live Model Structural Stop (ONLY if strictly higher than current active SL!)
+  const liveSig = position.style === 'positional' ? analysis.positionalSignal : analysis.swingSignal;
+  const liveModelSl = roundPrice2(Number(liveSig?.stopLoss || 0));
+  if (liveModelSl > activeStop + 0.05 && liveModelSl <= maxSafeStop) {
+    candidates.push({ price: liveModelSl, reason: 'Live Structural Support Trail' });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.price - a.price);
+  return candidates[0];
+}
+
 async function addPortfolioPosition(event) {
   event.preventDefault();
   const symbolInput = document.getElementById('portfolio-symbol');
   const buyPrice = Number(document.getElementById('portfolio-buy-price').value);
   const quantity = Number(document.getElementById('portfolio-quantity').value);
+  const style = document.getElementById('portfolio-style')?.value || currentTradingMode || 'swing';
+  const customSl = Number(document.getElementById('portfolio-init-sl')?.value || 0);
+  const customT1 = Number(document.getElementById('portfolio-t1')?.value || 0);
+  const customT2 = Number(document.getElementById('portfolio-t2')?.value || 0);
   const query = symbolInput.value.trim();
   const addButton = document.getElementById('portfolio-add');
   const notice = document.getElementById('portfolio-notice');
@@ -596,7 +751,7 @@ async function addPortfolioPosition(event) {
   }
 
   addButton.disabled = true;
-  notice.textContent = 'Checking the stock name...';
+  notice.textContent = 'Validating ticker & freezing entry trade plan...';
   try {
     const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
     if (!response.ok) throw new Error(`Stock search failed (${response.status}).`);
@@ -613,25 +768,61 @@ async function addPortfolioPosition(event) {
     }
 
     const symbol = match ? (match.symbol || match.Symbol) : (query.includes('.') ? query.toUpperCase() : `${query.toUpperCase()}.NS`);
-    const name = match ? (match.name || match.Name || symbol) : symbol;
-    const sector = match ? (match.sector || match.Sector || 'Indian Equity') : 'Indian Equity';
-    portfolioPositions.push({
+    let name = match ? (match.name || match.Name || symbol) : symbol;
+    let sector = match ? (match.sector || match.Sector || 'Indian Equity') : 'Indian Equity';
+
+    // Fetch live model analysis once at entry so we can freeze Initial SL, Target 1, and Target 2
+    let entryAnalysis = null;
+    try {
+      const aRes = await fetch(`/api/stocks/${encodeURIComponent(symbol)}?range=3mo&regime=${currentMarketRegime}`);
+      if (aRes.ok) {
+        entryAnalysis = await aRes.json();
+        if (entryAnalysis.companyName) name = entryAnalysis.companyName;
+        if (entryAnalysis.sector) sector = entryAnalysis.sector;
+      }
+    } catch (e) {
+      console.debug('Could not prefetch model levels for new position:', e);
+    }
+
+    const plan = deriveLockedPlanFromAnalysis(buyPrice, style, entryAnalysis, customSl, customT1, customT2);
+    const added = normalizePortfolioPositionRecord({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       symbol,
       name,
       sector,
-      buyPrice,
-      quantity
+      buyPrice: roundPrice2(buyPrice),
+      quantity,
+      style: plan.style,
+      openedAt: getTodayIsoDate(),
+      maxHoldDays: plan.maxHoldDays,
+      initialStopLoss: plan.initialStopLoss,
+      trailingStopLoss: plan.trailingStopLoss,
+      target1: plan.target1,
+      target2: plan.target2,
+      highestPriceSeen: Math.max(buyPrice, Number(entryAnalysis?.currentPrice || 0)),
+      target1Booked: false,
+      realizedPartialPnl: 0,
+      planLocked: true,
+      notes: ''
     });
-    const added = portfolioPositions[portfolioPositions.length - 1];
-    portfolioQuotes.delete(added.id);
+
+    portfolioPositions.push(added);
+    if (entryAnalysis) {
+      portfolioQuotes.set(added.id, entryAnalysis);
+    } else {
+      portfolioQuotes.delete(added.id);
+    }
     portfolioErrors.delete(added.id);
     savePortfolioPositions();
     document.getElementById('portfolio-form').reset();
     document.getElementById('portfolio-quantity').value = '1';
+    const styleEl = document.getElementById('portfolio-style');
+    if (styleEl) styleEl.value = currentTradingMode || 'swing';
     renderPortfolio();
-    notice.textContent = 'Position added. Refreshing its current price and trade plan...';
-    await refreshPortfolio();
+    notice.textContent = `🔒 Locked ${added.symbol} (${added.style.toUpperCase()}): Entry ₹${added.buyPrice.toFixed(2)} · SL ₹${added.initialStopLoss.toFixed(2)} · T1 ₹${added.target1.toFixed(2)} · T2 ₹${added.target2.toFixed(2)}.`;
+    if (!entryAnalysis) {
+      await refreshPortfolio();
+    }
   } catch (error) {
     console.error('Could not add portfolio position:', error);
     notice.textContent = `Could not add position: ${error.message}`;
@@ -753,11 +944,11 @@ async function quickAddPortfolioPosition({ symbol, price = 0, name = '', sector 
       }
     }
 
-    if (!(resolvedPrice > 0)) {
+    if (!(resolvedPrice > 0) || !resolvedAnalysis) {
       const stockRes = await fetch(`/api/stocks/${encodeURIComponent(resolvedSymbol)}?range=3mo&regime=${currentMarketRegime}`);
       if (!stockRes.ok) throw new Error(`Failed to fetch current price for ${resolvedSymbol}`);
       const fetched = await stockRes.json();
-      resolvedPrice = Number(fetched.currentPrice || 0);
+      if (!(resolvedPrice > 0)) resolvedPrice = Number(fetched.currentPrice || 0);
       resolvedAnalysis = fetched;
       resolvedSymbol = fetched.symbol || resolvedSymbol;
       if (!resolvedName) resolvedName = fetched.companyName || fetched.displayName || '';
@@ -768,14 +959,28 @@ async function quickAddPortfolioPosition({ symbol, price = 0, name = '', sector 
       throw new Error(`Current price unavailable for ${resolvedSymbol}`);
     }
 
-    const addedPosition = {
+    const entryBuy = roundPrice2(resolvedPrice);
+    const plan = deriveLockedPlanFromAnalysis(entryBuy, currentTradingMode || 'swing', resolvedAnalysis);
+    const addedPosition = normalizePortfolioPositionRecord({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       symbol: resolvedSymbol,
       name: resolvedName || resolvedSymbol,
       sector: resolvedSector || 'Indian Equity',
-      buyPrice: Math.round(resolvedPrice * 100) / 100,
-      quantity: 1
-    };
+      buyPrice: entryBuy,
+      quantity: 1,
+      style: plan.style,
+      openedAt: getTodayIsoDate(),
+      maxHoldDays: plan.maxHoldDays,
+      initialStopLoss: plan.initialStopLoss,
+      trailingStopLoss: plan.trailingStopLoss,
+      target1: plan.target1,
+      target2: plan.target2,
+      highestPriceSeen: Math.max(entryBuy, Number(resolvedAnalysis?.currentPrice || 0)),
+      target1Booked: false,
+      realizedPartialPnl: 0,
+      planLocked: true,
+      notes: ''
+    });
 
     portfolioPositions.push(addedPosition);
     if (resolvedAnalysis) {
@@ -788,26 +993,15 @@ async function quickAddPortfolioPosition({ symbol, price = 0, name = '', sector 
       updatePositionSizingForCurrentSignal();
     }
     if (notice) {
-      notice.textContent = `Added ${addedPosition.symbol} (1 share @ ₹${addedPosition.buyPrice.toFixed(2)}) to My Portfolio.`;
+      notice.textContent = `🔒 Added & locked ${addedPosition.symbol} (1 sh @ ₹${addedPosition.buyPrice.toFixed(2)} · SL ₹${addedPosition.initialStopLoss.toFixed(2)} · T1 ₹${addedPosition.target1.toFixed(2)} · T2 ₹${addedPosition.target2.toFixed(2)}).`;
     }
 
     if (buttonEl) {
-      buttonEl.textContent = '✓ Added (1)';
+      buttonEl.textContent = '✓ Locked (1)';
       setTimeout(() => {
         buttonEl.textContent = origText;
         buttonEl.disabled = false;
       }, 1500);
-    }
-
-    if (!resolvedAnalysis) {
-      fetch(`/api/stocks/${encodeURIComponent(resolvedSymbol)}?range=3mo&regime=${currentMarketRegime}&refreshFromSource=true`)
-        .then(r => (r.ok ? r.json() : null))
-        .then(fetched => {
-          if (!fetched) return;
-          portfolioQuotes.set(addedPosition.id, fetched);
-          renderPortfolio();
-        })
-        .catch(() => {});
     }
   } catch (error) {
     console.error('Quick add position error:', error);
@@ -843,9 +1037,17 @@ async function refreshPortfolio() {
         portfolioErrors.delete(position.id);
         const companyName = analysis.companyName || analysis.displayName;
         const sectorName = analysis.sector;
+        const livePrice = Number(analysis.currentPrice || 0);
+        const dayHigh = Number(analysis.dayHigh || livePrice);
         let changed = false;
         if (companyName && position.name !== companyName) { position.name = companyName; changed = true; }
         if (sectorName && position.sector !== sectorName) { position.sector = sectorName; changed = true; }
+        // Track highest price watermark since entry (never overwrites frozen SL / T1 / T2!)
+        const newHigh = Math.max(Number(position.highestPriceSeen || 0), Number(position.buyPrice || 0), livePrice, dayHigh);
+        if (newHigh > Number(position.highestPriceSeen || 0) + 0.01) {
+          position.highestPriceSeen = roundPrice2(newHigh);
+          changed = true;
+        }
         if (changed) savePortfolioPositions();
         if (typeof evaluateAlertsOnAnalysis === 'function') evaluateAlertsOnAnalysis(analysis);
       } catch (error) {
@@ -884,6 +1086,239 @@ function formatPortfolioCurrency(value) {
   return `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function lockPortfolioPlanFromModel(id) {
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const analysis = portfolioQuotes.get(pos.id);
+  const plan = deriveLockedPlanFromAnalysis(pos.buyPrice, pos.style || currentTradingMode || 'swing', analysis);
+  pos.style = plan.style;
+  pos.openedAt = pos.openedAt || getTodayIsoDate();
+  pos.maxHoldDays = plan.maxHoldDays;
+  pos.initialStopLoss = plan.initialStopLoss;
+  pos.trailingStopLoss = plan.trailingStopLoss;
+  pos.target1 = plan.target1;
+  pos.target2 = plan.target2;
+  pos.highestPriceSeen = Math.max(pos.buyPrice, Number(pos.highestPriceSeen || 0), Number(analysis?.currentPrice || 0));
+  pos.planLocked = true;
+  savePortfolioPositions();
+  renderPortfolio();
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `🔒 Locked trade plan for ${pos.symbol}: SL ₹${pos.initialStopLoss.toFixed(2)} · T1 ₹${pos.target1.toFixed(2)} · T2 ₹${pos.target2.toFixed(2)} (saved to profile).`;
+  }
+}
+
+function ratchetPortfolioTrailingStop(id, newStop, reason = '') {
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const targetStop = roundPrice2(newStop);
+  const currentActive = Math.max(Number(pos.initialStopLoss || 0), Number(pos.trailingStopLoss || 0));
+  if (!(targetStop > currentActive)) return; // Ratchet-only invariant: NEVER move SL down!
+  pos.trailingStopLoss = targetStop;
+  pos.planLocked = true;
+  savePortfolioPositions();
+  renderPortfolio();
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `↑ Ratcheted Active Stop-Loss for ${pos.symbol} from ₹${currentActive.toFixed(2)} → ₹${targetStop.toFixed(2)}${reason ? ` (${reason})` : ''}.`;
+  }
+}
+
+function bookPartialTarget1(id) {
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const analysis = portfolioQuotes.get(pos.id);
+  const exitPrice = roundPrice2(Number(analysis?.currentPrice || pos.target1 || pos.buyPrice));
+  const totalQty = Number(pos.quantity || 0);
+  if (!(totalQty > 0)) return;
+
+  // Book 50% (integer floor when qty >= 2, else 0.5 of fractional/single share)
+  const bookQty = totalQty >= 2 ? Math.floor(totalQty / 2) : roundPrice2(totalQty / 2);
+  const remainQty = roundPrice2(totalQty - bookQty);
+  const realized = roundPrice2((exitPrice - pos.buyPrice) * bookQty);
+  const oneR = pos.initialStopLoss > 0 && pos.buyPrice > pos.initialStopLoss ? (pos.buyPrice - pos.initialStopLoss) : 0;
+  const rMult = oneR > 0 ? roundPrice2((exitPrice - pos.buyPrice) / oneR) : 0;
+
+  if (typeof journalEntries !== 'undefined' && Array.isArray(journalEntries)) {
+    journalEntries.unshift({
+      id: `jr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      closedDate: getTodayIsoDate(),
+      symbol: pos.symbol,
+      style: pos.style || 'swing',
+      quantity: bookQty,
+      entryPrice: pos.buyPrice,
+      exitPrice,
+      netPnl: realized,
+      rMultiple: rMult,
+      notes: `Partial T1 Scale-Out (50% @ ₹${exitPrice.toFixed(2)}, SL locked to Break-Even ₹${pos.buyPrice.toFixed(2)})`
+    });
+    if (typeof renderPaperAndJournal === 'function') renderPaperAndJournal();
+  }
+
+  pos.quantity = Math.max(0.0001, remainQty);
+  pos.target1Booked = true;
+  pos.realizedPartialPnl = roundPrice2(Number(pos.realizedPartialPnl || 0) + realized);
+  // Pro rule: automatically ratchet Active SL to Break-Even (Entry Price) on T1 booking!
+  if (pos.buyPrice > Math.max(Number(pos.initialStopLoss || 0), Number(pos.trailingStopLoss || 0))) {
+    pos.trailingStopLoss = roundPrice2(pos.buyPrice);
+  }
+
+  savePortfolioPositions();
+  renderPortfolio();
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `🎯 Booked ${bookQty} sh of ${pos.symbol} @ ₹${exitPrice.toFixed(2)} (P&L ${realized >= 0 ? '+' : ''}₹${realized.toFixed(2)}, logged to Trade Journal). Active SL locked at Break-Even ₹${pos.trailingStopLoss.toFixed(2)} for remaining ${pos.quantity} sh.`;
+  }
+}
+
+function closePortfolioPositionToJournal(id) {
+  const idx = portfolioPositions.findIndex(p => p.id === id);
+  if (idx === -1) return;
+  const pos = portfolioPositions[idx];
+  const analysis = portfolioQuotes.get(pos.id);
+  const exitPrice = roundPrice2(Number(analysis?.currentPrice || pos.buyPrice));
+  const netPnl = roundPrice2((exitPrice - pos.buyPrice) * pos.quantity);
+  const oneR = pos.initialStopLoss > 0 && pos.buyPrice > pos.initialStopLoss ? (pos.buyPrice - pos.initialStopLoss) : 0;
+  const rMult = oneR > 0 ? roundPrice2((exitPrice - pos.buyPrice) / oneR) : 0;
+
+  if (typeof journalEntries !== 'undefined' && Array.isArray(journalEntries)) {
+    journalEntries.unshift({
+      id: `jr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      closedDate: getTodayIsoDate(),
+      symbol: pos.symbol,
+      style: pos.style || 'swing',
+      quantity: pos.quantity,
+      entryPrice: pos.buyPrice,
+      exitPrice,
+      netPnl,
+      rMultiple: rMult,
+      notes: pos.notes ? `Portfolio Close · ${pos.notes}` : `Portfolio Exit (${pos.target1Booked ? 'Runner Balance' : 'Full Position'})`
+    });
+    if (typeof renderPaperAndJournal === 'function') renderPaperAndJournal();
+  }
+
+  portfolioPositions.splice(idx, 1);
+  portfolioQuotes.delete(id);
+  portfolioErrors.delete(id);
+  savePortfolioPositions();
+  renderPortfolio();
+  if (typeof updatePositionSizingForCurrentSignal === 'function') {
+    updatePositionSizingForCurrentSignal();
+  }
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `✓ Closed ${pos.symbol} @ ₹${exitPrice.toFixed(2)} (Net P&L ${netPnl >= 0 ? '+' : ''}₹${netPnl.toFixed(2)}, ${rMult >= 0 ? '+' : ''}${rMult}R) and logged to Trade Journal.`;
+  }
+}
+
+function openEditPositionModal(id) {
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const modal = document.getElementById('edit-position-overlay');
+  if (!modal) return;
+
+  const analysis = portfolioQuotes.get(pos.id);
+  const fallbackPlan = (!pos.planLocked || !(pos.initialStopLoss > 0))
+    ? deriveLockedPlanFromAnalysis(pos.buyPrice, pos.style || currentTradingMode || 'swing', analysis)
+    : null;
+
+  const initSl = pos.initialStopLoss > 0 ? pos.initialStopLoss : (fallbackPlan?.initialStopLoss || roundPrice2(pos.buyPrice * 0.94));
+  const trailSl = pos.trailingStopLoss > 0 ? Math.max(initSl, pos.trailingStopLoss) : initSl;
+  const t1 = pos.target1 > 0 ? pos.target1 : (fallbackPlan?.target1 || roundPrice2(pos.buyPrice * 1.1));
+  const t2 = pos.target2 > 0 ? pos.target2 : (fallbackPlan?.target2 || roundPrice2(pos.buyPrice * 1.18));
+
+  document.getElementById('edit-pos-title').textContent = `🔒 Locked Trade Plan — ${pos.symbol}`;
+  document.getElementById('edit-pos-subtitle').textContent = `${pos.name || pos.symbol} · Saved to your profile (${activeUserProfile?.displayName || 'local'}) so tomorrow's price never shifts your targets.`;
+  document.getElementById('ep-id').value = pos.id;
+  document.getElementById('ep-buy').value = pos.buyPrice;
+  document.getElementById('ep-qty').value = pos.quantity;
+  document.getElementById('ep-style').value = pos.style || 'swing';
+  document.getElementById('ep-opened').value = pos.openedAt || getTodayIsoDate();
+  document.getElementById('ep-max-days').value = pos.maxHoldDays || (pos.style === 'positional' ? 45 : 15);
+  document.getElementById('ep-init-sl').value = initSl;
+  document.getElementById('ep-trail-sl').value = trailSl;
+  document.getElementById('ep-t1').value = t1;
+  document.getElementById('ep-t2').value = t2;
+  document.getElementById('ep-notes').value = pos.notes || '';
+
+  modal.hidden = false;
+  syncBodyModalLock();
+}
+
+function closeEditPositionModal() {
+  const modal = document.getElementById('edit-position-overlay');
+  if (modal) modal.hidden = true;
+  syncBodyModalLock();
+}
+
+async function fillEditPositionFromLiveModel() {
+  const id = document.getElementById('ep-id')?.value;
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const buy = Number(document.getElementById('ep-buy')?.value || pos.buyPrice);
+  const style = document.getElementById('ep-style')?.value || 'swing';
+
+  let analysis = portfolioQuotes.get(pos.id);
+  if (!analysis) {
+    try {
+      const res = await fetch(`/api/stocks/${encodeURIComponent(pos.symbol)}?range=3mo&regime=${currentMarketRegime}`);
+      if (res.ok) {
+        analysis = await res.json();
+        portfolioQuotes.set(pos.id, analysis);
+      }
+    } catch {}
+  }
+
+  const plan = deriveLockedPlanFromAnalysis(buy, style, analysis);
+  document.getElementById('ep-max-days').value = plan.maxHoldDays;
+  document.getElementById('ep-init-sl').value = plan.initialStopLoss;
+  document.getElementById('ep-trail-sl').value = Math.max(plan.initialStopLoss, Number(pos.trailingStopLoss || 0));
+  document.getElementById('ep-t1').value = plan.target1;
+  document.getElementById('ep-t2').value = plan.target2;
+}
+
+function saveEditedPortfolioPosition(event) {
+  event.preventDefault();
+  const id = document.getElementById('ep-id')?.value;
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+
+  const buyPrice = roundPrice2(Number(document.getElementById('ep-buy').value));
+  const quantity = Number(document.getElementById('ep-qty').value);
+  const style = document.getElementById('ep-style').value === 'positional' ? 'positional' : 'swing';
+  const openedAt = document.getElementById('ep-opened').value || getTodayIsoDate();
+  const maxHoldDays = Math.max(3, Math.round(Number(document.getElementById('ep-max-days').value) || (style === 'positional' ? 45 : 15)));
+  const initSl = roundPrice2(Number(document.getElementById('ep-init-sl').value));
+  const rawTrail = roundPrice2(Number(document.getElementById('ep-trail-sl').value));
+  const trailSl = Math.max(initSl, rawTrail); // Ratchet invariant: Active SL >= Initial SL
+  const t1 = roundPrice2(Number(document.getElementById('ep-t1').value));
+  const t2 = roundPrice2(Number(document.getElementById('ep-t2').value || 0));
+  const notes = (document.getElementById('ep-notes').value || '').trim();
+
+  if (!(buyPrice > 0) || !(quantity > 0) || !(initSl > 0) || !(t1 > 0)) return;
+
+  pos.buyPrice = buyPrice;
+  pos.quantity = quantity;
+  pos.style = style;
+  pos.openedAt = openedAt;
+  pos.maxHoldDays = maxHoldDays;
+  pos.initialStopLoss = initSl;
+  pos.trailingStopLoss = trailSl;
+  pos.target1 = t1;
+  pos.target2 = t2;
+  pos.highestPriceSeen = Math.max(buyPrice, Number(pos.highestPriceSeen || 0));
+  pos.planLocked = true;
+  pos.notes = notes;
+
+  savePortfolioPositions();
+  closeEditPositionModal();
+  renderPortfolio();
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `🔒 Saved locked plan for ${pos.symbol} to profile: Active SL ₹${pos.trailingStopLoss.toFixed(2)} · T1 ₹${pos.target1.toFixed(2)} · T2 ₹${pos.target2.toFixed(2)}.`;
+  }
+}
+
 function renderPortfolio() {
   const tbody = document.getElementById('portfolio-tbody');
   if (!tbody) return;
@@ -903,9 +1338,9 @@ function renderPortfolio() {
   if (portfolioPositions.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 10;
+    cell.colSpan = 8;
     cell.className = 'portfolio-empty';
-    cell.textContent = 'No positions yet. Add a stock, your buy price, and quantity above.';
+    cell.textContent = 'No open positions yet. Add a stock above to freeze its entry Stop-Loss (1R), Target 1, and Target 2 in your profile.';
     row.appendChild(cell);
     tbody.appendChild(row);
   }
@@ -913,13 +1348,11 @@ function renderPortfolio() {
   portfolioPositions.forEach(position => {
     const analysis = portfolioQuotes.get(position.id);
     const price = analysis ? Number(analysis.currentPrice || 0) : null;
-    const signal = analysis
-      ? (currentTradingMode === 'swing' ? analysis.swingSignal : analysis.positionalSignal)
+    const posStyle = position.style === 'positional' ? 'positional' : 'swing';
+    const liveSignal = analysis
+      ? (posStyle === 'positional' ? analysis.positionalSignal : analysis.swingSignal)
       : null;
-    const stopLoss = signal ? Number(signal.stopLoss ?? 0) : 0;
-    const target1 = signal ? Number(signal.target1 ?? 0) : 0;
-    const target2 = signal ? Number(signal.target2 ?? 0) : 0;
-    const action = signal ? (signal.action || 'Unavailable') : 'Unavailable';
+    const liveAction = liveSignal ? (liveSignal.action || 'Unavailable') : 'Unavailable';
     const dq = analysis?.dataQuality || {};
     const freshness = dq.freshnessStatus || (analysis?.isLiveSource ? 'Live' : 'EndOfDay');
 
@@ -929,77 +1362,204 @@ function renderPortfolio() {
     const sector = analysis?.sector || position.sector || 'Other';
     sectorTotals.set(sector, (sectorTotals.get(sector) || 0) + posValue);
 
-    if (stopLoss > 0) {
+    const isLocked = Boolean(position.planLocked && position.initialStopLoss > 0);
+    const initSl = isLocked ? Number(position.initialStopLoss) : Number(liveSignal?.stopLoss ?? 0);
+    const activeSl = isLocked
+      ? Math.max(Number(position.initialStopLoss || 0), Number(position.trailingStopLoss || 0))
+      : Number(liveSignal?.stopLoss ?? 0);
+    const target1 = isLocked ? Number(position.target1 || 0) : Number(liveSignal?.target1 ?? 0);
+    const target2 = isLocked ? Number(position.target2 || 0) : Number(liveSignal?.target2 ?? 0);
+    const highest = Math.max(buyPrice, Number(position.highestPriceSeen || 0), price ?? 0);
+    const daysHeld = getDaysHeld(position.openedAt);
+    const maxDays = Number(position.maxHoldDays || (posStyle === 'positional' ? 45 : 15));
+
+    // Open stop-loss risk uses YOUR locked active stop (risk-free = ₹0 once trailed to/above entry!)
+    if (activeSl > 0) {
       const refPrice = price ?? buyPrice;
-      openStopRisk += Math.max(0, (refPrice - stopLoss) * qty);
+      openStopRisk += Math.max(0, (refPrice - activeSl) * qty);
     }
 
     const pnl = price === null ? null : (price - buyPrice) * qty;
     const pnlPercent = price === null ? null : ((price - buyPrice) / buyPrice) * 100;
+    const oneR = isLocked && initSl > 0 && buyPrice > initSl ? (buyPrice - initSl) : 0;
+    const rMultiple = (price !== null && oneR > 0) ? (price - buyPrice) / oneR : null;
     if (price !== null) {
       currentValue += posValue;
       unrealizedPnl += pnl;
     }
 
+    const suggestedTrail = isLocked ? computeSuggestedTrailingStop(position, analysis) : null;
     const row = document.createElement('tr');
-    const addCell = (text, className = '') => {
-      const cell = document.createElement('td');
-      cell.textContent = text;
-      if (className) cell.className = className;
-      row.appendChild(cell);
-      return cell;
+
+    // Col 1: Stock & Plan
+    const tdStock = document.createElement('td');
+    const styleBadge = posStyle === 'positional' ? '🎯 POS' : '⚡ SWING';
+    const lockTag = isLocked
+      ? `<span class="badge-mini" style="border-color:#10b981; color:#34d399;">🔒 LOCKED</span>`
+      : `<span class="badge-mini" style="border-color:#f59e0b; color:#fbbf24;">🔓 UNLOCKED</span>`;
+    const holdTxt = daysHeld !== null
+      ? `Held ${daysHeld}d / ${maxDays}d${position.openedAt ? ` · Since ${position.openedAt}` : ''}`
+      : `Max hold ${maxDays}d · Click Lock Plan to set date`;
+    tdStock.innerHTML = `
+      <strong>${escapeHtmlAttr(position.symbol)} <span class="badge-mini">${styleBadge}</span> ${lockTag}</strong>
+      <span>${escapeHtmlAttr(position.name || position.symbol)} · ${escapeHtmlAttr(sector)}</span>
+      <div class="pos-meta-line">${escapeHtmlAttr(holdTxt)}${position.notes ? ` · ${escapeHtmlAttr(position.notes)}` : ''}</div>
+    `;
+    row.appendChild(tdStock);
+
+    // Col 2: Qty & Entry
+    const tdEntry = document.createElement('td');
+    tdEntry.innerHTML = `
+      <div><b>${qty.toLocaleString('en-IN', { maximumFractionDigits: 4 })} sh</b> @ ${formatPortfolioCurrency(buyPrice)}</div>
+      <div class="pos-meta-line">Break-even: <span class="portfolio-break-even">${formatPortfolioCurrency(buyPrice)}</span>${oneR > 0 ? ` · 1R = ₹${oneR.toFixed(1)}` : ''}</div>
+    `;
+    row.appendChild(tdEntry);
+
+    // Col 3: Current & High Watermark
+    const tdPrice = document.createElement('td');
+    if (price === null) {
+      tdPrice.innerHTML = `<div>${portfolioErrors.has(position.id) ? 'Unavailable' : 'Not refreshed'}</div>`;
+    } else {
+      tdPrice.innerHTML = `
+        <div><b>${formatPortfolioCurrency(price)}</b>${portfolioErrors.has(position.id) ? ' <span class="portfolio-status-warning">(stale)</span>' : ''}</div>
+        <div class="pos-meta-line">High: ${formatPortfolioCurrency(highest)} · ${escapeHtmlAttr(freshness)}${dq.isCached ? ' (Cached)' : ''}</div>
+      `;
+    }
+    row.appendChild(tdPrice);
+
+    // Col 4: Unrealized P&L + R-Multiple + Partial Booked
+    const tdPnl = document.createElement('td');
+    if (pnl === null) {
+      tdPnl.textContent = '--';
+    } else {
+      const pnlCls = pnl >= 0 ? 'portfolio-positive' : 'portfolio-negative';
+      const rHtml = rMultiple !== null
+        ? `<div><span class="pos-r-pill ${rMultiple >= 0 ? 'pos' : 'neg'}">${rMultiple >= 0 ? '+' : ''}${rMultiple.toFixed(2)}R</span></div>`
+        : '';
+      const partialHtml = Number(position.realizedPartialPnl || 0) !== 0
+        ? `<div class="pos-meta-line">Booked T1: <b class="${position.realizedPartialPnl >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${position.realizedPartialPnl >= 0 ? '+' : ''}${formatPortfolioCurrency(position.realizedPartialPnl)}</b></div>`
+        : '';
+      tdPnl.innerHTML = `
+        <div class="${pnlCls}" style="font-weight:700;">${pnl >= 0 ? '+' : ''}${formatPortfolioCurrency(pnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)</div>
+        ${rHtml}${partialHtml}
+      `;
+    }
+    row.appendChild(tdPnl);
+
+    // Col 5: Active Stop-Loss (Ratchet ↑ Only)
+    const tdSl = document.createElement('td');
+    const isBreakEvenProtected = isLocked && activeSl >= buyPrice;
+    const slDeltaFromInit = isLocked && initSl > 0 && activeSl > initSl + 0.05;
+    tdSl.innerHTML = `
+      <div class="${isBreakEvenProtected ? 'portfolio-positive' : 'portfolio-model-stop'}" style="font-weight:700;">
+        ${activeSl > 0 ? formatPortfolioCurrency(activeSl) : '--'}
+        ${isBreakEvenProtected ? ' <span class="badge-mini" style="border-color:#10b981; color:#34d399;">🛡️ RISK-FREE</span>' : ''}
+      </div>
+      <div class="pos-meta-line">
+        ${isLocked
+          ? (slDeltaFromInit ? `Initial SL: ${formatPortfolioCurrency(initSl)} (Trailed ↑)` : 'Frozen Initial SL (Ratchet ↑ only)')
+          : 'Live model ref (click Lock Plan)'}
+      </div>
+      ${suggestedTrail ? `<div class="pos-meta-line" style="color:#34d399; font-weight:700;">↑ Trail ready: ${formatPortfolioCurrency(suggestedTrail.price)} (${escapeHtmlAttr(suggestedTrail.reason)})</div>` : ''}
+    `;
+    row.appendChild(tdSl);
+
+    // Col 6: Locked Targets (T1 / T2)
+    const tdTargets = document.createElement('td');
+    tdTargets.innerHTML = `
+      <div>
+        T1: <b style="color:var(--bullish);">${target1 > 0 ? formatPortfolioCurrency(target1) : '--'}</b>
+        ${position.target1Booked ? '<span class="badge-mini" style="border-color:#10b981; color:#34d399;">✓ 50% BOOKED</span>' : ''}
+      </div>
+      <div class="pos-meta-line">
+        T2: <b>${target2 > 0 ? formatPortfolioCurrency(target2) : '--'}</b>
+        ${isLocked ? ' · Fixed to Entry' : ' · Live ref'}
+      </div>
+    `;
+    row.appendChild(tdTargets);
+
+    // Col 7: 4-Rule Exit Lifecycle & Separate Live Thesis Check
+    const tdStatus = document.createElement('td');
+    if (portfolioErrors.has(position.id)) {
+      tdStatus.innerHTML = `<span class="portfolio-status-error">${escapeHtmlAttr(price === null ? 'Quote unavailable' : 'Refresh failed')}: ${escapeHtmlAttr(portfolioErrors.get(position.id))}</span>`;
+    } else if (price === null) {
+      tdStatus.innerHTML = `<span class="pos-meta-line">Awaiting quote refresh...</span>`;
+    } else {
+      let badgeCls = 'buy';
+      let exitHeadline = '✓ ACTIVE IN PLAN';
+      let exitDetail = isLocked ? 'Holding within locked SL & target rails.' : 'Click 🔒 Lock Plan to freeze SL & targets.';
+
+      if (activeSl > 0 && price <= activeSl) {
+        badgeCls = 'extreme-bad';
+        exitHeadline = '🛑 STOP LOSS HIT';
+        exitDetail = `Price ${formatPortfolioCurrency(price)} breached Active SL ${formatPortfolioCurrency(activeSl)} — execute exit.`;
+      } else if (target2 > 0 && price >= target2) {
+        badgeCls = 'extreme-good';
+        exitHeadline = '🏆 TARGET 2 HIT';
+        exitDetail = `Extended runner target ${formatPortfolioCurrency(target2)} achieved — book remaining or trail tightly.`;
+      } else if (target1 > 0 && !position.target1Booked && price >= target1) {
+        badgeCls = 'strong-buy';
+        exitHeadline = '🎯 TARGET 1 HIT';
+        exitDetail = `Reached frozen T1 ${formatPortfolioCurrency(target1)} — Book 50% & lock SL to Break-Even.`;
+      } else if (isLocked && daysHeld !== null && daysHeld >= maxDays && !position.target1Booked) {
+        badgeCls = 'hold';
+        exitHeadline = `⏱️ TIME STOP (${daysHeld}d/${maxDays}d)`;
+        exitDetail = `Capital tied up ${daysHeld} days without hitting T1 — review exit/rotation.`;
+      } else if (position.target1Booked) {
+        badgeCls = 'strong-buy';
+        exitHeadline = '🛡️ RUNNER (T1 BOOKED)';
+        exitDetail = `Trailing remaining ${qty} sh toward T2 ${target2 > 0 ? formatPortfolioCurrency(target2) : '--'}.`;
+      }
+
+      const thesisBroken = /SELL|AVOID|CASH/i.test(liveAction);
+      const thesisHtml = `<div class="pos-meta-line" style="color:${thesisBroken ? '#f87171' : '#94a3b8'};">Live Thesis: <b>${escapeHtmlAttr(liveAction)}</b>${thesisBroken ? ' ⚠️ (Early Exit Review)' : ''}</div>`;
+
+      tdStatus.innerHTML = `
+        <span class="tbl-badge ${badgeCls}">${exitHeadline}</span>
+        <div class="pos-meta-line">${exitDetail}</div>
+        ${thesisHtml}
+      `;
+    }
+    row.appendChild(tdStatus);
+
+    // Col 8: Actions
+    const tdActions = document.createElement('td');
+    const wrap = document.createElement('div');
+    wrap.className = 'pos-actions-wrap';
+
+    const makeBtn = (label, cls, handler, title = '') => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `portfolio-action-button ${cls}`.trim();
+      b.textContent = label;
+      if (title) b.title = title;
+      b.addEventListener('click', handler);
+      return b;
     };
 
-    const stockCell = addCell('');
-    const symbolText = document.createElement('strong');
-    symbolText.textContent = position.symbol;
-    const nameText = document.createElement('span');
-    nameText.textContent = `${position.name || position.symbol} · ${sector}`;
-    stockCell.append(symbolText, nameText);
-    addCell(qty.toLocaleString('en-IN', { maximumFractionDigits: 4 }));
-    addCell(formatPortfolioCurrency(buyPrice));
-    addCell(price === null
-      ? (portfolioErrors.has(position.id) ? 'Unavailable' : 'Not refreshed')
-      : `${formatPortfolioCurrency(price)}${portfolioErrors.has(position.id) ? ' (stale)' : ''}`);
-    addCell(pnl === null ? '--' : `${formatPortfolioCurrency(pnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)`, pnl === null ? '' : pnl >= 0 ? 'portfolio-positive' : 'portfolio-negative');
-    addCell(formatPortfolioCurrency(buyPrice), 'portfolio-break-even');
-    addCell(stopLoss > 0 ? formatPortfolioCurrency(stopLoss) : '--', 'portfolio-model-stop');
-    addCell(target1 > 0 || target2 > 0 ? `${target1 > 0 ? formatPortfolioCurrency(target1) : '--'} / ${target2 > 0 ? formatPortfolioCurrency(target2) : '--'}` : '--');
-
-    const statusCell = addCell('');
-    if (portfolioErrors.has(position.id)) {
-      statusCell.textContent = `${price === null ? 'Quote unavailable' : 'Refresh failed; showing last quote'}: ${portfolioErrors.get(position.id)}`;
-      statusCell.classList.add('portfolio-status-error');
-    } else if (price === null) {
-      statusCell.textContent = 'Awaiting refresh';
-    } else {
-      const status = price < buyPrice
-        ? 'Below break-even'
-        : stopLoss > 0 && price <= stopLoss
-          ? 'At/below model stop'
-          : target1 > 0 && price >= target1
-            ? 'Target 1 reached'
-            : 'Above break-even';
-      statusCell.textContent = `${action} · ${status} · ${freshness}${dq.isCached ? ' (Cached)' : ''}`;
-      if (price < buyPrice) statusCell.classList.add('portfolio-status-warning');
+    if (!isLocked) {
+      wrap.appendChild(makeBtn('🔒 Lock Plan', 'trail', () => lockPortfolioPlanFromModel(position.id), 'Freeze current model SL, Target 1, and Target 2 into your profile'));
     }
 
-    const actionCell = addCell('');
-    const analyzeButton = document.createElement('button');
-    analyzeButton.type = 'button';
-    analyzeButton.className = 'portfolio-action-button';
-    analyzeButton.textContent = 'Analyze';
-    analyzeButton.addEventListener('click', () => {
+    if (isLocked && !position.target1Booked && price !== null && target1 > 0 && price >= target1 * 0.995) {
+      wrap.appendChild(makeBtn('🎯 Book 50% (T1)', 'book', () => bookPartialTarget1(position.id), 'Book 50% profit to Trade Journal and automatically move SL to Break-Even'));
+    }
+
+    if (suggestedTrail) {
+      wrap.appendChild(makeBtn(`↑ Trail SL ₹${suggestedTrail.price.toFixed(1)}`, 'trail', () => ratchetPortfolioTrailingStop(position.id, suggestedTrail.price, suggestedTrail.reason), suggestedTrail.reason));
+    }
+
+    wrap.appendChild(makeBtn('✏️ Edit Plan', '', () => openEditPositionModal(position.id), 'Edit frozen Entry, SL, Trailing SL, Target 1, Target 2, and Max Hold Days'));
+    wrap.appendChild(makeBtn('✓ Close → Journal', '', () => closePortfolioPositionToJournal(position.id), 'Close remaining shares at current price and log P&L + R-multiple to Trade Journal'));
+    wrap.appendChild(makeBtn('Analyze', '', () => {
       document.getElementById('symbol-search').value = position.symbol;
       switchDashboardTab('analysis');
       loadStock(position.symbol);
-    });
-    const removeButton = document.createElement('button');
-    removeButton.type = 'button';
-    removeButton.className = 'portfolio-action-button remove';
-    removeButton.textContent = 'Remove';
-    removeButton.addEventListener('click', () => removePortfolioPosition(position.id));
-    actionCell.append(analyzeButton, removeButton);
+    }));
+    wrap.appendChild(makeBtn('Remove', 'remove', () => removePortfolioPosition(position.id)));
+
+    tdActions.appendChild(wrap);
+    row.appendChild(tdActions);
     tbody.appendChild(row);
   });
 

@@ -34,7 +34,7 @@ C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\ref\IndianStockA
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\IndianSt.2CF7CADA.Up2Date
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\1xhx8m2bfb-{0}-iv4whbhefr-iv4whbhefr.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\al2rfxu5bm-{0}-7sr5fvluwf-7sr5fvluwf.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\606b499rj0-{0}-at7wvjki43-at7wvjki43.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\agpt65spyd-{0}-egm03brbsa-egm03brbsa.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\29c5koz4hq-{0}-wdagrc0efo-wdagrc0efo.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\xzr6z02jbo-{0}-x4us96x3a4-x4us96x3a4.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\606b499rj0-{0}-l5m976rjal-l5m976rjal.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\29c5koz4hq-{0}-5ux2449t3q-5ux2449t3q.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\xzr6z02jbo-{0}-mzpzu9ctvc-mzpzu9ctvc.gz

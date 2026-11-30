@@ -759,4 +759,72 @@ public class TradingEngineTests
             if (Directory.Exists(tempCache)) Directory.Delete(tempCache, recursive: true);
         }
     }
+
+    [Fact]
+    public void UserPortfolioPosition_NormalizesLegacyAndEnforcesRatchetStopLossInvariant()
+    {
+        var positions = new List<UserPortfolioPosition>
+        {
+            // Legacy position (backward compatible with older manish.json)
+            new()
+            {
+                Id = "legacy-1",
+                Symbol = "NYKAA.NS",
+                BuyPrice = 350.65m,
+                Quantity = 10
+            },
+            // Locked trade plan where trailing stop accidentally dipped below initial stop -> must clamp UP to initial stop
+            new()
+            {
+                Id = "locked-1",
+                Symbol = "RELIANCE.NS",
+                Style = "positional",
+                BuyPrice = 300m,
+                Quantity = 20,
+                InitialStopLoss = 250m,
+                TrailingStopLoss = 230m,
+                Target1 = 330m,
+                Target2 = 360m,
+                HighestPriceSeen = 290m
+            },
+            // Trailed-up break-even runner -> must preserve higher trailing stop
+            new()
+            {
+                Id = "runner-1",
+                Symbol = "BEL.NS",
+                Style = "swing",
+                BuyPrice = 300m,
+                Quantity = 10,
+                InitialStopLoss = 250m,
+                TrailingStopLoss = 300m,
+                Target1 = 330m,
+                Target2 = 360m,
+                HighestPriceSeen = 342m,
+                Target1Booked = true,
+                RealizedPartialPnl = 300m
+            }
+        };
+
+        UserProfilePersistenceService.NormalizePortfolioPositions(positions);
+
+        // Legacy stays unlocked and gets clean defaults
+        Assert.False(positions[0].PlanLocked);
+        Assert.Equal("swing", positions[0].Style);
+        Assert.Equal(15, positions[0].MaxHoldDays);
+        Assert.Equal(350.65m, positions[0].HighestPriceSeen);
+
+        // Ratchet invariant: TrailingStopLoss never drops below InitialStopLoss
+        Assert.True(positions[1].PlanLocked);
+        Assert.Equal("positional", positions[1].Style);
+        Assert.Equal(45, positions[1].MaxHoldDays);
+        Assert.Equal(250m, positions[1].TrailingStopLoss);
+        Assert.Equal(300m, positions[1].HighestPriceSeen);
+
+        // Higher break-even trailing stop & partial T1 state preserved
+        Assert.True(positions[2].PlanLocked);
+        Assert.Equal(300m, positions[2].TrailingStopLoss);
+        Assert.Equal(342m, positions[2].HighestPriceSeen);
+        Assert.True(positions[2].Target1Booked);
+        Assert.Equal(300m, positions[2].RealizedPartialPnl);
+    }
 }

@@ -2498,3 +2498,111 @@ body.modal-open {
     grid-template-columns: 1fr;
   }
 }
+
+/* Institutional Portfolio Locked Plan & Exit Lifecycle */
+.portfolio-form-quant {
+  grid-template-columns: minmax(190px, 1.8fr) repeat(6, minmax(105px, 1fr)) auto;
+}
+
+.portfolio-form-quant select {
+  width: 100%;
+  min-width: 0;
+  padding: 0.65rem 0.6rem;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: #0f141e;
+  color: var(--text-main);
+  font: inherit;
+}
+
+.edit-pos-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.edit-pos-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.edit-pos-form input,
+.edit-pos-form select {
+  width: 100%;
+  min-width: 0;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: #0f141e;
+  color: var(--text-main);
+  font: inherit;
+}
+
+.pos-meta-line {
+  font-size: 0.68rem;
+  color: var(--text-dim);
+  margin-top: 0.15rem;
+  line-height: 1.35;
+}
+
+.pos-r-pill {
+  display: inline-block;
+  font-size: 0.66rem;
+  font-weight: 800;
+  padding: 0.1rem 0.38rem;
+  border-radius: 4px;
+  margin-top: 0.2rem;
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.pos-r-pill.pos {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.pos-r-pill.neg {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.pos-actions-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+  max-width: 220px;
+}
+
+.portfolio-action-button.trail {
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.portfolio-action-button.book {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+@media (max-width: 1180px) {
+  .portfolio-form-quant {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .portfolio-form-quant {
+    grid-template-columns: 1fr 1fr;
+  }
+  .edit-pos-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}

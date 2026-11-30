@@ -8,6 +8,20 @@ public class UserPortfolioPosition
     public string Sector { get; set; } = "Indian Equity";
     public decimal BuyPrice { get; set; }
     public decimal Quantity { get; set; }
+
+    // Institutional Frozen Entry Plan & Ratchet-Only Position Lifecycle (persisted per user)
+    public string Style { get; set; } = "swing"; // "swing" or "positional"
+    public string OpenedAt { get; set; } = string.Empty; // YYYY-MM-DD
+    public int MaxHoldDays { get; set; } // Time-stop horizon (defaults to 15D swing / 45D positional)
+    public decimal InitialStopLoss { get; set; } // Frozen entry stop-loss defining 1R (never moves down)
+    public decimal TrailingStopLoss { get; set; } // Active ratchet-only stop-loss (ONLY moves up)
+    public decimal Target1 { get; set; } // Frozen Target 1 (partial book + break-even lock)
+    public decimal Target2 { get; set; } // Frozen Target 2 (extended runner target)
+    public decimal HighestPriceSeen { get; set; } // High watermark since entry
+    public bool Target1Booked { get; set; } // True after partial profit booking at T1
+    public decimal RealizedPartialPnl { get; set; } // Realized P&L booked from T1 scale-out
+    public bool PlanLocked { get; set; } // True once entry SL/T1/T2 are frozen
+    public string Notes { get; set; } = string.Empty;
 }
 
 public class UserRiskSettings
