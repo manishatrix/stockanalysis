@@ -211,7 +211,10 @@ public class PortfolioSimulationService : IPortfolioSimulationService
         double sortino = 0.0;
         if (periodReturns.Count >= 4)
         {
-            double rfPerPeriod = 0.06 / Math.Max(1.0, annualizationFactor); // 6% India T-bill risk-free baseline
+            // Era-aware Indian 10Y G-Sec risk-free rate (Section 5 of Nifty 500 GA writeup)
+            int midYear = windowStart.AddDays((windowEnd - windowStart).TotalDays / 2.0).Year;
+            double annualRf = midYear <= 2014 ? 0.075 : midYear <= 2019 ? 0.0675 : midYear <= 2021 ? 0.055 : 0.070;
+            double rfPerPeriod = annualRf / Math.Max(1.0, annualizationFactor);
             var excess = periodReturns.Select(r => r - rfPerPeriod).ToList();
             double meanEx = excess.Average();
             double stdAll = Math.Sqrt(excess.Sum(e => e * e) / excess.Count);
@@ -229,7 +232,7 @@ public class PortfolioSimulationService : IPortfolioSimulationService
         metrics.PortfolioSortinoRatio = Math.Round((decimal)Math.Clamp(sortino, -10.0, 12.0), 2);
         metrics.PortfolioMaxDrawdownPercent = Math.Round((decimal)maxDdPct, 2);
         metrics.TotalChargesAndSlippageInr = Math.Round((decimal)totalCharges, 2);
-        metrics.TurnoverRatio = Math.Round((decimal)(totalTurnover / Math.Max(1.0, initialCapital)), 2);
+        metrics.TurnoverRatio = Math.Round((decimal)((totalTurnover / Math.Max(1.0, initialCapital)) / years), 2);
     }
 
     private static double Median(List<double> values)

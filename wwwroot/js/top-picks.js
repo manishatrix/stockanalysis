@@ -71,6 +71,8 @@ function renderUnifiedTopPicks() {
   let rows = (unifiedPicksResponse.recommendations || []).filter(r => {
     if (filter === 'actionable' && r.actionVerdict !== '🔥 TOP BUY TODAY' && r.actionVerdict !== '✅ STRONG CANDIDATE') return false;
     if (filter === 'top-buy' && r.actionVerdict !== '🔥 TOP BUY TODAY') return false;
+    if (filter === 'macd-sustained' && !(r.macdCrossoverState === 'Bullish Crossover' && r.macdSustainabilityVerdict === 'Likely to Sustain')) return false;
+    if (filter === 'safe-no-trap' && (r.isTrapFlagged || (r.actionVerdict !== '🔥 TOP BUY TODAY' && r.actionVerdict !== '✅ STRONG CANDIDATE'))) return false;
     if (filter === 'evo-approved' && !r.backtestedAlgoApproved) return false;
     if (filter === 'good-news' && r.newsSentimentRating !== 'Good News' && r.newsSentimentRating !== 'Extremely Good News') return false;
     if (filter === 'strong-fin' && r.financialsRating !== 'Excellent' && r.financialsRating !== 'Good') return false;
@@ -105,13 +107,42 @@ function renderUnifiedTopPicks() {
     const gemClass = typeof getGeminiVerdictBadgeClass === 'function' ? getGeminiVerdictBadgeClass(gemOverall) : 'hold';
     const isPos = Number(r.changePercent) >= 0;
 
+    const bestEntry = Number(r.suggestedBestEntry || r.idealEntry || r.currentPrice || 0);
+    const ltp = Number(r.currentPrice || 0);
+    const entryDiffPct = bestEntry > 0 && ltp > 0 ? ((bestEntry - ltp) / ltp) * 100 : 0;
+    const entryDiffLabel = Math.abs(entryDiffPct) < 0.35
+      ? 'In Buy Zone'
+      : entryDiffPct < 0
+        ? `${entryDiffPct.toFixed(1)}% Pullback`
+        : `+${entryDiffPct.toFixed(1)}% Reclaim`;
+    const entryDiffColor = Math.abs(entryDiffPct) < 0.35
+      ? 'var(--bullish)'
+      : entryDiffPct < 0
+        ? '#38bdf8'
+        : 'var(--accent-amber)';
+
+    const macdState = r.macdCrossoverState || '';
+    const macdVerdict = r.macdSustainabilityVerdict || '';
+    let macdMini = '';
+    if (macdState === 'Bullish Crossover') {
+      const mColor = macdVerdict === 'Likely to Sustain' ? 'var(--bullish)' : macdVerdict === 'Likely Temporary' ? 'var(--bearish)' : 'var(--accent-amber)';
+      macdMini = `<span style="color:${mColor}; font-weight:700;">MACD ▲ ${macdVerdict === 'Likely to Sustain' ? 'Sustain' : macdVerdict === 'Likely Temporary' ? 'Temp' : 'Confirm'} (${r.macdSustainabilityScore || 0}%)</span>`;
+    } else if (macdState === 'Bearish Crossover') {
+      macdMini = `<span style="color:var(--bearish); font-weight:700;">MACD ▼ Bearish</span>`;
+    }
+
+    const trapRisk = r.trapRisk || 'Safe Entry Zone';
+    const trapColor = r.isTrapFlagged ? 'var(--bearish)' : trapRisk === 'Safe Entry Zone' ? 'var(--bullish)' : 'var(--accent-amber)';
+    const adxText = r.adx14 != null ? `ADX ${Number(r.adx14).toFixed(0)}` : '';
+    const obvText = r.obvTrend && r.obvTrend !== 'Neutral' ? r.obvTrend : '';
+
     return `
       <tr onclick="loadStock('${r.symbol}'); switchDashboardTab('analysis');">
         <td><b>#${r.rank}</b></td>
         <td>
           <div class="tbl-symbol">${r.displayName} <span class="badge-mini">${r.category}</span></div>
           <div class="tbl-name">${r.companyName} · ${r.sector} (${r.sectorRating})</div>
-          <div style="font-size:0.7rem; color:${isPos ? 'var(--bullish)' : 'var(--bearish)'};">₹${Number(r.currentPrice).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${isPos ? '+' : ''}${Number(r.changePercent).toFixed(2)}%)</div>
+          <div style="font-size:0.7rem; color:${isPos ? 'var(--bullish)' : 'var(--bearish)'};">LTP ₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${isPos ? '+' : ''}${Number(r.changePercent).toFixed(2)}%)</div>
         </td>
         <td><span class="tbl-badge ${verdictClass}">${r.actionVerdict}</span></td>
         <td>
@@ -120,11 +151,13 @@ function renderUnifiedTopPicks() {
         </td>
         <td>
           <div><b>${r.recommendedMode}</b> · ${r.technicalQualityScore}/100</div>
-          <div style="font-size:0.68rem; color:var(--text-muted);">MTF ${r.mtfAlignedCount}/${r.mtfTotalCount} · ${r.recommendedMode === 'Swing' ? r.swingAction : r.positionalAction}</div>
+          <div style="font-size:0.68rem; color:var(--text-muted);">MTF ${r.mtfAlignedCount}/${r.mtfTotalCount}${adxText ? ` · ${adxText}` : ''}${obvText ? ` · ${obvText}` : ''}</div>
+          <div style="font-size:0.66rem; margin-top:2px; color:${trapColor}; font-weight:700;">${r.isTrapFlagged ? '⚠ ' : '🛡 '}${trapRisk}${macdMini ? ' · ' + macdMini : ''}</div>
         </td>
-        <td>
-          <div><b>₹${Number(r.idealEntry).toFixed(1)}</b> <span style="font-size:0.68rem; color:var(--text-dim);">(₹${Number(r.entryRangeMin).toFixed(1)}–${Number(r.entryRangeMax).toFixed(1)})</span></div>
-          <div style="font-size:0.68rem; color:${r.isExtendedAboveNoChase ? 'var(--bearish)' : '#fbbf24'};">No-Chase: ₹${Number(r.noChasePrice).toFixed(1)}${r.isExtendedAboveNoChase ? ' (EXTENDED)' : ''}</div>
+        <td title="${typeof escapeHtmlAttr === 'function' ? escapeHtmlAttr(r.bestEntryReason || '') : ''}">
+          <div><b style="color:#38bdf8;">Best: ₹${bestEntry.toFixed(1)}</b> <span style="font-size:0.66rem; font-weight:700; color:${entryDiffColor};">(${entryDiffLabel})</span></div>
+          <div style="font-size:0.66rem; color:var(--text-dim);">Zone ₹${Number(r.entryRangeMin).toFixed(1)}–${Number(r.entryRangeMax).toFixed(1)}</div>
+          <div style="font-size:0.66rem; color:${r.isExtendedAboveNoChase ? 'var(--bearish)' : '#fbbf24'};">No-Chase: ₹${Number(r.noChasePrice).toFixed(1)}${r.isExtendedAboveNoChase ? ' (EXTENDED)' : ''}</div>
         </td>
         <td>
           <div style="color:var(--bearish);">SL: ₹${Number(r.stopLoss).toFixed(1)} (-${Number(r.stopLossPercent).toFixed(1)}%)</div>
@@ -156,6 +189,7 @@ function renderUnifiedTopPicks() {
         <td>
           <div style="display:flex; flex-direction:column; gap:0.25rem;">
             <button type="button" class="btn-table-action" onclick="event.stopPropagation(); loadStock('${r.symbol}'); switchDashboardTab('analysis');">Analyze</button>
+            <button type="button" class="btn-table-action" style="color:#34d399; border-color:rgba(16,185,129,0.45);" onclick="event.stopPropagation(); if (typeof openZerodhaBuyFromTopPick === 'function') openZerodhaBuyFromTopPick('${r.symbol}');">🟢 Buy (Kite)</button>
             ${typeof renderQuickAddPositionButton === 'function' ? renderQuickAddPositionButton(r.symbol, r.currentPrice, r.companyName || r.displayName, r.sector) : ''}
             <button type="button" class="btn-table-action" onclick="event.stopPropagation(); paperTradeFromUnifiedPick('${r.symbol}');">Paper Trade</button>
           </div>

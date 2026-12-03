@@ -3,6 +3,7 @@ data/app_settings.json
 data/users/
 data/intelligence_cache/
 data/ohlcv_cache/
+data/historical/
 data/evolution/
 
 # Build outputs & IDE state

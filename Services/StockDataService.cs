@@ -13,11 +13,13 @@ public class StockDataService : IStockDataService
     private readonly IPositionSizingService _positionSizingService;
     private readonly IUniverseAlgoOptimizerService _algoOptimizer;
     private readonly IEvolutionEngineService _evolutionEngine;
+    private readonly ILocalHistoricalDataStore? _localStore;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly List<StockMetadata> _stockUniverse;
 
     private readonly ConcurrentDictionary<string, (StockAnalysisResponse Response, DateTime CachedAt)> _cache = new();
+    private readonly ConcurrentDictionary<string, (UnifiedBuyRankingsResponse Response, int AnalyzedCount, DateTime CachedAt)> _unifiedRankingsCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, StockAnalysisResponse> _latestAnalysisBySymbol = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, List<StockQuote>> _universeQuotes = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _optimizerLock = new(1, 1);
@@ -87,7 +89,8 @@ public class StockDataService : IStockDataService
         IEvolutionEngineService evolutionEngine,
         ILogger<StockDataService> logger,
         IHostEnvironment environment,
-        IHostApplicationLifetime applicationLifetime)
+        IHostApplicationLifetime applicationLifetime,
+        ILocalHistoricalDataStore? localStore = null)
     {
         _marketDataProvider = marketDataProvider;
         _intelligenceService = intelligenceService;
@@ -95,6 +98,7 @@ public class StockDataService : IStockDataService
         _positionSizingService = positionSizingService;
         _algoOptimizer = algoOptimizer;
         _evolutionEngine = evolutionEngine;
+        _localStore = localStore;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _stockUniverse = LoadStockUniverse(environment.ContentRootPath);
@@ -121,12 +125,50 @@ public class StockDataService : IStockDataService
     public void InvalidateCaches()
     {
         _cache.Clear();
+        _unifiedRankingsCache.Clear();
         _cachedRegime = null;
         _intelligenceService.InvalidateCache();
         lock (_watchlistScansLock)
         {
             _watchlistScans.Clear();
         }
+    }
+
+    private static MarketChartResult BuildChartResultFromLocalQuotes(string symbol, string companyName, List<StockQuote> quotes, bool adjusted)
+    {
+        var last = quotes[^1];
+        decimal prevClose = quotes.Count >= 2 ? quotes[^2].Close : last.Open;
+        decimal change = last.Close - prevClose;
+        decimal changePct = prevClose > 0m ? (change / prevClose) * 100m : 0m;
+        var lastYear = quotes.Skip(Math.Max(0, quotes.Count - 252)).ToList();
+        decimal high52 = lastYear.Count > 0 ? lastYear.Max(q => q.High) : last.High;
+        decimal low52 = lastYear.Count > 0 ? lastYear.Min(q => q.Low) : last.Low;
+
+        return new MarketChartResult
+        {
+            Symbol = symbol,
+            CompanyName = companyName,
+            CurrentPrice = Math.Round(last.Close, 2),
+            Change = Math.Round(change, 2),
+            ChangePercent = Math.Round(changePct, 2),
+            DayHigh = Math.Round(last.High, 2),
+            DayLow = Math.Round(last.Low, 2),
+            Volume = last.Volume,
+            FiftyTwoWeekHigh = Math.Round(high52, 2),
+            FiftyTwoWeekLow = Math.Round(low52, 2),
+            DailyQuotes = quotes,
+            DataQuality = new DataQualityInfo
+            {
+                ProviderName = "Local 1999-2026 Warehouse + Yahoo Delta",
+                FreshnessStatus = "EndOfDay",
+                IsLiveQuote = false,
+                IsCached = true,
+                QuoteTimestampUtc = DateTime.UtcNow,
+                LastBarDate = last.Date,
+                CandleCount = quotes.Count,
+                CorporateActionsAdjusted = adjusted
+            }
+        };
     }
 
     public Task<StockIntelligenceReport> GetStockIntelligenceAsync(string rawSymbol, bool forceRefresh = false, CancellationToken ct = default)
@@ -416,7 +458,24 @@ public class StockDataService : IStockDataService
         StockAnalysisResponse response;
         try
         {
-            var chartResult = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData, ct);
+            MarketChartResult chartResult;
+            // For background 501-stock scanner (non-extended) or long-range history, serve local-first with incremental Yahoo delta sync!
+            if (!includeExtendedData && !refreshFromSource && _localStore != null && !symbol.StartsWith("^"))
+            {
+                var (localQuotes, adj, _, _) = await _localStore.GetOrSyncHistoryAsync(symbol, range, forceDeltaSync: false, ct);
+                if (localQuotes.Count >= 35)
+                {
+                    chartResult = BuildChartResultFromLocalQuotes(symbol, metaForIntel?.Name ?? symbol, localQuotes, adj);
+                }
+                else
+                {
+                    chartResult = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData, ct);
+                }
+            }
+            else
+            {
+                chartResult = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData, ct);
+            }
             response = BuildAnalysisResponse(chartResult, marketRegime);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -830,6 +889,7 @@ public class StockDataService : IStockDataService
         if (forceRefresh)
         {
             _cachedRegime = null;
+            _unifiedRankingsCache.Clear();
         }
 
         var regimeInfo = await GetMarketRegimeAsync(ct);
@@ -839,6 +899,18 @@ public class StockDataService : IStockDataService
 
         var watchlist = await GetWatchlistAsync(resolvedRegime, ct);
         var scanStatus = GetWatchlistScanStatus(resolvedRegime);
+        var analyzedItems = watchlist.Where(w => w.IsAnalyzed).ToList();
+
+        string rankingsCacheKey = $"{resolvedRegime}|{Math.Round(capital, 0)}|{Math.Round(riskPerTradePct, 2)}";
+        if (!forceRefresh
+            && !scanStatus.IsScanning
+            && _unifiedRankingsCache.TryGetValue(rankingsCacheKey, out var cachedRankings)
+            && cachedRankings.AnalyzedCount == analyzedItems.Count
+            && (DateTime.UtcNow - cachedRankings.CachedAt) < TimeSpan.FromMinutes(2))
+        {
+            return cachedRankings.Response;
+        }
+
         var sectors = ComputeSectorStrength(watchlist).ToDictionary(s => s.Sector, StringComparer.OrdinalIgnoreCase);
 
         var (evoExp, optRes, preferEvo) = SelectFreshestAlgoSource(resolvedRegime);
@@ -846,8 +918,7 @@ public class StockDataService : IStockDataService
             ? evoExp.StockReports.ToDictionary(r => r.Symbol, StringComparer.OrdinalIgnoreCase)
             : null;
 
-        // First pass: score all analyzed stocks with technicals + freshest evolution/optimizer approvals
-        var analyzedItems = watchlist.Where(w => w.IsAnalyzed).ToList();
+        // First pass: score all analyzed stocks with technicals + MACD sustainability + Anti-Trap + freshest evolution approvals
         var preliminary = new List<(WatchlistItem Item, StockAnalysisResponse? Analysis, SectorStrengthItem? Sector, StockResearchReport? EvoReport, UnifiedBuyRecommendation BaseRec)>(analyzedItems.Count);
         foreach (var item in analyzedItems)
         {
@@ -869,8 +940,9 @@ public class StockDataService : IStockDataService
             preliminary.Add((item, fullAnalysis, sectorInfo, evoReport, rec));
         }
 
-        // Enrich top 25 candidate stocks with live Internet News Sentiment & Recent Financials in parallel
+        // Efficient enrichment: only fetch live News & Recent Financials for top 25 NON-TRAP, non-AVOID candidates in parallel (10x concurrency)
         var topCandidates = preliminary
+            .Where(x => !x.BaseRec.IsTrapFlagged && x.BaseRec.ActionVerdict != "⛔ AVOID")
             .OrderByDescending(x => x.BaseRec.UnifiedScore)
             .ThenByDescending(x => x.BaseRec.BacktestedAlgoApproved && x.BaseRec.EvolutionEntryTriggeredNow)
             .Take(25)
@@ -881,7 +953,7 @@ public class StockDataService : IStockDataService
         {
             await Parallel.ForEachAsync(
                 topCandidates,
-                new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct },
+                new ParallelOptions { MaxDegreeOfParallelism = 10, CancellationToken = ct },
                 async (cand, token) =>
                 {
                     try
@@ -955,7 +1027,7 @@ public class StockDataService : IStockDataService
             evolutionSummary = "Evolution Lab not completed yet (ranking uses live technicals, entry zones, MTF, news & financials).";
         }
 
-        return new UnifiedBuyRankingsResponse
+        var response = new UnifiedBuyRankingsResponse
         {
             GeneratedAtUtc = DateTime.UtcNow,
             MarketRegime = resolvedRegime,
@@ -970,6 +1042,13 @@ public class StockDataService : IStockDataService
             IsScanning = scanStatus.IsScanning,
             Recommendations = ordered
         };
+
+        if (!scanStatus.IsScanning)
+        {
+            _unifiedRankingsCache[rankingsCacheKey] = (response, analyzedItems.Count, DateTime.UtcNow);
+        }
+
+        return response;
     }
 
     public static UnifiedBuyRecommendation BuildUnifiedRecommendation(
@@ -994,19 +1073,37 @@ public class StockDataService : IStockDataService
 
         int techQuality = bestSignal?.QualityScore.TotalScore ?? item.TradeQualityScore;
         string activeAction = bestSignal?.Action ?? (usePositional ? item.PositionalAction : item.SwingAction);
-        decimal entry = bestSignal?.EntryZone.IdealEntry > 0 ? bestSignal.EntryZone.IdealEntry : (bestSignal?.SuggestedEntry ?? item.Price);
-        decimal rangeMin = bestSignal?.EntryZone.AcceptableRangeMin > 0 ? bestSignal.EntryZone.AcceptableRangeMin : Math.Round(item.Price * 0.992m, 2);
-        decimal rangeMax = bestSignal?.EntryZone.AcceptableRangeMax > 0 ? bestSignal.EntryZone.AcceptableRangeMax : Math.Round(item.Price * 1.008m, 2);
-        decimal noChase = bestSignal?.EntryZone.NoChasePrice > 0 ? bestSignal.EntryZone.NoChasePrice : Math.Round(item.Price * 1.02m, 2);
+        decimal entry = bestSignal?.EntryZone.BestEntryPrice > 0
+            ? bestSignal.EntryZone.BestEntryPrice
+            : (bestSignal?.EntryZone.IdealEntry > 0 ? bestSignal.EntryZone.IdealEntry : (bestSignal?.SuggestedEntry ?? item.Price));
+        decimal distToBestEntryPct = entry > 0m ? Math.Round(((item.Price - entry) / entry) * 100m, 2) : 0m;
+        string bestEntryReason = bestSignal?.EntryZone.BestEntryReason ?? string.Empty;
+        decimal rangeMin = bestSignal?.EntryZone.AcceptableRangeMin > 0 ? bestSignal.EntryZone.AcceptableRangeMin : Math.Round(entry * 0.992m, 2);
+        decimal rangeMax = bestSignal?.EntryZone.AcceptableRangeMax > 0 ? bestSignal.EntryZone.AcceptableRangeMax : Math.Round(entry * 1.008m, 2);
+        decimal noChase = bestSignal?.EntryZone.NoChasePrice > 0 ? bestSignal.EntryZone.NoChasePrice : Math.Round(entry * 1.02m, 2);
         bool isExtended = bestSignal?.EntryZone.IsExtendedAboveNoChase ?? false;
         decimal sl = bestSignal?.StopLoss ?? item.StopLoss;
-        decimal slPct = bestSignal?.StopLossPercent ?? (item.Price > 0 && sl > 0 ? Math.Round((item.Price - sl) / item.Price * 100m, 2) : 0m);
+        decimal slPct = bestSignal?.StopLossPercent ?? (entry > 0 && sl > 0 ? Math.Round((entry - sl) / entry * 100m, 2) : 0m);
         bool exceedsRisk = bestSignal?.ExceedsMaxRiskLimit ?? false;
         decimal t1 = bestSignal?.Target1 ?? item.Target1;
         decimal t2 = bestSignal?.Target2 ?? Math.Round(t1 * 1.04m, 2);
         decimal rrr = bestSignal?.RiskRewardRatio ?? item.RiskReward;
         int mtfAligned = bestSignal?.MultiTimeframe?.AlignedCount ?? 0;
         int mtfTotal = bestSignal?.MultiTimeframe?.TotalCount ?? 3;
+
+        var ind = fullAnalysis?.Indicators;
+        var macdInfo = ind?.MacdCrossover;
+        var trapInfo = ind?.EntryTrap;
+        string macdState = macdInfo?.State ?? "Neutral";
+        string macdVerdict = macdInfo?.SustainabilityVerdict ?? "N/A";
+        int macdScore = macdInfo?.SustainabilityScore ?? 0;
+        string trapRisk = trapInfo?.TrapRisk ?? "Safe Entry Zone";
+        bool isTopTrap = trapInfo?.IsTopBuyingTrap ?? false;
+        bool isKnifeTrap = trapInfo?.IsFallingKnifeTrap ?? false;
+        bool isTrapFlagged = isTopTrap || isKnifeTrap;
+        decimal? adx14 = ind?.Adx14;
+        decimal? mfi14 = ind?.Mfi14;
+        string obvTrend = ind?.ObvTrend ?? "Neutral";
 
         string secRating = sectorInfo?.StrengthRating ?? "Neutral";
         decimal secScore = sectorInfo?.StrengthScore ?? 50m;
@@ -1054,6 +1151,38 @@ public class StockDataService : IStockDataService
         if (exceedsRisk) score -= 7m;
         if (isExtended) score -= 9m;
 
+        // MACD Crossover Sustainability + Anti-Trap Efficiency + ADX/OBV Flow Scoring
+        if (macdInfo != null)
+        {
+            if (macdInfo.IsBullishCrossover && macdInfo.IsLikelyToSustain) score += 7.5m;
+            else if (macdInfo.IsLikelyToSustain && macdInfo.State == "Bullish Continuation") score += 3.5m;
+            else if (macdInfo.IsBullishCrossover && macdInfo.IsLikelyTemporary) score -= 6m;
+            else if (macdInfo.IsBearishCrossover) score -= 7m;
+        }
+        if (isKnifeTrap) score -= 24m;
+        else if (isTopTrap) score -= 14m;
+        else if (trapInfo?.IsChoppyTrap == true) score -= 5m;
+
+        if (adx14.HasValue && adx14.Value >= 20m && (ind?.PlusDi14 ?? 0m) > (ind?.MinusDi14 ?? 0m)
+            && obvTrend is "Accumulation" or "Bullish Divergence")
+        {
+            score += 4m;
+        }
+        else if (obvTrend is "Bearish Divergence" or "Distribution")
+        {
+            score -= 4m;
+        }
+
+        // Entry Efficiency: reward actionable stocks close to Suggested Best Entry; penalize stretched chases
+        if (!isTrapFlagged && distToBestEntryPct >= -0.5m && distToBestEntryPct <= 1.8m)
+        {
+            score += 4.5m;
+        }
+        else if (distToBestEntryPct > 4.0m)
+        {
+            score -= 4m;
+        }
+
         // Incorporate Live Internet News Sentiment & Recent Financials Health
         string newsRating = intelligence?.NewsSentiment?.Rating ?? "Not Scanned";
         int newsScore = intelligence?.NewsSentiment?.SentimentScore ?? 0;
@@ -1079,19 +1208,19 @@ public class StockDataService : IStockDataService
         decimal finalScore = Math.Round(Math.Clamp(score, 1m, 99m), 1);
 
         string verdict;
-        if (isAvoid || finalScore < 42m)
+        if (isAvoid || isKnifeTrap || finalScore < 42m)
         {
             verdict = "⛔ AVOID";
         }
-        else if (isExtended || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
+        else if (isExtended || isTopTrap || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
         {
             verdict = "👀 WAIT PULLBACK";
         }
-        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && evoStatus != "REJECTED" && !severeNewsOrFinRedFlag)
+        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && !isTrapFlagged && evoStatus != "REJECTED" && !severeNewsOrFinRedFlag)
         {
             verdict = "🔥 TOP BUY TODAY";
         }
-        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !severeNewsOrFinRedFlag)
+        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !isTrapFlagged && !severeNewsOrFinRedFlag)
         {
             verdict = "✅ STRONG CANDIDATE";
         }
@@ -1125,6 +1254,16 @@ public class StockDataService : IStockDataService
             reasons.Add($"Financials: {finRating} ({finScore}/100)");
         if (secRating is "Leading" or "Improving")
             reasons.Add($"{secRating} Sector ({item.Sector})");
+        if (macdInfo != null && macdInfo.IsBullishCrossover && macdInfo.IsLikelyToSustain)
+            reasons.Add($"Sustained MACD Cross ({macdScore}%)");
+        else if (macdInfo != null && macdInfo.IsBullishCrossover && macdInfo.IsLikelyTemporary)
+            reasons.Add($"Temporary MACD Cross risk ({macdScore}%)");
+        if (isKnifeTrap)
+            reasons.Add("Falling Knife Trap blocked");
+        else if (isTopTrap)
+            reasons.Add($"Top-Buying Trap — wait near ₹{entry:N1}");
+        if (adx14.HasValue && adx14.Value >= 20m && obvTrend is "Accumulation" or "Bullish Divergence")
+            reasons.Add($"ADX {adx14:N0} + OBV {obvTrend}");
         if (isExtended)
             reasons.Add($"Extended above No-Chase ₹{noChase:N1} — await pullback");
         else if (exceedsRisk)
@@ -1147,10 +1286,21 @@ public class StockDataService : IStockDataService
             PositionalAction = item.PositionalAction,
             SetupType = bestSignal?.SetupType ?? item.SetupType,
             IdealEntry = entry,
+            SuggestedBestEntry = entry,
+            DistanceToBestEntryPct = distToBestEntryPct,
+            BestEntryReason = bestEntryReason,
             EntryRangeMin = rangeMin,
             EntryRangeMax = rangeMax,
             NoChasePrice = noChase,
             IsExtendedAboveNoChase = isExtended,
+            MacdCrossoverState = macdState,
+            MacdSustainabilityVerdict = macdVerdict,
+            MacdSustainabilityScore = macdScore,
+            TrapRisk = trapRisk,
+            IsTrapFlagged = isTrapFlagged,
+            Adx14 = adx14,
+            Mfi14 = mfi14,
+            ObvTrend = obvTrend,
             StopLoss = sl,
             StopLossPercent = slPct,
             ExceedsMaxRiskLimit = exceedsRisk,

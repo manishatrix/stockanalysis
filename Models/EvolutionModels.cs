@@ -376,6 +376,9 @@ public class EvolutionExperimentRecord
     public int CurrentSeedIndex { get; set; }
     public int CurrentGeneration { get; set; }
     public int TotalGenerations { get; set; }
+    public bool IsEliteRefresh { get; set; } // True for fast daily re-evaluation of saved elites
+    public string? SourceEliteExperimentId { get; set; } // Prior experiment whose saved elites were refreshed or warm-started
+    public DateTime? ElitesEvolvedAtUtc { get; set; } // Timestamp of the last full multi-generation evolution
     public string StatusMessage { get; set; } = "Initializing";
     public EvolutionConfig Config { get; set; } = new();
     public UniverseDataReadinessReport? DataReadiness { get; set; }

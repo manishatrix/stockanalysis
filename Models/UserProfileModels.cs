@@ -21,6 +21,7 @@ public class UserPortfolioPosition
     public bool Target1Booked { get; set; } // True after partial profit booking at T1
     public decimal RealizedPartialPnl { get; set; } // Realized P&L booked from T1 scale-out
     public bool PlanLocked { get; set; } // True once entry SL/T1/T2 are frozen
+    public int? ZerodhaGttId { get; set; } // Optional linked Zerodha Kite OCO GTT trigger_id
     public string Notes { get; set; } = string.Empty;
 }
 

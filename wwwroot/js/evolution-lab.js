@@ -32,6 +32,10 @@ function buildEvolutionPayload() {
 }
 
 async function refreshEvolutionLab(includeLists = true) {
+  if (includeLists) {
+    loadHistoricalWarehouseStatus();
+    loadNifty500RuleGaStatus();
+  }
   try {
     const curRes = await fetch('/api/evolution/current');
     let cur = null;
@@ -84,6 +88,26 @@ function clearEvoPoll() {
   if (evoPollTimer) {
     clearTimeout(evoPollTimer);
     evoPollTimer = null;
+  }
+}
+
+async function refreshSavedElitesToday() {
+  const payload = buildEvolutionPayload();
+  const msgEl = document.getElementById('evo-status-msg');
+  try {
+    const res = await fetch('/api/evolution/refresh-elites?ifNotRunning=false&maxAgeDays=365', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to start fast elite refresh (${res.status}).`);
+    }
+    evoWasRunning = true;
+    await refreshEvolutionLab(true);
+  } catch (err) {
+    console.error('Fast elite refresh failed:', err);
+    if (msgEl) msgEl.textContent = `Could not run fast elite refresh: ${err.message}`;
   }
 }
 
@@ -455,4 +479,203 @@ function renderApprovedRegistry(list) {
       <td style="font-size:0.7rem;">${r.genome?.summary || '--'}</td>
     </tr>
   `).join('');
+}
+
+// ==================== LOCAL 1999-2026 WAREHOUSE & SECTION 11-21 12-GENE RULE GA ====================
+
+let ruleGaPollTimer = null;
+
+async function loadHistoricalWarehouseStatus() {
+  const el = document.getElementById('hist-warehouse-summary');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/historical/status', { cache: 'no-store' });
+    if (!res.ok) return;
+    const m = await res.json();
+    const earliest = m.earliestBarDate ? String(m.earliestBarDate).slice(0, 10) : '--';
+    const latest = m.latestBarDate ? String(m.latestBarDate).slice(0, 10) : '--';
+    el.textContent = `📦 Local Warehouse: ${m.totalStoredSymbols || 0} symbols (${m.nifty500CoveredSymbols || 0}/501 Nifty 500) · ${Number(m.totalBarsStored || 0).toLocaleString('en-IN')} bars (${earliest} → ${latest}) · ${m.splitGlitchesRepaired || 0} split glitches repaired · ${m.symbolsStitchedWithYahoo || 0} Yahoo-stitched.`;
+  } catch (err) {
+    console.debug('Historical warehouse status error:', err);
+  }
+}
+
+async function syncHistoricalMissingBars() {
+  const btn = document.getElementById('btn-hist-delta-sync');
+  const el = document.getElementById('hist-warehouse-summary');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Syncing Missing Bars...'; }
+  if (el) el.textContent = 'Syncing ONLY missing recent daily bars from Yahoo Finance into data/historical/symbols/...';
+  try {
+    const res = await fetch('/api/historical/sync?force=true', { method: 'POST' });
+    if (!res.ok) throw new Error(`Sync failed (${res.status})`);
+    const m = await res.json();
+    const earliest = m.earliestBarDate ? String(m.earliestBarDate).slice(0, 10) : '--';
+    const latest = m.latestBarDate ? String(m.latestBarDate).slice(0, 10) : '--';
+    if (el) {
+      el.textContent = `✓ Synced! ${m.totalStoredSymbols} symbols (${earliest} → ${latest}) · +${m.deltaBarsAppendedLastSync || 0} missing bars appended locally.`;
+    }
+  } catch (err) {
+    if (el) el.textContent = `Sync error: ${err.message}`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔄 Sync Missing Bars (Delta)'; }
+  }
+}
+
+async function runNifty500RuleGa() {
+  const btn = document.getElementById('btn-run-rule-ga');
+  const statusEl = document.getElementById('rule-ga-status-bar');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Running 12-Gene GA...'; }
+  try {
+    const range = document.getElementById('evo-range')?.value || 'max';
+    const computeMode = document.getElementById('rga-compute-mode')?.value || 'auto';
+    const preset = document.getElementById('rga-scale-preset')?.value || 'writeup';
+    const popSize = preset === 'heavy' ? 400 : preset === 'writeup' ? 240 : 96;
+    const maxGens = preset === 'heavy' ? 100 : preset === 'writeup' ? 80 : 45;
+    const testMonths = preset === 'heavy' ? 6 : 12;
+
+    const res = await fetch('/api/evolution/rule-ga/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        historicalRange: range,
+        computeMode,
+        populationSize: popSize,
+        maxGenerations: maxGens,
+        trainYears: 5,
+        testMonths,
+        holdoutYears: 3,
+        applyStcgTax20Pct: true,
+        runPermutationNullTest: true,
+        nullTestRepetitions: preset === 'heavy' ? 12 : 8,
+        runPlateauRobustness: true
+      })
+    });
+    const data = await res.json();
+    if (statusEl) statusEl.innerHTML = `<strong>12-Gene Rule GA:</strong> ${escapeHtmlAttr(data.statusMessage || 'Running...')}`;
+    loadNifty500RuleGaStatus();
+  } catch (err) {
+    if (statusEl) statusEl.innerHTML = `<strong>Error:</strong> ${escapeHtmlAttr(err.message)}`;
+    if (btn) { btn.disabled = false; btn.textContent = '🧬 Run 12-Gene Walk-Forward GA'; }
+  }
+}
+
+async function loadNifty500RuleGaStatus() {
+  if (ruleGaPollTimer) { clearTimeout(ruleGaPollTimer); ruleGaPollTimer = null; }
+  const btn = document.getElementById('btn-run-rule-ga');
+  const statusEl = document.getElementById('rule-ga-status-bar');
+  try {
+    const res = await fetch('/api/evolution/rule-ga/latest', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const dev = data.computeDevice;
+    const devTag = dev
+      ? (dev.cudaAvailable
+        ? ` · <span style="color:#34d399; font-weight:700;">⚡ ${escapeHtmlAttr(dev.activeDefaultBackend)}</span>`
+        : ` · <span style="color:#38bdf8;">🖥 ${escapeHtmlAttr(dev.activeDefaultBackend)}</span>`)
+      : '';
+    if (btn) {
+      btn.disabled = Boolean(data.isRunning);
+      btn.textContent = data.isRunning ? '⏳ Running 12-Gene GA...' : '🧬 Run 12-Gene Walk-Forward GA';
+    }
+    if (statusEl) {
+      const msg = (data.statusMessage && data.statusMessage !== 'Idle') ? data.statusMessage : 'Ready to run 12-gene walk-forward validation across 1999–2026.';
+      statusEl.innerHTML = `<strong>12-Gene Rule GA (${data.isRunning ? 'RUNNING' : 'READY'}):</strong> ${escapeHtmlAttr(msg)}${devTag}`;
+    }
+    if (data.report) {
+      renderNifty500RuleGaReport(data.report);
+    }
+    if (data.isRunning) {
+      ruleGaPollTimer = setTimeout(loadNifty500RuleGaStatus, 2500);
+    }
+  } catch (err) {
+    console.debug('Rule GA poll error:', err);
+  }
+}
+
+function renderNifty500RuleGaReport(r) {
+  const wrap = document.getElementById('rule-ga-results-wrap');
+  if (!wrap || !r) return;
+  wrap.hidden = false;
+
+  const oos = r.chainedOosMetrics || {};
+  const ho = r.finalHoldoutMetrics || {};
+  const d2 = r.doubleCostStressMetrics || {};
+  const nt = r.nullTest || null;
+
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  set('rga-oos-sharpe', `${oos.netSharpeRatio ?? '--'} [${oos.bootstrapSharpeCiLow ?? '--'}, ${oos.bootstrapSharpeCiHigh ?? '--'}]`);
+  set('rga-oos-cagr', `${oos.netCagrPct ?? '--'}% / ${oos.afterTaxCagrPct ?? '--'}% AT`);
+  set('rga-holdout', `${ho.netCagrPct ?? '--'}% CAGR · Sh ${ho.netSharpeRatio ?? '--'} (-${ho.maxDrawdownPct ?? '--'}% DD)`);
+  set('rga-dsr', `${oos.deflatedSharpeProbabilityPct ?? '--'}% (${Number(r.totalEvaluationsCount || 0).toLocaleString('en-IN')} evals)`);
+  set('rga-rand-pct', `${r.gaPercentileVsRandom ?? '--'}th pct (Med ${r.randomPortfolioMedianSharpe ?? '--'})`);
+  set('rga-2x-cost', `${d2.netCagrPct ?? '--'}% CAGR · Sh ${d2.netSharpeRatio ?? '--'}`);
+  set('rga-null-test', nt ? `${nt.passedNullTest ? '✓ PASS' : '⚠ FAIL'} (${nt.realValidationFitness} vs P95 ${nt.nullP95Fitness})` : 'Skipped');
+  set('rga-turn-dd', `${oos.annualTurnover ?? '--'}x/yr · -${oos.maxDrawdownPct ?? '--'}% DD · Gap ${r.trainToTestSharpeGap ?? '--'}`);
+
+  const champBox = document.getElementById('rga-champion-box');
+  if (champBox) {
+    const g = r.championGenome || {};
+    const warnHtml = (r.warnings && r.warnings.length > 0)
+      ? `<div style="margin-top:0.3rem; color:#fca5a5;">⚠ ${r.warnings.map(w => escapeHtmlAttr(w)).join(' · ')}</div>`
+      : '';
+    champBox.innerHTML = `
+      <div><b style="color:${r.passedValidationGates ? '#34d399' : '#fbbf24'};">${escapeHtmlAttr(r.honestVerdict || '')}</b></div>
+      <div style="margin-top:0.25rem; color:#cbd5e1;">
+        <b>Compute:</b> ${escapeHtmlAttr(r.computeBackendUsed || 'CPU AVX2')} (${r.elapsedSeconds ?? '--'}s · ${Number(r.evaluationsPerSecond || 0).toLocaleString('en-IN')} evals/sec) ·
+        <b>Span:</b> ${escapeHtmlAttr(r.dataSpan || '')} (${r.totalTradingDays || 0} days, avg ${r.avgEligibleStocksPerDay || 0} eligible/day, ${r.walkForwardWindows?.length || 0} WF windows, Holdout ${escapeHtmlAttr(r.holdoutPeriod || '')}) ·
+        <b>Plateau Med Fit:</b> ${r.plateauMedianFitness ?? '--'} · <b>Seed Conv Dist:</b> ${r.seedConvergenceDistance ?? '--'}
+      </div>
+      <div style="margin-top:0.25rem; font-family:monospace; color:#38bdf8;">
+        K=${g.k}, R=${g.r}D, Stop=${g.stopAtr}ATR, Buffer=${g.rankBuffer}x, BearExp=${Math.round((g.regimeExposure || 0) * 100)}% |
+        w=[M20:${g.wMom20}, M60:${g.wMom60}, RS60:${g.wRs60}, Rev5:${g.wRev5}, Trend:${g.wTrend}, LowVol:${g.wLowVol}, VolSurge:${g.wVolSurge}]
+      </div>
+      ${warnHtml}
+    `;
+  }
+
+  const baseBody = document.getElementById('rga-baselines-tbody');
+  if (baseBody) {
+    const rows = [
+      { name: '🧬 12-Gene Rule GA (Chained OOS)', netCagrPct: oos.netCagrPct, netSharpe: oos.netSharpeRatio, maxDrawdownPct: oos.maxDrawdownPct, annualTurnover: oos.annualTurnover, hl: true },
+      ...(r.baselines || [])
+    ];
+    baseBody.innerHTML = rows.map(b => `
+      <tr style="${b.hl ? 'background:rgba(16,185,129,0.08); font-weight:700;' : ''}">
+        <td>${escapeHtmlAttr(b.name)}</td>
+        <td class="${Number(b.netCagrPct) >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${b.netCagrPct}%</td>
+        <td>${b.netSharpe}</td>
+        <td>-${b.maxDrawdownPct}%</td>
+        <td>${b.annualTurnover}x</td>
+      </tr>
+    `).join('');
+  }
+
+  const regBody = document.getElementById('rga-regimes-tbody');
+  if (regBody) {
+    regBody.innerHTML = (r.regimeBreakdown || []).map(rg => `
+      <tr>
+        <td><b>${escapeHtmlAttr(rg.regime)}</b></td>
+        <td>${rg.tradingDays}</td>
+        <td class="${Number(rg.annualizedReturnPct) >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${rg.annualizedReturnPct}%</td>
+        <td>${rg.netSharpe}</td>
+        <td>-${rg.maxDrawdownPct}%</td>
+      </tr>
+    `).join('');
+  }
+
+  const picksBody = document.getElementById('rga-today-picks-tbody');
+  if (picksBody) {
+    picksBody.innerHTML = (r.todayPortfolioPicks || []).map(p => `
+      <tr onclick="loadStock('${p.symbol}'); switchDashboardTab('analysis');">
+        <td><b>#${p.rank}</b></td>
+        <td><b>${escapeHtmlAttr(p.symbol)}</b><div class="tbl-name">${escapeHtmlAttr(p.companyName || '')}</div></td>
+        <td>${escapeHtmlAttr(p.sector || '')}</td>
+        <td>₹${Number(p.currentPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
+        <td class="portfolio-positive"><b>${p.compositeRuleScore}</b></td>
+        <td>${p.suggestedWeightPct}%</td>
+        <td style="color:var(--bearish);">₹${Number(p.stopLossPrice || 0).toFixed(2)}</td>
+        <td style="font-size:0.7rem;">${p.mom20RankPct}% / ${p.mom60RankPct}% / ${p.rs60RankPct}% / ${p.lowVolRankPct}%</td>
+      </tr>
+    `).join('');
+  }
 }

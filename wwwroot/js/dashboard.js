@@ -35,7 +35,15 @@ let volumeSeries = null;
 let ema20Series = null;
 let ema50Series = null;
 let ema200Series = null;
+let vwap20Series = null;
 let priceLines = [];
+
+// Synchronized MACD Sub-Chart instances
+let macdChart = null;
+let macdLineSeries = null;
+let macdSignalSeries = null;
+let macdHistSeries = null;
+let isSyncingChartRange = false;
 
 let startupEvoSkipped = false;
 let startupEvoCompleted = false;
@@ -50,13 +58,19 @@ function syncBodyModalLock() {
   const evoOpen = !document.getElementById('startup-evolution-overlay')?.hidden;
   const geminiOpen = !document.getElementById('gemini-settings-overlay')?.hidden;
   const editPosOpen = !document.getElementById('edit-position-overlay')?.hidden;
-  document.body.classList.toggle('modal-open', welcomeOpen || evoOpen || geminiOpen || editPosOpen);
+  const zerodhaOpen = !document.getElementById('zerodha-settings-overlay')?.hidden;
+  const zerodhaOrderOpen = !document.getElementById('zerodha-order-overlay')?.hidden;
+  document.body.classList.toggle('modal-open', welcomeOpen || evoOpen || geminiOpen || editPosOpen || zerodhaOpen || zerodhaOrderOpen);
 }
 
 function resizeCandlestickChart() {
   const container = document.getElementById('candlestick-chart-container');
   if (chart && container && container.clientWidth > 0) {
     chart.applyOptions({ width: container.clientWidth });
+  }
+  const macdContainer = document.getElementById('macd-chart-container');
+  if (macdChart && macdContainer && macdContainer.clientWidth > 0) {
+    macdChart.applyOptions({ width: macdContainer.clientWidth });
   }
 }
 
@@ -242,6 +256,7 @@ function normalizePortfolioPositionRecord(p) {
     target1Booked: Boolean(p.target1Booked),
     realizedPartialPnl: Number(p.realizedPartialPnl || 0),
     planLocked: Boolean(p.planLocked || (initSl > 0 && t1 > 0)),
+    zerodhaGttId: Number(p.zerodhaGttId || 0) > 0 ? Math.round(Number(p.zerodhaGttId)) : null,
     notes: String(p.notes || '')
   };
 }
@@ -325,6 +340,7 @@ function persistActiveUserProfileToServer() {
         target1Booked: n.target1Booked,
         realizedPartialPnl: n.realizedPartialPnl,
         planLocked: n.planLocked,
+        zerodhaGttId: n.zerodhaGttId,
         notes: n.notes
       };
     }),
@@ -370,6 +386,7 @@ function formatElapsedTime(ms) {
 }
 
 function updateStartupEvolutionOverlay(data) {
+  const titleEl = document.getElementById('startup-evo-title');
   const badge = document.getElementById('startup-evo-badge');
   const msg = document.getElementById('startup-evo-msg');
   const fill = document.getElementById('startup-evo-progress-fill');
@@ -380,9 +397,16 @@ function updateStartupEvolutionOverlay(data) {
 
   if (!data || !data.hasExperiment) return;
 
+  const isFast = Boolean(data.isEliteRefresh);
+  if (titleEl) {
+    titleEl.textContent = isFast
+      ? '⚡ Fast Daily Elite Refresh (Saved Champions on Today\'s Data)'
+      : '🧬 Running Full Nifty 500 Evolution (Warm-Start)';
+  }
+
   const state = data.lifecycleState || 'RESEARCHING';
   const curGen = Number(data.currentGeneration || 0);
-  const totGen = Math.max(1, Number(data.totalGenerations || 100));
+  const totGen = Math.max(1, Number(data.totalGenerations || (isFast ? 1 : 120)));
   const hist = data.generationHistory || [];
   const latest = hist.length > 0 ? hist[hist.length - 1] : null;
   const dr = data.dataReadinessSummary;
@@ -395,17 +419,17 @@ function updateStartupEvolutionOverlay(data) {
   } else if (state.includes('WALK-FORWARD')) {
     pct = 92;
   } else if (curGen > 0) {
-    pct = Math.min(90, Math.max(8, Math.round(8 + (curGen / totGen) * 82)));
+    pct = isFast ? 68 : Math.min(90, Math.max(8, Math.round(8 + (curGen / totGen) * 82)));
   }
 
   if (badge) {
-    badge.textContent = state;
+    badge.textContent = isFast && data.isRunning ? `FAST REFRESH · ${state}` : state;
     badge.className = `tbl-badge ${state.includes('APPROVED') ? 'strong-buy' : state.includes('REJECTED') ? 'sell' : state.includes('TRAINING') ? 'buy' : 'hold'}`;
   }
-  if (msg) msg.textContent = data.statusMessage || 'Running evolution...';
+  if (msg) msg.textContent = data.statusMessage || (isFast ? 'Evaluating saved elites on today\'s data...' : 'Running evolution...');
   if (fill) fill.style.width = `${pct}%`;
   if (pctEl) pctEl.textContent = `${pct}%`;
-  if (genEl) genEl.textContent = `${curGen} / ${totGen}`;
+  if (genEl) genEl.textContent = isFast ? `Elite Pass (${curGen}/${totGen})` : `${curGen} / ${totGen}`;
   if (stocksEl) stocksEl.textContent = dr ? `${dr.swingEligibleCount} / ${dr.totalConstituents}` : '-- / 501';
   if (fitEl) fitEl.textContent = latest ? `${latest.historicalBestFitness}/100` : '--';
 }
@@ -484,14 +508,15 @@ async function startAndWaitStartupEvolutionBackground() {
       evoLastRunSeedsRaw = (seedsEl.value || '').trim();
     }
 
-    const startRes = await fetch('/api/evolution/start?ifNotRunning=true', {
+    // Startup uses Fast Daily Elite Refresh (re-evaluates saved elites on today's bars in seconds; auto-falls back to full warm-start evolution if elites >7d old)
+    const startRes = await fetch('/api/evolution/refresh-elites?ifNotRunning=true&maxAgeDays=7', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
       body: JSON.stringify(payload)
     });
     if (!startRes.ok) {
-      throw new Error(`Startup evolution failed to launch (${startRes.status}).`);
+      throw new Error(`Startup elite refresh failed to launch (${startRes.status}).`);
     }
     const startData = await startRes.json().catch(() => ({}));
     const startedExperimentId = startData?.experimentId || null;
@@ -509,14 +534,16 @@ async function startAndWaitStartupEvolutionBackground() {
         updateStartupEvolutionOverlay(cur);
         if (bgStatus) {
           bgStatus.textContent = cur.isRunning
-            ? `🧬 Evolution running in background: Gen ${cur.currentGeneration || 0}/${cur.totalGenerations || 120}...`
-            : `✅ Fresh evolution complete — ready for dashboard!`;
+            ? (cur.isEliteRefresh
+                ? `⚡ Fast Daily Refresh: re-scoring saved elites on today's data...`
+                : `🧬 Evolution running in background: Gen ${cur.currentGeneration || 0}/${cur.totalGenerations || 120}...`)
+            : `✅ Fresh elite signals ready for dashboard!`;
         }
         if (!cur.hasExperiment || !cur.isRunning) {
           break;
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 1500));
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
 
     if (!startupEvoSkipped) {
@@ -1122,6 +1149,10 @@ function ratchetPortfolioTrailingStop(id, newStop, reason = '') {
   if (notice) {
     notice.textContent = `↑ Ratcheted Active Stop-Loss for ${pos.symbol} from ₹${currentActive.toFixed(2)} → ₹${targetStop.toFixed(2)}${reason ? ` (${reason})` : ''}.`;
   }
+  // If linked to a Zerodha OCO GTT, sync the trailed SL to Zerodha automatically!
+  if (pos.zerodhaGttId && typeof placeOrUpdateZerodhaGttForPosition === 'function') {
+    placeOrUpdateZerodhaGttForPosition(pos.id);
+  }
 }
 
 function bookPartialTarget1(id) {
@@ -1400,8 +1431,11 @@ function renderPortfolio() {
     const holdTxt = daysHeld !== null
       ? `Held ${daysHeld}d / ${maxDays}d${position.openedAt ? ` · Since ${position.openedAt}` : ''}`
       : `Max hold ${maxDays}d · Click Lock Plan to set date`;
+    const gttTag = position.zerodhaGttId
+      ? `<span class="badge-mini" style="border-color:#f97316; color:#fb923c;">🟠 GTT #${position.zerodhaGttId}</span>`
+      : '';
     tdStock.innerHTML = `
-      <strong>${escapeHtmlAttr(position.symbol)} <span class="badge-mini">${styleBadge}</span> ${lockTag}</strong>
+      <strong>${escapeHtmlAttr(position.symbol)} <span class="badge-mini">${styleBadge}</span> ${lockTag} ${gttTag}</strong>
       <span>${escapeHtmlAttr(position.name || position.symbol)} · ${escapeHtmlAttr(sector)}</span>
       <div class="pos-meta-line">${escapeHtmlAttr(holdTxt)}${position.notes ? ` · ${escapeHtmlAttr(position.notes)}` : ''}</div>
     `;
@@ -1549,6 +1583,21 @@ function renderPortfolio() {
       wrap.appendChild(makeBtn(`↑ Trail SL ₹${suggestedTrail.price.toFixed(1)}`, 'trail', () => ratchetPortfolioTrailingStop(position.id, suggestedTrail.price, suggestedTrail.reason), suggestedTrail.reason));
     }
 
+    if (typeof openZerodhaOrderTicket === 'function') {
+      wrap.appendChild(makeBtn('🔴 Sell (Kite)', 'remove', () => openZerodhaOrderTicket({
+        symbol: position.symbol,
+        side: 'SELL',
+        quantity: Math.max(1, Math.round(qty)),
+        price: price ?? buyPrice,
+        style: posStyle,
+        portfolioPositionId: position.id
+      }), 'Open confirmed Zerodha Kite SELL ticket for this holding'));
+    }
+
+    if (isLocked && typeof placeOrUpdateZerodhaGttForPosition === 'function') {
+      wrap.appendChild(makeBtn(position.zerodhaGttId ? '🟠 Sync GTT' : '🟠 Set GTT', '', () => placeOrUpdateZerodhaGttForPosition(position.id), 'Place or update 2-leg OCO GTT (SL + Target) on Zerodha Kite'));
+    }
+
     wrap.appendChild(makeBtn('✏️ Edit Plan', '', () => openEditPositionModal(position.id), 'Edit frozen Entry, SL, Trailing SL, Target 1, Target 2, and Max Hold Days'));
     wrap.appendChild(makeBtn('✓ Close → Journal', '', () => closePortfolioPositionToJournal(position.id), 'Close remaining shares at current price and log P&L + R-multiple to Trade Journal'));
     wrap.appendChild(makeBtn('Analyze', '', () => {
@@ -1613,7 +1662,7 @@ function initChart() {
   try {
     chart = LightweightCharts.createChart(container, {
       width: container.clientWidth || 800,
-      height: 480,
+      height: 450,
       layout: {
         background: { color: '#121721' },
         textColor: '#94a3b8',
@@ -1650,6 +1699,76 @@ function initChart() {
     ema20Series = chart.addLineSeries({ color: '#06b6d4', lineWidth: 2, title: 'EMA 20' });
     ema50Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 2, title: 'EMA 50' });
     ema200Series = chart.addLineSeries({ color: '#a855f7', lineWidth: 1.5, title: 'EMA 200' });
+    vwap20Series = chart.addLineSeries({
+      color: '#ec4899',
+      lineWidth: 1.5,
+      lineStyle: LightweightCharts.LineStyle.Dotted,
+      title: '20D VWAP'
+    });
+
+    // Synchronized MACD (12, 26, 9) Sub-Chart
+    const macdContainer = document.getElementById('macd-chart-container');
+    if (macdContainer) {
+      macdContainer.innerHTML = '';
+      macdChart = LightweightCharts.createChart(macdContainer, {
+        width: macdContainer.clientWidth || container.clientWidth || 800,
+        height: 165,
+        layout: {
+          background: { color: '#10151f' },
+          textColor: '#94a3b8',
+          fontSize: 11,
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+        },
+        grid: {
+          vertLines: { color: 'rgba(36, 47, 64, 0.35)' },
+          horzLines: { color: 'rgba(36, 47, 64, 0.35)' }
+        },
+        crosshair: {
+          mode: LightweightCharts.CrosshairMode.Normal,
+          vertLine: { color: '#38bdf8', width: 1, style: LightweightCharts.LineStyle.Dotted, labelBackgroundColor: '#0284c7' },
+          horzLine: { color: '#64748b', width: 1, style: LightweightCharts.LineStyle.Dotted, labelBackgroundColor: '#334155' }
+        },
+        rightPriceScale: { borderColor: '#242f40', scaleMargins: { top: 0.14, bottom: 0.14 } },
+        timeScale: { borderColor: '#242f40', timeVisible: true, secondsVisible: false }
+      });
+
+      macdHistSeries = macdChart.addHistogramSeries({
+        priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+        title: 'Hist'
+      });
+      macdLineSeries = macdChart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        title: 'MACD'
+      });
+      macdSignalSeries = macdChart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 1.5,
+        title: 'Signal'
+      });
+      macdLineSeries.createPriceLine({
+        price: 0,
+        color: 'rgba(148, 163, 184, 0.45)',
+        lineWidth: 1,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: '0'
+      });
+
+      // Bidirectional time-scale sync between Price chart and MACD chart
+      chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+        if (isSyncingChartRange || !range || !macdChart) return;
+        isSyncingChartRange = true;
+        try { macdChart.timeScale().setVisibleLogicalRange(range); } catch (e) {}
+        isSyncingChartRange = false;
+      });
+      macdChart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+        if (isSyncingChartRange || !range || !chart) return;
+        isSyncingChartRange = true;
+        try { chart.timeScale().setVisibleLogicalRange(range); } catch (e) {}
+        isSyncingChartRange = false;
+      });
+    }
 
     window.addEventListener('resize', resizeCandlestickChart);
     if (typeof ResizeObserver !== 'undefined') {
@@ -1861,6 +1980,149 @@ function renderStockData(data) {
   document.getElementById('ind-macd').textContent = macdHist != null
     ? `${macdLine?.toFixed(1)} / ${macdHist?.toFixed(1)}`
     : '--';
+
+  const macdStatusEl = document.getElementById('ind-macd-status');
+  const mc = ind.macdCrossover || null;
+  if (macdStatusEl) {
+    if (mc && mc.state && mc.state !== 'Neutral') {
+      const tooltipParts = [];
+      if (mc.summary) tooltipParts.push(mc.summary);
+      if (Array.isArray(mc.supportingFactors) && mc.supportingFactors.length > 0) {
+        tooltipParts.push('✔ ' + mc.supportingFactors.join(' | '));
+      }
+      if (Array.isArray(mc.warningFactors) && mc.warningFactors.length > 0) {
+        tooltipParts.push('⚠ ' + mc.warningFactors.join(' | '));
+      }
+      macdStatusEl.title = tooltipParts.join('\n');
+
+      if (mc.isBullishCrossover) {
+        const ageTxt = mc.barsSinceCrossover === 0 ? 'Today' : `${mc.barsSinceCrossover}D`;
+        if (mc.isLikelyToSustain) {
+          macdStatusEl.className = 'ind-sub macd-sustain';
+          macdStatusEl.textContent = `▲ CROSS (${ageTxt}) · SUSTAIN ${mc.sustainabilityScore}%`;
+        } else if (mc.isLikelyTemporary) {
+          macdStatusEl.className = 'ind-sub macd-temp';
+          macdStatusEl.textContent = `⚠ CROSS (${ageTxt}) · TEMPORARY ${mc.sustainabilityScore}%`;
+        } else {
+          macdStatusEl.className = 'ind-sub macd-confirm';
+          macdStatusEl.textContent = `⏳ CROSS (${ageTxt}) · CONFIRM ${mc.sustainabilityScore}%`;
+        }
+      } else if (mc.state === 'Bullish Continuation') {
+        if (mc.isLikelyToSustain) {
+          macdStatusEl.className = 'ind-sub macd-sustain';
+          macdStatusEl.textContent = `▲ BULLISH · SUSTAIN ${mc.sustainabilityScore}%`;
+        } else if (mc.isLikelyTemporary) {
+          macdStatusEl.className = 'ind-sub macd-temp';
+          macdStatusEl.textContent = `⚠ FADING · TEMP RISK ${mc.sustainabilityScore}%`;
+        } else {
+          macdStatusEl.className = 'ind-sub macd-confirm';
+          macdStatusEl.textContent = `▲ BULLISH · WATCH ${mc.sustainabilityScore}%`;
+        }
+      } else if (mc.isBearishCrossover) {
+        macdStatusEl.className = 'ind-sub macd-bear';
+        macdStatusEl.textContent = '▼ BEARISH CROSS';
+      } else {
+        macdStatusEl.className = 'ind-sub macd-bear';
+        macdStatusEl.textContent = '▼ BEARISH';
+      }
+    } else {
+      macdStatusEl.className = 'ind-sub macd-neutral';
+      macdStatusEl.textContent = '';
+      macdStatusEl.title = '';
+    }
+  }
+
+  // Mirror MACD verdict pill on the MACD sub-chart header
+  const macdChartBadge = document.getElementById('macd-chart-verdict-badge');
+  if (macdChartBadge && macdStatusEl) {
+    macdChartBadge.className = macdStatusEl.className;
+    macdChartBadge.textContent = macdStatusEl.textContent || 'MACD NEUTRAL';
+    macdChartBadge.title = macdStatusEl.title || '';
+  }
+
+  // ADX (14) & DI+ / DI-
+  const adxEl = document.getElementById('ind-adx');
+  const adxSubEl = document.getElementById('ind-adx-sub');
+  if (adxEl) {
+    adxEl.textContent = ind.adx14 != null ? `${Number(ind.adx14).toFixed(1)}` : '--';
+  }
+  if (adxSubEl) {
+    if (ind.adx14 != null && ind.plusDi14 != null && ind.minusDi14 != null) {
+      const buyers = ind.plusDi14 >= ind.minusDi14;
+      const strong = ind.adx14 >= 20;
+      adxSubEl.className = `ind-sub ${strong ? (buyers ? 'macd-sustain' : 'macd-temp') : 'macd-confirm'}`;
+      adxSubEl.textContent = `+DI ${Number(ind.plusDi14).toFixed(0)} / -DI ${Number(ind.minusDi14).toFixed(0)}`;
+      adxSubEl.title = `ADX ${Number(ind.adx14).toFixed(1)} (${strong ? 'Trending' : 'Weak/Choppy'}) · Buyers +DI ${Number(ind.plusDi14).toFixed(1)} vs Sellers -DI ${Number(ind.minusDi14).toFixed(1)}`;
+    } else {
+      adxSubEl.textContent = '';
+    }
+  }
+
+  // 20D VWAP & Extension
+  const vwapEl = document.getElementById('ind-vwap');
+  const vwapSubEl = document.getElementById('ind-vwap-sub');
+  if (vwapEl) vwapEl.textContent = ind.vwap20 != null ? `₹${Number(ind.vwap20).toFixed(1)}` : '--';
+  if (vwapSubEl) {
+    const extV = ind.entryTrap?.extensionFromVwap20Pct;
+    if (extV != null) {
+      vwapSubEl.className = `ind-sub ${extV > 5 ? 'macd-temp' : extV < -3 ? 'macd-bear' : 'macd-sustain'}`;
+      vwapSubEl.textContent = `${extV >= 0 ? '+' : ''}${Number(extV).toFixed(1)}% vs VWAP`;
+      vwapSubEl.title = `Distance from 20D institutional VWAP: ${extV >= 0 ? '+' : ''}${Number(extV).toFixed(2)}%`;
+    } else {
+      vwapSubEl.textContent = '';
+    }
+  }
+
+  // MFI (14) & OBV Flow
+  const mfiEl = document.getElementById('ind-mfi');
+  const obvSubEl = document.getElementById('ind-obv-sub');
+  if (mfiEl) mfiEl.textContent = ind.mfi14 != null ? `${Number(ind.mfi14).toFixed(1)}` : '--';
+  if (obvSubEl) {
+    const obv = ind.obvTrend || 'Neutral';
+    const cls = (obv === 'Accumulation' || obv === 'Bullish Divergence')
+      ? 'macd-sustain'
+      : (obv === 'Bearish Divergence' || obv === 'Distribution')
+        ? 'macd-temp'
+        : 'macd-neutral';
+    obvSubEl.className = `ind-sub ${cls}`;
+    obvSubEl.textContent = `OBV: ${obv}`;
+    obvSubEl.title = `Money Flow Index (14): ${ind.mfi14 ?? '--'} · On-Balance Volume: ${obv}`;
+  }
+
+  // Anti-Trap Guardrail (Top-Buying vs Falling Knife vs Safe)
+  const trapEl = document.getElementById('ind-trap');
+  const trapSubEl = document.getElementById('ind-trap-sub');
+  const trap = ind.entryTrap || null;
+  if (trapEl && trapSubEl) {
+    if (trap) {
+      const tRisk = trap.trapRisk || 'Safe Entry Zone';
+      trapEl.textContent = trap.isTopBuyingTrap
+        ? 'TOP TRAP'
+        : trap.isFallingKnifeTrap
+          ? 'FALLING KNIFE'
+          : trap.isChoppyTrap
+            ? 'CHOPPY'
+            : tRisk === 'Caution'
+              ? 'CAUTION'
+              : 'SAFE ZONE';
+      trapEl.style.color = (trap.isTopBuyingTrap || trap.isFallingKnifeTrap)
+        ? 'var(--bearish)'
+        : (trap.isChoppyTrap || tRisk === 'Caution')
+          ? 'var(--accent-amber)'
+          : 'var(--bullish)';
+      trapSubEl.className = `ind-sub ${(trap.isTopBuyingTrap || trap.isFallingKnifeTrap) ? 'macd-temp' : (trap.isChoppyTrap || tRisk === 'Caution') ? 'macd-confirm' : 'macd-sustain'}`;
+      trapSubEl.textContent = trap.extensionFromEma20Pct != null
+        ? `${trap.extensionFromEma20Pct >= 0 ? '+' : ''}${Number(trap.extensionFromEma20Pct).toFixed(1)}% vs EMA20`
+        : tRisk;
+      const trapTip = [trap.summary || ''];
+      if (Array.isArray(trap.trapWarnings) && trap.trapWarnings.length) trapTip.push('⚠ ' + trap.trapWarnings.join(' | '));
+      if (Array.isArray(trap.safetyConfirmations) && trap.safetyConfirmations.length) trapTip.push('✔ ' + trap.safetyConfirmations.join(' | '));
+      trapSubEl.title = trapTip.filter(Boolean).join('\n');
+    } else {
+      trapEl.textContent = '--';
+      trapSubEl.textContent = '';
+    }
+  }
 
   document.getElementById('ind-ema20').textContent = ind.ema20 != null ? `₹${ind.ema20.toFixed(1)}` : '--';
   document.getElementById('ind-ema50').textContent = ind.ema50 != null ? `₹${ind.ema50.toFixed(1)}` : '--';
@@ -2381,6 +2643,68 @@ function renderTradeSignal() {
   document.getElementById('risk-grade-badge').textContent = `Grade ${signal.riskGrade || 'B'}`;
   document.getElementById('inst-vol-badge').textContent = signal.institutionalVolumeStatus || 'Normal';
 
+  const trapBadge = document.getElementById('signal-trap-badge');
+  if (trapBadge) {
+    const trap = currentStockData.indicators?.entryTrap;
+    if (trap) {
+      trapBadge.hidden = false;
+      trapBadge.title = trap.summary || '';
+      if (trap.isFallingKnifeTrap) {
+        trapBadge.className = 'stat-pill algo-pill rejected';
+        trapBadge.textContent = '🔪 Falling Knife Blocked';
+      } else if (trap.isTopBuyingTrap) {
+        trapBadge.className = 'stat-pill algo-pill rejected';
+        trapBadge.textContent = '🛑 Top-Buying Trap — Wait';
+      } else if (trap.isChoppyTrap) {
+        trapBadge.className = 'stat-pill algo-pill';
+        trapBadge.textContent = '⏳ Choppy Range (Low ADX)';
+      } else {
+        trapBadge.className = 'stat-pill algo-pill approved';
+        trapBadge.textContent = '🛡️ Safe Entry Structure';
+      }
+    } else {
+      trapBadge.hidden = true;
+    }
+  }
+
+  const macdBadge = document.getElementById('signal-macd-badge');
+  if (macdBadge) {
+    const mc = currentStockData.indicators?.macdCrossover;
+    if (mc && (mc.isBullishCrossover || mc.isBearishCrossover || mc.state === 'Bullish Continuation')) {
+      macdBadge.hidden = false;
+      const tipParts = [];
+      if (mc.summary) tipParts.push(mc.summary);
+      if (Array.isArray(mc.supportingFactors) && mc.supportingFactors.length > 0) tipParts.push('✔ ' + mc.supportingFactors.join(' | '));
+      if (Array.isArray(mc.warningFactors) && mc.warningFactors.length > 0) tipParts.push('⚠ ' + mc.warningFactors.join(' | '));
+      macdBadge.title = tipParts.join('\n');
+
+      if (mc.isBullishCrossover) {
+        if (mc.isLikelyToSustain) {
+          macdBadge.className = 'stat-pill algo-pill approved';
+          macdBadge.textContent = `📈 MACD Cross: Likely to Sustain (${mc.sustainabilityScore}%)`;
+        } else if (mc.isLikelyTemporary) {
+          macdBadge.className = 'stat-pill algo-pill rejected';
+          macdBadge.textContent = `⚠️ MACD Cross: Likely Temporary (${mc.sustainabilityScore}%)`;
+        } else {
+          macdBadge.className = 'stat-pill algo-pill';
+          macdBadge.textContent = `⏳ MACD Cross: Needs Confirm (${mc.sustainabilityScore}%)`;
+        }
+      } else if (mc.state === 'Bullish Continuation') {
+        macdBadge.className = `stat-pill algo-pill ${mc.isLikelyToSustain ? 'approved' : mc.isLikelyTemporary ? 'rejected' : ''}`;
+        macdBadge.textContent = mc.isLikelyToSustain
+          ? `📈 MACD Bullish: Sustaining (${mc.sustainabilityScore}%)`
+          : mc.isLikelyTemporary
+            ? `⚠️ MACD Fading: Temporary Risk (${mc.sustainabilityScore}%)`
+            : `📈 MACD Bullish (${mc.sustainabilityScore}%)`;
+      } else {
+        macdBadge.className = 'stat-pill algo-pill rejected';
+        macdBadge.textContent = '📉 MACD Bearish Crossover';
+      }
+    } else {
+      macdBadge.hidden = true;
+    }
+  }
+
   const algoBadge = document.getElementById('signal-algo-badge');
   if (algoBadge) {
     const ac = currentStockData.algoConfirmation;
@@ -2424,7 +2748,27 @@ function renderTradeSignal() {
 
   // Entry-Zone & No-Chase Matrix
   const ez = signal.entryZone || {};
-  document.getElementById('ez-ideal').textContent = `₹${Number(ez.idealEntry ?? signal.suggestedEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+  const bestEntryVal = Number(ez.bestEntryPrice ?? ez.idealEntry ?? signal.suggestedEntry ?? 0);
+  const curLtp = Number(currentStockData.currentPrice || 0);
+  document.getElementById('ez-ideal').textContent = `₹${bestEntryVal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+  const diffEl = document.getElementById('ez-best-diff');
+  if (diffEl && bestEntryVal > 0 && curLtp > 0) {
+    const diffPct = ((bestEntryVal - curLtp) / curLtp) * 100;
+    if (Math.abs(diffPct) < 0.35) {
+      diffEl.textContent = 'At Current Price (In Zone)';
+      diffEl.style.color = 'var(--bullish)';
+    } else if (diffPct < 0) {
+      diffEl.textContent = `${diffPct.toFixed(1)}% below LTP (Pullback)`;
+      diffEl.style.color = '#38bdf8';
+    } else {
+      diffEl.textContent = `+${diffPct.toFixed(1)}% above LTP (Reclaim)`;
+      diffEl.style.color = 'var(--accent-amber)';
+    }
+  }
+  const reasonEl = document.getElementById('ez-best-reason');
+  if (reasonEl) {
+    reasonEl.textContent = ez.bestEntryReason ? `💡 Suggested Best Entry: ${ez.bestEntryReason}` : '';
+  }
   document.getElementById('ez-range').textContent = `₹${Number(ez.acceptableRangeMin ?? 0).toFixed(1)}–₹${Number(ez.acceptableRangeMax ?? 0).toFixed(1)}`;
   document.getElementById('ez-breakout').textContent = `₹${Number(ez.breakoutEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
   document.getElementById('ez-pullback').textContent = `₹${Number(ez.pullbackEntry ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
@@ -2550,6 +2894,56 @@ function renderChartData(data) {
       if (ema20Series) ema20Series.setData(computeEmaSeries(closes, 20));
       if (ema50Series) ema50Series.setData(computeEmaSeries(closes, 50));
       if (ema200Series) ema200Series.setData(computeEmaSeries(closes, 200));
+      if (vwap20Series) vwap20Series.setData(computeRollingVwapSeries(cleanQuotes, 20));
+
+      // Compute & plot synchronized MACD (12, 26, 9) sub-chart + crossover markers on both charts
+      const macdSeriesData = computeMacdSeries(closes);
+      const mcInfo = data.indicators?.macdCrossover || null;
+      const candleMarkers = [];
+      const macdMarkers = [];
+
+      if (macdSeriesData.crossovers.length > 0) {
+        const recentCrosses = macdSeriesData.crossovers.slice(-8);
+        recentCrosses.forEach((cx, idx) => {
+          const isLatest = idx === recentCrosses.length - 1;
+          if (cx.type === 'bullish') {
+            let label = 'MACD ▲';
+            let color = '#10b981';
+            if (isLatest && mcInfo && mcInfo.isBullishCrossover) {
+              if (mcInfo.isLikelyToSustain) {
+                label = `MACD SUSTAIN (${mcInfo.sustainabilityScore}%)`;
+                color = '#10b981';
+              } else if (mcInfo.isLikelyTemporary) {
+                label = `MACD TEMP (${mcInfo.sustainabilityScore}%)`;
+                color = '#f87171';
+              } else {
+                label = `MACD CONFIRM (${mcInfo.sustainabilityScore}%)`;
+                color = '#f59e0b';
+              }
+            }
+            candleMarkers.push({ time: cx.time, position: 'belowBar', color, shape: 'arrowUp', text: label });
+            macdMarkers.push({ time: cx.time, position: 'belowBar', color, shape: 'arrowUp', text: label });
+          } else {
+            candleMarkers.push({ time: cx.time, position: 'aboveBar', color: '#ef4444', shape: 'arrowDown', text: 'MACD ▼' });
+            macdMarkers.push({ time: cx.time, position: 'aboveBar', color: '#ef4444', shape: 'arrowDown', text: 'MACD ▼' });
+          }
+        });
+      }
+
+      if (typeof candleSeries.setMarkers === 'function') {
+        candleSeries.setMarkers(candleMarkers);
+      }
+
+      if (macdChart && macdLineSeries && macdSignalSeries && macdHistSeries) {
+        macdHistSeries.setData(macdSeriesData.histogram);
+        macdLineSeries.setData(macdSeriesData.macd);
+        macdSignalSeries.setData(macdSeriesData.signal);
+        if (typeof macdLineSeries.setMarkers === 'function') {
+          macdLineSeries.setMarkers(macdMarkers);
+        }
+        macdChart.timeScale().fitContent();
+      }
+
       chart.timeScale().fitContent();
       return;
     } catch (e) {
@@ -2629,6 +3023,99 @@ function computeEmaSeries(closes, period) {
   return result;
 }
 
+function computeRollingVwapSeries(quotes, period = 20) {
+  if (!quotes || quotes.length < period) return [];
+  const result = [];
+  for (let i = period - 1; i < quotes.length; i++) {
+    let pv = 0;
+    let vol = 0;
+    for (let j = i - period + 1; j <= i; j++) {
+      const q = quotes[j];
+      const tp = (q.high + q.low + q.close) / 3;
+      const v = q.volume > 0 ? q.volume : 1;
+      pv += tp * v;
+      vol += v;
+    }
+    if (vol > 0) {
+      result.push({ time: quotes[i].dateStr, value: parseFloat((pv / vol).toFixed(2)) });
+    }
+  }
+  return result;
+}
+
+function computeMacdSeries(closes) {
+  const empty = { macd: [], signal: [], histogram: [], crossovers: [] };
+  if (!closes || closes.length < 35) return empty;
+
+  const kFast = 2 / 13;
+  const kSlow = 2 / 27;
+  const kSig = 2 / 10;
+
+  let fast = 0;
+  for (let i = 0; i < 12; i++) fast += closes[i].close;
+  fast /= 12;
+  for (let i = 12; i < 26; i++) fast = (closes[i].close - fast) * kFast + fast;
+
+  let slow = 0;
+  for (let i = 0; i < 26; i++) slow += closes[i].close;
+  slow /= 26;
+
+  const rawMacd = [];
+  for (let i = 26; i < closes.length; i++) {
+    fast = (closes[i].close - fast) * kFast + fast;
+    slow = (closes[i].close - slow) * kSlow + slow;
+    rawMacd.push({ time: closes[i].time, value: fast - slow });
+  }
+  if (rawMacd.length < 9) return empty;
+
+  let sig = 0;
+  for (let i = 0; i < 9; i++) sig += rawMacd[i].value;
+  sig /= 9;
+
+  const macdOut = [];
+  const sigOut = [];
+  const histOut = [];
+  const crossovers = [];
+
+  let prevM = rawMacd[8].value;
+  let prevS = sig;
+  let prevH = prevM - prevS;
+
+  macdOut.push({ time: rawMacd[8].time, value: parseFloat(prevM.toFixed(2)) });
+  sigOut.push({ time: rawMacd[8].time, value: parseFloat(prevS.toFixed(2)) });
+  histOut.push({ time: rawMacd[8].time, value: parseFloat(prevH.toFixed(2)), color: prevH >= 0 ? 'rgba(16, 185, 129, 0.75)' : 'rgba(239, 68, 68, 0.75)' });
+
+  for (let i = 9; i < rawMacd.length; i++) {
+    const m = rawMacd[i].value;
+    sig = (m - sig) * kSig + sig;
+    const h = m - sig;
+    const t = rawMacd[i].time;
+
+    macdOut.push({ time: t, value: parseFloat(m.toFixed(2)) });
+    sigOut.push({ time: t, value: parseFloat(sig.toFixed(2)) });
+
+    let histColor;
+    if (h >= 0) {
+      histColor = h >= prevH ? 'rgba(16, 185, 129, 0.90)' : 'rgba(16, 185, 129, 0.42)';
+    } else {
+      histColor = h <= prevH ? 'rgba(239, 68, 68, 0.90)' : 'rgba(239, 68, 68, 0.42)';
+    }
+    histOut.push({ time: t, value: parseFloat(h.toFixed(2)), color: histColor });
+
+    if (m > sig && prevM <= prevS) {
+      crossovers.push({ time: t, type: 'bullish', macd: m, signal: sig, hist: h });
+    } else if (m < sig && prevM >= prevS) {
+      crossovers.push({ time: t, type: 'bearish', macd: m, signal: sig, hist: h });
+    }
+
+    prevM = m;
+    prevS = sig;
+    prevH = h;
+  }
+
+  return { macd: macdOut, signal: sigOut, histogram: histOut, crossovers };
+}
+
 function updateChartPriceLines(signal) {
   if (!candleSeries) return;
 
@@ -2637,17 +3124,42 @@ function updateChartPriceLines(signal) {
   });
   priceLines = [];
 
-  const entry = signal.suggestedEntry || 0;
+  const entry = signal.entryZone?.bestEntryPrice || signal.entryZone?.idealEntry || signal.suggestedEntry || 0;
+  const pullback = signal.entryZone?.pullbackEntry || 0;
   const noChase = signal.entryZone?.noChasePrice || 0;
   const sl = signal.stopLoss || 0;
   const t1 = signal.target1 || 0;
   const t2 = signal.target2 || 0;
 
   if (entry > 0) {
-    priceLines.push(candleSeries.createPriceLine({ price: entry, color: '#3b82f6', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true, title: 'IDEAL ENTRY' }));
+    priceLines.push(candleSeries.createPriceLine({
+      price: entry,
+      color: '#38bdf8',
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: 'BEST ENTRY'
+    }));
   }
-  if (noChase > 0 && noChase !== entry) {
-    priceLines.push(candleSeries.createPriceLine({ price: noChase, color: '#38bdf8', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.SparseDotted, axisLabelVisible: true, title: 'NO CHASE' }));
+  if (pullback > 0 && Math.abs(pullback - entry) / Math.max(1, entry) > 0.008) {
+    priceLines.push(candleSeries.createPriceLine({
+      price: pullback,
+      color: '#60a5fa',
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dotted,
+      axisLabelVisible: true,
+      title: 'PULLBACK'
+    }));
+  }
+  if (noChase > 0 && Math.abs(noChase - entry) / Math.max(1, entry) > 0.005) {
+    priceLines.push(candleSeries.createPriceLine({
+      price: noChase,
+      color: '#fb923c',
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.SparseDotted,
+      axisLabelVisible: true,
+      title: 'NO CHASE'
+    }));
   }
   if (sl > 0) {
     priceLines.push(candleSeries.createPriceLine({ price: sl, color: '#ef4444', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: 'STOP LOSS' }));

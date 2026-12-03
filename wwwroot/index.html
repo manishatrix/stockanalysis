@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
-  <link rel="stylesheet" href="/css/dashboard.css?v=20261130">
+  <link rel="stylesheet" href="/css/dashboard.css?v=20261202">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -77,6 +77,180 @@
         <button type="button" class="portfolio-action-button remove" onclick="clearGeminiKey()">Remove Key</button>
         <button type="button" class="btn-table-action" onclick="closeGeminiSettingsModal()">Close</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Zerodha Kite Connect v3 Settings & Account Modal (Free Personal Tier) -->
+  <div id="zerodha-settings-overlay" class="user-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="zerodha-modal-title" hidden>
+    <div class="user-welcome-card" style="width:min(680px, 100%);">
+      <div class="welcome-brand">
+        <div class="brand-logo" style="width:42px; height:42px; font-size:1.25rem; background:linear-gradient(135deg,#f97316 0%,#ef4444 100%);">K</div>
+        <div>
+          <h1 id="zerodha-modal-title">Zerodha Kite Connect (Free Personal Tier)</h1>
+          <p>Place NSE/BSE CNC orders, attach &amp; trail 2-leg OCO GTTs, and sync your real Zerodha holdings into <b>My Portfolio</b>. Quotes stay on Yahoo Finance (₹0/mo Kite Personal tier).</p>
+        </div>
+      </div>
+
+      <div id="zerodha-status-msg" class="portfolio-notice" style="font-weight:700;">Checking Zerodha connection...</div>
+
+      <div class="portfolio-guidance" style="font-size:0.74rem; line-height:1.45;">
+        <b>One-Time Setup on <code>developers.kite.trade</code> (Personal Free App · ₹0/mo):</b><br>
+        1. Set Redirect URL to: <code id="zerodha-redirect-url">http://localhost:5000/api/zerodha/callback</code>
+        <button type="button" id="zerodha-copy-redirect-btn" class="btn-link-sm" style="margin-left:0.35rem;" onclick="copyZerodhaRedirectUrl()">Copy</button><br>
+        2. <b>No Static IP? No problem!</b> Use <b>🚀 Place in Zerodha Kite (No Static IP)</b> in any Buy/Sell ticket (opens Zerodha's official pre-filled Kite Publisher popup) AND still sync your real Holdings, Cash &amp; Order Book from any dynamic IP!<br>
+        3. <i>Direct headless API orders &amp; API GTTs</i> only need a Static IP if you later switch off Dry-Run Mode.
+      </div>
+
+      <form class="edit-pos-form" id="zerodha-settings-form" onsubmit="saveZerodhaSettings(event)">
+        <div class="edit-pos-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+          <label>Kite API Key <small id="zerodha-key-hint" style="color:var(--text-dim); font-weight:500;"></small>
+            <input type="text" id="zerodha-api-key-input" placeholder="Paste Kite API Key (leave blank to keep saved)" autocomplete="off">
+          </label>
+          <label>Kite API Secret
+            <input type="password" id="zerodha-api-secret-input" placeholder="Paste Kite API Secret (leave blank to keep saved)" autocomplete="off">
+          </label>
+          <label>Max Order Value Safety Cap (₹)
+            <input type="number" id="zerodha-max-order-input" min="1000" step="1000" value="100000">
+          </label>
+          <div style="display:flex; flex-direction:column; gap:0.4rem; justify-content:center; font-size:0.76rem; color:#e2e8f0; padding-top:0.5rem;">
+            <label style="flex-direction:row; align-items:center; gap:0.45rem; cursor:pointer; color:#fcd34d;">
+              <input type="checkbox" id="zerodha-dryrun-toggle" checked style="width:auto;">
+              <span>🧪 Dry-Run Simulation Mode (uncheck for LIVE orders)</span>
+            </label>
+            <label style="flex-direction:row; align-items:center; gap:0.45rem; cursor:pointer; color:#e2e8f0;">
+              <input type="checkbox" id="zerodha-autogtt-toggle" checked style="width:auto;">
+              <span>Auto-select 2-Leg OCO GTT (SL + Target 1) on Buy</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="startup-evo-actions" style="margin-top:0.75rem;">
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="submit" class="btn-search" id="zerodha-save-btn">Save Zerodha Settings</button>
+            <button type="button" class="btn-search" id="zerodha-login-btn" style="background:#f97316;" onclick="launchZerodhaOAuthLogin()" disabled>🔑 Login with Zerodha Kite</button>
+            <button type="button" class="portfolio-action-button remove" id="zerodha-disconnect-btn" onclick="disconnectZerodhaSession()" hidden>Disconnect</button>
+          </div>
+          <button type="button" class="btn-table-action" onclick="closeZerodhaModal()">Close</button>
+        </div>
+      </form>
+
+      <!-- Live Connected Account Snapshot -->
+      <div id="zerodha-account-section" style="border-top:1px solid var(--border-color); padding-top:0.8rem; display:flex; flex-direction:column; gap:0.65rem;" hidden>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+          <span class="section-head">Live Zerodha Account</span>
+          <div style="display:flex; gap:0.45rem;">
+            <button type="button" class="btn-table-action" onclick="loadZerodhaAccountOverview()">↻ Refresh</button>
+            <button type="button" class="btn-search" style="font-size:0.74rem; padding:0.35rem 0.7rem;" onclick="syncZerodhaHoldingsToPortfolio(this)">📥 Sync Zerodha Holdings → My Portfolio</button>
+          </div>
+        </div>
+        <div id="zk-account-error" class="welcome-error" hidden></div>
+        <div class="startup-evo-kpis">
+          <div class="startup-evo-kpi"><span>Available Cash</span><strong id="zk-avail-cash">--</strong></div>
+          <div class="startup-evo-kpi"><span>CNC Holdings</span><strong id="zk-holdings-count">--</strong></div>
+          <div class="startup-evo-kpi"><span>Active GTTs</span><strong id="zk-gtts-count">--</strong></div>
+        </div>
+        <div>
+          <div class="section-head" style="margin-bottom:0.35rem;">Today's Zerodha Orders</div>
+          <div id="zk-recent-orders" class="events-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2-Step Confirmed Zerodha Order Ticket Modal -->
+  <div id="zerodha-order-overlay" class="user-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="zo-title" hidden>
+    <div class="user-welcome-card" style="width:min(620px, 100%);">
+      <div class="welcome-brand">
+        <div class="brand-logo" style="width:42px; height:42px; font-size:1.25rem; background:linear-gradient(135deg,#f97316 0%,#10b981 100%);">₹</div>
+        <div>
+          <h1 id="zo-title">Zerodha Order Ticket</h1>
+          <p>Review all order parameters carefully before confirming. Orders are never placed automatically.</p>
+        </div>
+      </div>
+
+      <div id="zo-mode-banner" class="portfolio-guidance"></div>
+
+      <form class="edit-pos-form" id="zerodha-order-form" onsubmit="submitZerodhaOrderTicket(event)">
+        <div class="edit-pos-grid">
+          <label>Symbol
+            <input type="text" id="zo-symbol" required readonly>
+          </label>
+          <label>Exchange
+            <select id="zo-exchange">
+              <option value="NSE" selected>NSE</option>
+              <option value="BSE">BSE</option>
+            </select>
+          </label>
+          <label>Side
+            <select id="zo-side" onchange="onZerodhaOrderFieldChange()">
+              <option value="BUY">BUY</option>
+              <option value="SELL">SELL</option>
+            </select>
+          </label>
+          <label>Product
+            <select id="zo-product">
+              <option value="CNC" selected>CNC (Delivery)</option>
+              <option value="MIS">MIS (Intraday)</option>
+            </select>
+          </label>
+          <label>Order Type
+            <select id="zo-ordertype" onchange="onZerodhaOrderFieldChange()">
+              <option value="LIMIT" selected>LIMIT</option>
+              <option value="MARKET">MARKET</option>
+              <option value="SL">SL (Limit)</option>
+              <option value="SL-M">SL-M (Market)</option>
+            </select>
+          </label>
+          <label>Session Variety
+            <select id="zo-variety">
+              <option value="regular" selected>Regular (Market Open)</option>
+              <option value="amo">AMO (After-Market)</option>
+            </select>
+          </label>
+          <label>Quantity (shares)
+            <input type="number" id="zo-qty" min="1" step="1" value="1" oninput="onZerodhaOrderFieldChange()" required>
+          </label>
+          <label>Limit Price (₹)
+            <input type="number" id="zo-price" min="0.05" step="0.05" oninput="onZerodhaOrderFieldChange()">
+          </label>
+          <label>Trigger Price (SL only)
+            <input type="number" id="zo-trigger" min="0.05" step="0.05">
+          </label>
+        </div>
+
+        <div id="zo-est-value" style="margin-top:0.55rem; font-size:0.8rem; font-weight:700; color:#38bdf8;">Est. Order Value: --</div>
+
+        <div id="zo-gtt-wrap" style="margin-top:0.65rem; padding:0.7rem; border-radius:8px; background:#0f1522; border:1px solid var(--border-color);">
+          <label style="flex-direction:row; align-items:center; gap:0.45rem; cursor:pointer; color:#e2e8f0; margin-bottom:0.5rem;">
+            <input type="checkbox" id="zo-attach-gtt" checked style="width:auto;">
+            <span>🟠 Attach 2-Leg OCO GTT on Zerodha (Stop-Loss + Target 1)</span>
+          </label>
+          <div class="edit-pos-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+            <label>GTT Stop-Loss Trigger (₹)
+              <input type="number" id="zo-gtt-sl" min="0.05" step="0.05">
+            </label>
+            <label>GTT Target 1 Trigger (₹)
+              <input type="number" id="zo-gtt-t1" min="0.05" step="0.05">
+            </label>
+          </div>
+        </div>
+
+        <label id="zo-add-portfolio-wrap" style="flex-direction:row; align-items:center; gap:0.45rem; cursor:pointer; color:#cbd5e1; margin-top:0.55rem; font-size:0.76rem;">
+          <input type="checkbox" id="zo-add-portfolio" checked style="width:auto;">
+          <span>🔒 Also add &amp; lock this position in My Portfolio (links Zerodha GTT ID)</span>
+        </label>
+
+        <div id="zo-result-msg" class="portfolio-notice" style="margin-top:0.6rem; font-weight:700;" hidden></div>
+
+        <div class="startup-evo-actions" style="margin-top:0.75rem;">
+          <button type="button" class="btn-table-action" onclick="openZerodhaModal()">⚙️ Zerodha Settings</button>
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="button" class="btn-table-action" onclick="closeZerodhaOrderTicket()">Close</button>
+            <button type="button" class="btn-search" id="zo-publisher-btn" style="background:#f97316;" onclick="submitZerodhaKitePublisher()">🚀 Place in Zerodha Kite (No Static IP)</button>
+            <button type="submit" class="btn-search" id="zo-submit-btn">API Order</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -251,6 +425,8 @@
 
       <button type="button" class="btn-table-action" id="btn-gemini-ai-settings" style="padding:0.35rem 0.65rem; font-size:0.72rem; white-space:nowrap;" onclick="openGeminiSettingsModal()" title="Configure Google Gemini API key for AI news sentiment and entry ratings">✨ Gemini AI</button>
 
+      <button type="button" class="btn-table-action" id="btn-zerodha-broker" style="padding:0.35rem 0.65rem; font-size:0.72rem; white-space:nowrap;" onclick="openZerodhaModal()" title="Connect Zerodha Kite Free Personal Tier for live orders, OCO GTTs & holdings sync">🟠 Connect Zerodha</button>
+
       <div class="market-status-box" id="market-status-box">
         <div class="status-dot" id="market-status-dot"></div>
         <div>
@@ -405,6 +581,8 @@
               <span class="legend-item"><span class="legend-color" style="background:#06b6d4;"></span> EMA 20</span>
               <span class="legend-item"><span class="legend-color" style="background:#f59e0b;"></span> EMA 50</span>
               <span class="legend-item"><span class="legend-color" style="background:#a855f7;"></span> EMA 200</span>
+              <span class="legend-item"><span class="legend-color" style="background:#ec4899;"></span> 20D VWAP</span>
+              <span class="legend-item"><span class="legend-color" style="background:#38bdf8;"></span> Best Entry</span>
               <span class="legend-item"><span class="legend-color" style="background:#10b981;"></span> Target</span>
               <span class="legend-item"><span class="legend-color" style="background:#ef4444;"></span> Stop Loss</span>
             </div>
@@ -419,7 +597,21 @@
 
         <div id="candlestick-chart-container"></div>
 
-        <!-- Technical Indicator Matrix -->
+        <!-- Synchronized MACD (12, 26, 9) Crossover & Histogram Sub-Chart -->
+        <div class="macd-chart-wrap" id="macd-chart-wrap">
+          <div class="macd-chart-header">
+            <div style="display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+              <span class="macd-chart-title">MACD (12, 26, 9) Crossover &amp; Sustainability</span>
+              <span class="legend-item"><span class="legend-color" style="background:#38bdf8;"></span> MACD Line</span>
+              <span class="legend-item"><span class="legend-color" style="background:#f59e0b;"></span> Signal Line</span>
+              <span class="legend-item"><span class="legend-color" style="background:#10b981;"></span> Expanding Hist</span>
+            </div>
+            <span id="macd-chart-verdict-badge" class="ind-sub macd-neutral" style="margin-top:0;">--</span>
+          </div>
+          <div id="macd-chart-container"></div>
+        </div>
+
+        <!-- Technical Indicator Matrix (10 Institutional & Anti-Trap Metrics) -->
         <div class="indicators-strip">
           <div class="ind-cell">
             <div class="ind-lbl">RSI (14)</div>
@@ -428,6 +620,22 @@
           <div class="ind-cell">
             <div class="ind-lbl">MACD (12,26,9)</div>
             <div class="ind-val" id="ind-macd">--</div>
+            <div class="ind-sub" id="ind-macd-status"></div>
+          </div>
+          <div class="ind-cell">
+            <div class="ind-lbl">ADX (14) / DI</div>
+            <div class="ind-val" id="ind-adx">--</div>
+            <div class="ind-sub" id="ind-adx-sub"></div>
+          </div>
+          <div class="ind-cell">
+            <div class="ind-lbl">20D VWAP</div>
+            <div class="ind-val" id="ind-vwap">--</div>
+            <div class="ind-sub" id="ind-vwap-sub"></div>
+          </div>
+          <div class="ind-cell">
+            <div class="ind-lbl">MFI (14) &amp; OBV</div>
+            <div class="ind-val" id="ind-mfi">--</div>
+            <div class="ind-sub" id="ind-obv-sub"></div>
           </div>
           <div class="ind-cell">
             <div class="ind-lbl">EMA 20 (Swing)</div>
@@ -440,6 +648,11 @@
           <div class="ind-cell">
             <div class="ind-lbl">ATR 14 (Risk Sizing)</div>
             <div class="ind-val" id="ind-atr">--</div>
+          </div>
+          <div class="ind-cell">
+            <div class="ind-lbl">Anti-Trap Guardrail</div>
+            <div class="ind-val" id="ind-trap">--</div>
+            <div class="ind-sub" id="ind-trap-sub"></div>
           </div>
           <div class="ind-cell">
             <div class="ind-lbl">Market Stage</div>
@@ -537,6 +750,8 @@
             <span class="stat-pill grade-badge" id="risk-grade-badge">Grade --</span>
             <span class="stat-pill ev-badge" id="ev-metric">--% EV</span>
             <span class="stat-pill inst-badge" id="inst-vol-badge">Volume Activity</span>
+            <span class="stat-pill algo-pill" id="signal-trap-badge" hidden>🛡️ Trap Check</span>
+            <span class="stat-pill algo-pill" id="signal-macd-badge" hidden>📈 MACD: --</span>
             <span class="stat-pill algo-pill" id="signal-algo-badge" hidden>🧬 Algo: --</span>
             <span class="stat-pill" id="signal-news-badge" hidden>📰 News: --</span>
             <span class="stat-pill" id="signal-fin-badge" hidden>📊 Financials: --</span>
@@ -570,12 +785,13 @@
             <span id="ez-status-badge" class="badge-mini">In Zone</span>
           </div>
           <div class="ez-grid">
-            <div class="ez-cell"><span>Ideal Entry</span><b id="ez-ideal">₹--</b></div>
+            <div class="ez-cell ez-best-cell"><span>Best Entry (Limit)</span><b id="ez-ideal">₹--</b><small id="ez-best-diff" class="ez-best-diff"></small></div>
             <div class="ez-cell"><span>Acceptable Range</span><b id="ez-range">₹--</b></div>
             <div class="ez-cell"><span>Breakout Trigger</span><b id="ez-breakout">₹--</b></div>
             <div class="ez-cell"><span>Pullback Entry</span><b id="ez-pullback">₹--</b></div>
             <div class="ez-cell ez-nochase"><span>No-Chase Limit</span><b id="ez-nochase">₹--</b></div>
           </div>
+          <div id="ez-best-reason" class="ez-best-reason"></div>
         </div>
 
         <!-- Target & Exit Price Levels -->
@@ -627,10 +843,11 @@
             <div><span>Allocation</span><strong id="ps-alloc">--%</strong></div>
           </div>
           <div id="ps-guidance" class="ps-guidance">Configure trading capital to calculate exact share quantity.</div>
-          <div class="signal-actions-row">
+          <div class="signal-actions-row" style="flex-wrap:wrap;">
+            <button type="button" class="btn-search" style="flex:1; background:#10b981;" onclick="openZerodhaBuyForCurrentStock()">🟢 Buy (Zerodha)</button>
             <button type="button" class="btn-search" style="flex:1;" onclick="createPaperTradeFromCurrentSignal()">📝 Paper Trade</button>
             <button type="button" class="btn-table-action" style="flex:1; padding:0.5rem;" onclick="addCurrentStockToPortfolio(this)">+ Add Position</button>
-            <button type="button" class="btn-table-action" style="flex:1; padding:0.5rem;" onclick="openQuickAlertFromCurrentStock()">🔔 Set Alert</button>
+            <button type="button" class="btn-table-action" style="padding:0.5rem;" onclick="openQuickAlertFromCurrentStock()">🔔 Alert</button>
             <button type="button" class="btn-table-action" style="padding:0.5rem;" onclick="runBacktestForCurrentStock()">📈 Backtest</button>
           </div>
         </div>
@@ -1004,7 +1221,10 @@
         <h1>My Portfolio &amp; Capital Risk Management <span id="portfolio-owner-badge" class="badge-mini" style="vertical-align:middle; margin-left:0.4rem;">--</span></h1>
         <p>Positions, risk limits, paper trades &amp; alerts are stored on this server under your name so they persist across all devices.</p>
       </div>
-      <button class="btn-search portfolio-refresh" id="portfolio-refresh" type="button" onclick="refreshPortfolio()">Refresh prices</button>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <button class="btn-table-action" type="button" style="padding:0.55rem 0.85rem; font-size:0.8rem;" onclick="syncZerodhaHoldingsToPortfolio(this)">📥 Sync Zerodha Holdings</button>
+        <button class="btn-search portfolio-refresh" id="portfolio-refresh" type="button" onclick="refreshPortfolio()">Refresh prices</button>
+      </div>
     </div>
 
     <!-- Configurable Capital & Risk Limits -->
@@ -1181,6 +1401,8 @@
         <select id="picks-verdict-filter" class="signal-filter-select" style="width:auto;" onchange="renderUnifiedTopPicks()">
           <option value="actionable" selected>Actionable (Top Buy + Strong Candidates)</option>
           <option value="top-buy">🔥 Top Buy Today Only</option>
+          <option value="macd-sustained">📈 Sustained MACD Crossover Only</option>
+          <option value="safe-no-trap">🛡️ Zero-Trap Safe Buys Only</option>
           <option value="evo-approved">🧬 Evolution Approved Only</option>
           <option value="good-news">🌐 Good / Extremely Good News</option>
           <option value="strong-fin">📊 Excellent / Good Financials</option>
@@ -1203,8 +1425,8 @@
             <th>Stock &amp; Sector</th>
             <th>Verdict</th>
             <th>Conviction Score</th>
-            <th>Mode &amp; Tech Quality</th>
-            <th>Entry Zone / No-Chase</th>
+            <th>Mode · MACD · Trap Check</th>
+            <th>Best Entry / No-Chase</th>
             <th>SL / T1 / T2 (RRR)</th>
             <th>Pos. Size (Your Capital)</th>
             <th>Evolution Validation</th>
@@ -1230,7 +1452,8 @@
         <p>Multi-generation hierarchical evolutionary optimization across all 501 Nifty 500 stocks with Indian delivery charges, walk-forward folds, embargo, untouched holdout validation, and persistent checkpoints.</p>
       </div>
       <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-        <button class="btn-search" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()">▶ Start Evolution</button>
+        <button class="btn-search" id="evo-btn-fast-refresh" type="button" style="background:#10b981;" onclick="refreshSavedElitesToday()" title="Re-score yesterday's saved champion elites on today's latest daily bars (~5–10 sec)">⚡ Fast Daily Elite Refresh</button>
+        <button class="btn-search" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()" title="Run full multi-generation warm-start evolution (weekly or manual)">▶ Full Re-Evolution</button>
         <button class="btn-table-action" id="evo-btn-seeds" type="button" onclick="randomizeEvolutionSeeds()" title="Generate fresh random seeds for new strategy exploration">🎲 New Seeds</button>
         <button class="btn-table-action" id="evo-btn-pause" type="button" onclick="pauseEvolutionExperiment()">⏸ Pause</button>
         <button class="btn-table-action" id="evo-btn-resume" type="button" onclick="resumeEvolutionExperiment()">⏯ Resume</button>
@@ -1261,7 +1484,9 @@
       <label>Seeds (comma sep.) <input id="evo-seeds" type="text" value="20261128, 133742, 424242, 777333"></label>
       <label>History Range
         <select id="evo-range">
-          <option value="5y" selected>5 Years (Full Cycle)</option>
+          <option value="max" selected>Full 1999–2026 (27Y Local Warehouse)</option>
+          <option value="10y">10 Years (Local Warehouse)</option>
+          <option value="5y">5 Years (Fallback Cycle)</option>
           <option value="2y">2 Years</option>
         </select>
       </label>
@@ -1294,6 +1519,74 @@
     <!-- Best Genome & Approval Status -->
     <div class="portfolio-guidance" id="evo-best-genome-box">
       <strong>Best Discovered Strategy &amp; Approval Verdict:</strong> Waiting for evolution run...
+    </div>
+
+    <!-- Local 1999-2026 Warehouse + Section 11-21 12-Gene Nifty 500 Rule GA -->
+    <div class="chart-card" style="padding:1rem; border-color:rgba(56, 189, 248, 0.35);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.6rem; margin-bottom:0.65rem;">
+        <div>
+          <div class="section-head" style="color:#38bdf8;">🧬 Nifty 500 12-Gene Rule-Learning GA (Writeup Sections 11–21) &amp; 1999–2026 Local Warehouse</div>
+          <small id="hist-warehouse-summary" style="color:var(--text-muted); font-size:0.75rem;">Checking local 1999–2026 historical dataset manifest...</small>
+        </div>
+        <div style="display:flex; gap:0.45rem; flex-wrap:wrap; align-items:center;">
+          <select id="rga-compute-mode" class="signal-filter-select" style="width:auto;" title="Auto selects fastest backend (256-bit AVX2 SIMD CPU: ~12,000+ evals/s); Force CUDA GPU runs FP32 on RTX">
+            <option value="auto" selected>⚡ Auto (Fastest: AVX2 SIMD)</option>
+            <option value="cpu">🖥 CPU AVX2 SIMD</option>
+            <option value="gpu">🎮 Force CUDA GPU (FP32)</option>
+          </select>
+          <select id="rga-scale-preset" class="signal-filter-select" style="width:auto;" title="GA search depth preset">
+            <option value="fast">Fast (Pop 96 · 45 Gen)</option>
+            <option value="writeup" selected>Writeup Sec 19 (Pop 240 · 80 Gen)</option>
+            <option value="heavy">Heavy RTX GPU (Pop 400 · 100 Gen)</option>
+          </select>
+          <button class="btn-table-action" id="btn-hist-delta-sync" type="button" onclick="syncHistoricalMissingBars()" title="Fetches ONLY missing recent bars from Yahoo Finance (never re-downloads 27 years)">🔄 Sync Missing Bars (Delta)</button>
+          <button class="btn-search" id="btn-run-rule-ga" type="button" style="background:#0284c7;" onclick="runNifty500RuleGa()" title="Runs 12-gene walk-forward GA with point-in-time liquidity mask, era costs, 20% STCG, DSR, null test, baselines &amp; untouched 3Y holdout">🧬 Run 12-Gene Walk-Forward GA</button>
+        </div>
+      </div>
+
+      <div id="rule-ga-status-bar" class="portfolio-guidance" style="margin-bottom:0.7rem;">
+        <strong>12-Gene Rule GA Status:</strong> Ready. Click <b>🧬 Run 12-Gene Walk-Forward GA</b> to validate across 1999–2026 regimes, baselines, permutation null test &amp; untouched 3Y holdout.
+      </div>
+
+      <div id="rule-ga-results-wrap" hidden>
+        <div class="bt-kpi-grid" style="margin-bottom:0.7rem;">
+          <article class="portfolio-summary-card"><span>Chained OOS Sharpe (95% CI)</span><strong id="rga-oos-sharpe">--</strong></article>
+          <article class="portfolio-summary-card"><span>OOS Net / After-Tax CAGR</span><strong id="rga-oos-cagr">--</strong></article>
+          <article class="portfolio-summary-card"><span>Untouched 3Y Holdout</span><strong id="rga-holdout">--</strong></article>
+          <article class="portfolio-summary-card"><span>Deflated Sharpe Prob (DSR)</span><strong id="rga-dsr">--</strong></article>
+          <article class="portfolio-summary-card"><span>vs Random Portfolios</span><strong id="rga-rand-pct">--</strong></article>
+          <article class="portfolio-summary-card"><span>2x Cost Stress Test</span><strong id="rga-2x-cost">--</strong></article>
+          <article class="portfolio-summary-card"><span>Permutation Null Test</span><strong id="rga-null-test">--</strong></article>
+          <article class="portfolio-summary-card"><span>Turnover · Max DD · Gap</span><strong id="rga-turn-dd">--</strong></article>
+        </div>
+
+        <div id="rga-champion-box" class="portfolio-guidance" style="margin-bottom:0.7rem; font-size:0.76rem;">--</div>
+
+        <div class="bt-charts-grid" style="margin-bottom:0.7rem;">
+          <div class="table-responsive">
+            <div class="section-head" style="margin-bottom:0.35rem;">Mandatory Baselines (Section 20.3)</div>
+            <table class="stock-table">
+              <thead><tr><th>Strategy / Baseline</th><th>Net CAGR</th><th>Net Sharpe</th><th>Max DD</th><th>Turnover</th></tr></thead>
+              <tbody id="rga-baselines-tbody"></tbody>
+            </table>
+          </div>
+          <div class="table-responsive">
+            <div class="section-head" style="margin-bottom:0.35rem;">Regime Stability &amp; Edge Decay (Section 18.5)</div>
+            <table class="stock-table">
+              <thead><tr><th>Regime</th><th>Days</th><th>Ann. Return</th><th>Net Sharpe</th><th>Max DD</th></tr></thead>
+              <tbody id="rga-regimes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="table-responsive" style="max-height:300px; overflow-y:auto;">
+          <div class="section-head" style="margin-bottom:0.35rem;">Today's Top-K 12-Gene Rule Portfolio Picks (Cross-Sectional Ranks)</div>
+          <table class="stock-table">
+            <thead><tr><th>#</th><th>Symbol</th><th>Sector</th><th>LTP</th><th>Rule Score</th><th>Weight %</th><th>ATR Stop</th><th>Mom20 / Mom60 / RS60 / LowVol</th></tr></thead>
+            <tbody id="rga-today-picks-tbody"></tbody>
+          </table>
+        </div>
+      </div>
     </div>
 
     <!-- Fitness Progression Chart & Walk-Forward Diagnostics -->
@@ -1420,9 +1713,10 @@
     </div>
   </section>
 
-  <script src="/js/dashboard.js?v=20261130"></script>
-  <script src="/js/trading-workbench.js?v=20261130"></script>
-  <script src="/js/evolution-lab.js?v=20261130"></script>
-  <script src="/js/top-picks.js?v=20261130"></script>
+  <script src="/js/dashboard.js?v=20261202"></script>
+  <script src="/js/trading-workbench.js?v=20261202"></script>
+  <script src="/js/evolution-lab.js?v=20261203b"></script>
+  <script src="/js/top-picks.js?v=20261202"></script>
+  <script src="/js/zerodha-broker.js?v=20261202b"></script>
 </body>
 </html>

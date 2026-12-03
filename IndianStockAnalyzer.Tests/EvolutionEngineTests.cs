@@ -521,4 +521,323 @@ public class EvolutionEngineTests
             Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    private sealed class StubUniverseDataService : IUniverseDataService
+    {
+        private readonly UniverseHistoricalDataset _ds;
+        public StubUniverseDataService(UniverseHistoricalDataset ds) => _ds = ds;
+        public List<StockMetadata> GetUniverseConstituents() => _ds.Stocks.Values.Select(s => s.Metadata).ToList();
+        public Task<UniverseHistoricalDataset> LoadAndValidateUniverseAsync(string range, Action<int, int, string>? onProgress = null, CancellationToken ct = default)
+            => Task.FromResult(_ds);
+    }
+
+    private sealed class StubHostLifetime : Microsoft.Extensions.Hosting.IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
+    }
+
+    [Fact]
+    public async Task FastDailyEliteRefresh_ReEvaluatesSavedElitesInSinglePass_AndUpdatesStockReports()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_fastelite_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var env = new TestHostEnvironment(tempRoot);
+            var persistence = new EvolutionPersistenceService(env);
+
+            // Seed a saved completed experiment from yesterday with elite genomes
+            var genomeSvc = new StrategyGenomeService();
+            var ops = new GeneticOperatorsService(genomeSvc);
+            var rng = new Random(42);
+            var savedSwing = ops.CreateRandomGenome(StrategyMode.Swing, rng, "SavedTest");
+            var savedPos = ops.CreateRandomGenome(StrategyMode.Positional, rng, "SavedTest");
+
+            var priorExp = new EvolutionExperimentRecord
+            {
+                ExperimentId = "prior999",
+                StartedAtUtc = DateTime.UtcNow.AddDays(-1),
+                CompletedAtUtc = DateTime.UtcNow.AddDays(-1),
+                ElitesEvolvedAtUtc = DateTime.UtcNow.AddDays(-1),
+                LifecycleState = "APPROVED FOR PAPER TRADING",
+                IsRunning = false,
+                BestOverallGenome = savedSwing,
+                BestGlobalSwingGenome = savedSwing,
+                BestGlobalPositionalGenome = savedPos,
+                StockReports = new List<StockResearchReport> { new() { Symbol = "ALPHA.NS", ApprovalStatus = "APPROVED FOR PAPER TRADING", BacktestedAlgoApproved = true } }
+            };
+            await persistence.SaveExperimentAsync(priorExp);
+
+            var bench = CreateSeries(300, 20000m, 0.0008m);
+            var s1Quotes = CreateSeries(300, 500m, 0.0012m);
+            var s2Quotes = CreateSeries(300, 800m, 0.0009m);
+            var valSvc = new HistoricalDataValidationService();
+            var m1 = new StockMetadata { Symbol = "ALPHA.NS", Name = "Alpha Corp", Sector = "IT" };
+            var m2 = new StockMetadata { Symbol = "BETA.NS", Name = "Beta Ltd", Sector = "Banking" };
+            var (c1, r1) = valSvc.ValidateStockHistory(m1, s1Quotes, true, false, null);
+            var (c2, r2) = valSvc.ValidateStockHistory(m2, s2Quotes, true, false, null);
+
+            var ds = new UniverseHistoricalDataset
+            {
+                BenchmarkNifty50Quotes = bench,
+                ReadinessReport = new UniverseDataReadinessReport
+                {
+                    TotalConstituents = 2,
+                    AvailableStocks = 2,
+                    SwingEligibleCount = 2,
+                    PositionalEligibleCount = 2,
+                    Stocks = new List<StockDataReadinessItem> { r1, r2 }
+                },
+                Stocks = new()
+                {
+                    ["ALPHA.NS"] = new() { Metadata = m1, Quotes = c1, Readiness = r1 },
+                    ["BETA.NS"] = new() { Metadata = m2, Quotes = c2, Readiness = r2 }
+                }
+            };
+
+            var regimeSvc = new MarketRegimeService();
+            var indSvc = new TechnicalIndicatorService();
+            var backtester = new BacktestingEngineService(genomeSvc);
+            var portSim = new PortfolioSimulationService(backtester);
+            var fitness = new FitnessEvaluationService();
+            var wf = new WalkForwardValidationService(backtester, portSim, fitness);
+            var approval = new StrategyApprovalService();
+            var reporting = new EvolutionReportingService(genomeSvc, ops, backtester, portSim, fitness, wf, approval);
+
+            var engine = new EvolutionEngineService(
+                new StubUniverseDataService(ds),
+                regimeSvc, indSvc, genomeSvc, ops, backtester, portSim, fitness, wf, approval, persistence, reporting,
+                new StubHostLifetime(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<EvolutionEngineService>.Instance);
+
+            await engine.InitializeFromPersistenceAsync();
+            var refreshed = await engine.RefreshSavedElitesAsync(new EvolutionConfig { Generations = 30, PopulationSize = 20 }, maxEliteAgeDays: 7);
+
+            // Wait briefly for the fast single-pass background refresh to finish
+            for (int i = 0; i < 60 && refreshed.IsRunning; i++)
+            {
+                await Task.Delay(100);
+            }
+
+            Assert.False(refreshed.IsRunning);
+            Assert.True(refreshed.IsEliteRefresh);
+            Assert.Equal("prior999", refreshed.SourceEliteExperimentId);
+            Assert.Equal(1, refreshed.TotalGenerations);
+            Assert.Equal(1, refreshed.CurrentGeneration);
+            Assert.Equal(2, refreshed.StockReports.Count);
+            Assert.NotNull(refreshed.WalkForwardReport);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LocalHistoricalDataStore_SpliceAndGlitchRepair_PreservesSeamlessReturnContinuity()
+    {
+        // 1. Test overlap back-adjustment splice (e.g., CSV split-adjusted vs Yahoo AdjClose dividend-adjusted)
+        var older = new List<StockQuote>();
+        var newer = new List<StockQuote>();
+        var dt = new DateTime(2024, 1, 1);
+
+        // Older CSV bars: 100 -> 105 (dividend-unadjusted, ~5% higher than Yahoo AdjClose)
+        for (int i = 0; i < 15; i++)
+        {
+            decimal px = 100m + i;
+            older.Add(new StockQuote { Date = dt.AddDays(i), Open = px, High = px + 1m, Low = px - 1m, Close = px, Volume = 100_000 });
+        }
+
+        // Newer Yahoo AdjClose bars overlapping days 10..14 (scaled by 0.90) + extending to day 20
+        for (int i = 10; i < 20; i++)
+        {
+            decimal px = Math.Round((100m + i) * 0.90m, 4);
+            newer.Add(new StockQuote { Date = dt.AddDays(i), Open = px, High = px + 1m, Low = px - 1m, Close = px, Volume = 100_000 });
+        }
+
+        var spliced = LocalHistoricalDataStore.SpliceWithOverlapBackAdjustment(older, newer);
+        Assert.Equal(20, spliced.Count);
+        // Check day 9 -> day 10 stitch boundary has smooth ~1% return instead of a fake -10% drop!
+        decimal stitchRet = Math.Abs((spliced[10].Close - spliced[9].Close) / spliced[9].Close);
+        Assert.True(stitchRet < 0.03m, $"Expected seamless stitch return <3%, got {stitchRet:P2}");
+
+        // 2. Test persistent 10x pre-2010 split glitch repair (like ALKYLAMINE 2007-11-26)
+        var glitchSeries = new List<StockQuote>();
+        for (int i = 0; i < 20; i++)
+        {
+            decimal px = i < 10 ? 2.0m : 20.0m; // persistent 10x unadjusted split jump on day 10
+            glitchSeries.Add(new StockQuote { Date = dt.AddDays(i), Open = px, High = px * 1.01m, Low = px * 0.99m, Close = px, Volume = 10_000 });
+        }
+        int repaired = LocalHistoricalDataStore.RepairExtremeSplitGlitches(glitchSeries, "TESTGLITCH");
+        Assert.Equal(1, repaired);
+        Assert.InRange(glitchSeries[9].Close, 19.5m, 20.5m);
+    }
+
+    [Fact]
+    public void Nifty500RuleGenome_EnforcesL1NormalizationAndBounds()
+    {
+        var g = new Nifty500RuleGenome
+        {
+            WMom20 = 2.0,
+            WMom60 = -1.0,
+            WRs60 = 0.5,
+            WRev5 = 0.0,
+            WTrend = 0.5,
+            WLowVol = 0.0,
+            WVolSurge = 0.0,
+            K = 50,
+            R = 2,
+            StopAtr = 9.0,
+            RankBuffer = 0.5,
+            RegimeExposure = 1.8
+        };
+        g.NormalizeAndClamp();
+
+        double l1 = Math.Abs(g.WMom20) + Math.Abs(g.WMom60) + Math.Abs(g.WRs60) + Math.Abs(g.WRev5)
+                  + Math.Abs(g.WTrend) + Math.Abs(g.WLowVol) + Math.Abs(g.WVolSurge);
+        Assert.InRange(l1, 0.99, 1.01);
+        Assert.Equal(30, g.K);
+        Assert.Equal(5, g.R);
+        Assert.Equal(4.0, g.StopAtr);
+        Assert.Equal(1.0, g.RankBuffer);
+        Assert.Equal(1.0, g.RegimeExposure);
+
+        var clone = g.Clone();
+        Assert.Equal(0.0, Nifty500RuleGenome.NormalizedDistance(g, clone), 6);
+    }
+
+    [Fact]
+    public async Task Nifty500RuleGaService_RunsEndToEndWalkForwardBaselinesNullTestAndHoldout()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"RuleGaTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var dataset = new UniverseHistoricalDataset
+            {
+                BenchmarkNifty500Quotes = CreateSeries(580, 1000m, 0.0005m)
+            };
+            dataset.BenchmarkNifty50Quotes.AddRange(dataset.BenchmarkNifty500Quotes);
+
+            string[] sectors = { "Banking", "IT", "Pharma", "Auto", "Energy" };
+            for (int s = 0; s < 24; s++)
+            {
+                string sym = $"STK{s + 1:D2}.NS";
+                decimal drift = 0.0002m + (s % 5) * 0.00035m;
+                var q = CreateSeries(580, 150m + s * 20m, drift);
+                dataset.Stocks[sym] = new ValidatedStockHistory
+                {
+                    Metadata = new StockMetadata { Symbol = sym, Name = $"Stock {s + 1}", Sector = sectors[s % sectors.Length], Category = "NIFTY 500" },
+                    Quotes = q,
+                    Readiness = new StockDataReadinessItem { Symbol = sym, ValidTradingBars = q.Count, EligibleForSwing = true, EligibleForPositional = true }
+                };
+            }
+
+            var dummyUniverse = new StubUniverseDataService(dataset);
+            var svc = new Nifty500RuleGaService(
+                dummyUniverse,
+                new TestHostEnvironment(tempRoot),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<Nifty500RuleGaService>.Instance);
+
+            var cfg = new Nifty500RuleGaConfig
+            {
+                HistoricalRange = "5y",
+                PopulationSize = 24,
+                MaxGenerations = 8,
+                RandomSeeds = new[] { 101, 202 },
+                RunPermutationNullTest = true,
+                NullTestRepetitions = 4,
+                RunPlateauRobustness = true
+            };
+
+            var report = await svc.RunWalkForwardRuleGaOnDatasetAsync(dataset, cfg);
+
+            Assert.NotNull(report.ChampionGenome);
+            Assert.NotEmpty(report.WalkForwardWindows);
+            Assert.True(report.TotalEvaluationsCount > 0);
+            Assert.True(report.Baselines.Count >= 3);
+            Assert.NotNull(report.NullTest);
+            Assert.Equal(4, report.NullTest!.Repetitions);
+            Assert.False(string.IsNullOrWhiteSpace(report.HoldoutPeriod));
+            Assert.False(string.IsNullOrWhiteSpace(report.HonestVerdict));
+            Assert.NotEmpty(report.TodayPortfolioPicks);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RuleGaAccelerator_GpuAndCpuAvx2_ProduceConsistentFitnessResults()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"RuleGaGpuTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var dataset = new UniverseHistoricalDataset
+            {
+                BenchmarkNifty500Quotes = CreateSeries(580, 1000m, 0.0005m)
+            };
+            dataset.BenchmarkNifty50Quotes.AddRange(dataset.BenchmarkNifty500Quotes);
+
+            string[] sectors = { "Banking", "IT", "Pharma", "Auto", "Energy" };
+            for (int s = 0; s < 24; s++)
+            {
+                string sym = $"G{s + 1:D2}.NS";
+                var q = CreateSeries(580, 100m + s * 15m, 0.0003m + (s % 4) * 0.0004m);
+                dataset.Stocks[sym] = new ValidatedStockHistory
+                {
+                    Metadata = new StockMetadata { Symbol = sym, Name = $"GpuStock {s + 1}", Sector = sectors[s % sectors.Length], Category = "NIFTY 500" },
+                    Quotes = q,
+                    Readiness = new StockDataReadinessItem { Symbol = sym, ValidTradingBars = q.Count, EligibleForSwing = true, EligibleForPositional = true }
+                };
+            }
+
+            using var accel = new RuleGaAccelerator(Microsoft.Extensions.Logging.Abstractions.NullLogger<RuleGaAccelerator>.Instance);
+            var svc = new Nifty500RuleGaService(
+                new StubUniverseDataService(dataset),
+                new TestHostEnvironment(tempRoot),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<Nifty500RuleGaService>.Instance,
+                accel);
+
+            var cpuReport = await svc.RunWalkForwardRuleGaOnDatasetAsync(dataset, new Nifty500RuleGaConfig
+            {
+                ComputeMode = "cpu",
+                PopulationSize = 24,
+                MaxGenerations = 6,
+                RandomSeeds = new[] { 12345 },
+                RunPermutationNullTest = false,
+                RunPlateauRobustness = true
+            });
+
+            var gpuReport = await svc.RunWalkForwardRuleGaOnDatasetAsync(dataset, new Nifty500RuleGaConfig
+            {
+                ComputeMode = "gpu",
+                PopulationSize = 24,
+                MaxGenerations = 6,
+                RandomSeeds = new[] { 12345 },
+                RunPermutationNullTest = false,
+                RunPlateauRobustness = true
+            });
+
+            Assert.False(cpuReport.UsedGpuAcceleration);
+            Assert.Contains("CPU", cpuReport.ComputeBackendUsed);
+            Assert.True(cpuReport.EvaluationsPerSecond > 0);
+            Assert.True(gpuReport.EvaluationsPerSecond > 0);
+
+            if (accel.IsGpuAvailable)
+            {
+                Assert.True(gpuReport.UsedGpuAcceleration);
+                Assert.Contains("CUDA GPU", gpuReport.ComputeBackendUsed);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

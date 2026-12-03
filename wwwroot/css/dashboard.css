@@ -558,18 +558,86 @@ body.modal-open {
 
 #candlestick-chart-container {
   width: 100%;
-  height: 480px;
+  height: 450px;
   position: relative;
 }
 
-/* Indicators Strip */
+/* Synchronized MACD Crossover Sub-Chart */
+.macd-chart-wrap {
+  border-top: 1px solid var(--border-color);
+  background: #10151f;
+  display: flex;
+  flex-direction: column;
+}
+
+.macd-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.42rem 1.1rem;
+  border-bottom: 1px solid rgba(36, 47, 64, 0.55);
+  background: #0e131d;
+  font-size: 0.72rem;
+}
+
+.macd-chart-title {
+  font-weight: 700;
+  color: #cbd5e1;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.69rem;
+}
+
+#macd-chart-container {
+  width: 100%;
+  height: 165px;
+  position: relative;
+}
+
+/* Indicators Strip (5 x 2 Institutional Matrix) */
 .indicators-strip {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.75rem;
   padding: 0.9rem 1.25rem;
   border-top: 1px solid var(--border-color);
   background: var(--bg-card);
+}
+
+@media (max-width: 980px) {
+  .indicators-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ez-best-cell {
+  border: 1px solid rgba(56, 189, 248, 0.45) !important;
+  background: rgba(14, 165, 233, 0.09) !important;
+}
+
+.ez-best-cell b {
+  color: #38bdf8;
+}
+
+.ez-best-diff {
+  display: block;
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.ez-best-reason {
+  margin-top: 0.45rem;
+  font-size: 0.71rem;
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
+.ez-best-reason:empty {
+  display: none;
 }
 
 .ind-cell {
@@ -588,6 +656,52 @@ body.modal-open {
   font-size: 0.95rem;
   font-weight: 700;
   margin-top: 0.1rem;
+}
+
+.ind-sub {
+  font-size: 0.67rem;
+  font-weight: 700;
+  margin-top: 0.22rem;
+  line-height: 1.25;
+  display: inline-block;
+  width: fit-content;
+  padding: 0.12rem 0.4rem;
+  border-radius: 4px;
+  cursor: help;
+}
+
+.ind-sub:empty {
+  display: none;
+}
+
+.ind-sub.macd-sustain {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--bullish);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+}
+
+.ind-sub.macd-temp {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+
+.ind-sub.macd-confirm {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--accent-amber);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+
+.ind-sub.macd-bear {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--bearish);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.ind-sub.macd-neutral {
+  background: #1e293b;
+  color: var(--text-muted);
+  border: 1px solid var(--border-color);
 }
 
 /* Trade Signal Card */

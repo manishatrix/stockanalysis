@@ -32,9 +32,12 @@ C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\IndianStockAnaly
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\IndianStockAnalyzer.genruntimeconfig.cache
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\ref\IndianStockAnalyzer.dll
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\IndianSt.2CF7CADA.Up2Date
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\1xhx8m2bfb-{0}-iv4whbhefr-iv4whbhefr.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\al2rfxu5bm-{0}-7sr5fvluwf-7sr5fvluwf.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\agpt65spyd-{0}-egm03brbsa-egm03brbsa.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\606b499rj0-{0}-l5m976rjal-l5m976rjal.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\29c5koz4hq-{0}-5ux2449t3q-5ux2449t3q.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\xzr6z02jbo-{0}-mzpzu9ctvc-mzpzu9ctvc.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\606b499rj0-{0}-50qcqlumki-50qcqlumki.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\xzr6z02jbo-{0}-y2tmrplilo-y2tmrplilo.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\agpt65spyd-{0}-b523wn619u-b523wn619u.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\hmisplid5p-{0}-klwl3oz9dw-klwl3oz9dw.gz
+C:\Users\admin\Desktop\github\stockanalysis\bin\Release\net10.0\ILGPU.dll
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\IndianStockAnalyzer.csproj.AssemblyReference.cache
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\1xhx8m2bfb-{0}-hnd99tvzfj-hnd99tvzfj.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Release\net10.0\compressed\29c5koz4hq-{0}-y4j14l47lv-y4j14l47lv.gz

@@ -30,7 +30,20 @@ public class YahooFinanceMarketDataProvider : IMarketDataProvider
     {
         string eventsQuery = includeExtendedData ? "&events=div,split" : string.Empty;
         string url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&range={Uri.EscapeDataString(range)}{eventsQuery}";
+        return await FetchChartFromUrlAsync(symbol, url, includeExtendedData, ct);
+    }
 
+    public async Task<MarketChartResult> FetchChartPeriodAsync(string symbol, DateTime period1Utc, DateTime period2Utc, CancellationToken ct = default)
+    {
+        long p1 = new DateTimeOffset(DateTime.SpecifyKind(period1Utc, DateTimeKind.Utc)).ToUnixTimeSeconds();
+        long p2 = new DateTimeOffset(DateTime.SpecifyKind(period2Utc, DateTimeKind.Utc)).ToUnixTimeSeconds();
+        if (p2 <= p1) p2 = p1 + 86400;
+        string url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&period1={p1}&period2={p2}";
+        return await FetchChartFromUrlAsync(symbol, url, includeExtendedData: false, ct);
+    }
+
+    private async Task<MarketChartResult> FetchChartFromUrlAsync(string symbol, string url, bool includeExtendedData, CancellationToken ct)
+    {
         using var doc = await SendWithRetryAsync(url, ct);
         var root = doc.RootElement;
         var chart = root.GetProperty("chart");

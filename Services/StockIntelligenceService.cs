@@ -393,8 +393,12 @@ public class StockIntelligenceService : IStockIntelligenceService
         sb.AppendLine();
         sb.AppendLine("== PRICE & TECHNICALS ==");
         sb.AppendLine($"Price: ₹{a.CurrentPrice:N2} ({a.ChangePercent:+0.00;-0.00}%) | 52W Low-High: ₹{a.FiftyTwoWeekLow:N2} - ₹{a.FiftyTwoWeekHigh:N2} | Volume: {a.Volume:N0} ({ind.VolumeRatio:N2}x 20D avg)");
-        sb.AppendLine($"Market Regime: {a.DetectedMarketRegime} | Trend/Stage: {ind.OverallTrend} | RSI(14): {ind.Rsi14?.ToString("N1") ?? "--"} | MACD Hist: {ind.MacdHistogram?.ToString("N2") ?? "--"}");
-        sb.AppendLine($"EMA20: ₹{ind.Ema20?.ToString("N1") ?? "--"} | EMA50: ₹{ind.Ema50?.ToString("N1") ?? "--"} | EMA200: ₹{ind.Ema200?.ToString("N1") ?? "--"} | ATR(14): ₹{ind.Atr14?.ToString("N1") ?? "--"} | Support: ₹{ind.SupportLevel:N1} | Resistance: ₹{ind.ResistanceLevel:N1}");
+        var macdCross = ind.MacdCrossover;
+        string macdCrossText = macdCross != null && !string.IsNullOrWhiteSpace(macdCross.State)
+            ? $" | MACD Cross: {macdCross.State} ({macdCross.SustainabilityVerdict}, {macdCross.SustainabilityScore}/100)"
+            : string.Empty;
+        sb.AppendLine($"Market Regime: {a.DetectedMarketRegime} | Trend/Stage: {ind.OverallTrend} | RSI(14): {ind.Rsi14?.ToString("N1") ?? "--"} | MFI(14): {ind.Mfi14?.ToString("N1") ?? "--"} | ADX(14): {ind.Adx14?.ToString("N1") ?? "--"} (+DI {ind.PlusDi14?.ToString("N1") ?? "--"} / -DI {ind.MinusDi14?.ToString("N1") ?? "--"}) | OBV: {ind.ObvTrend} | MACD Hist: {ind.MacdHistogram?.ToString("N2") ?? "--"}{macdCrossText}");
+        sb.AppendLine($"EMA20: ₹{ind.Ema20?.ToString("N1") ?? "--"} | EMA50: ₹{ind.Ema50?.ToString("N1") ?? "--"} | EMA200: ₹{ind.Ema200?.ToString("N1") ?? "--"} | 20D VWAP: ₹{ind.Vwap20?.ToString("N1") ?? "--"} | Anti-Trap: {ind.EntryTrap?.TrapRisk ?? "Safe"} | ATR(14): ₹{ind.Atr14?.ToString("N1") ?? "--"} | Support: ₹{ind.SupportLevel:N1} | Resistance: ₹{ind.ResistanceLevel:N1}");
         sb.AppendLine($"Swing Model: {sw.Action} | Quality {sw.QualityScore.TotalScore}/100 | Ideal Entry ₹{sw.EntryZone.IdealEntry:N1} | No-Chase ₹{sw.EntryZone.NoChasePrice:N1} (Extended={sw.EntryZone.IsExtendedAboveNoChase}) | SL ₹{sw.StopLoss:N1} (-{sw.StopLossPercent:N1}%) | T1 ₹{sw.Target1:N1} | RRR 1:{sw.RiskRewardRatio:N1} | MTF {sw.MultiTimeframe?.AlignedCount ?? 0}/{sw.MultiTimeframe?.TotalCount ?? 3}");
         sb.AppendLine($"Positional Model: {pos.Action} | Quality {pos.QualityScore.TotalScore}/100 | Ideal Entry ₹{pos.EntryZone.IdealEntry:N1} | No-Chase ₹{pos.EntryZone.NoChasePrice:N1} (Extended={pos.EntryZone.IsExtendedAboveNoChase}) | SL ₹{pos.StopLoss:N1} (-{pos.StopLossPercent:N1}%) | T1 ₹{pos.Target1:N1} | RRR 1:{pos.RiskRewardRatio:N1} | MTF {pos.MultiTimeframe?.AlignedCount ?? 0}/{pos.MultiTimeframe?.TotalCount ?? 3}");
         if (algo != null)

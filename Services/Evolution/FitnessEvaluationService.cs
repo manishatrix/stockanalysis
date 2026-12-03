@@ -82,12 +82,12 @@ public class FitnessEvaluationService : IFitnessEvaluationService
             penalties.Add($"Low stock breadth (-{covPen:N1})");
         }
 
-        // 3. Excessive trading / turnover cost penalty
-        if (primary.TurnoverRatio > 24m)
+        // 3. Excessive annual turnover cost penalty (Section 12.1: cap at 12x annual portfolio turnover)
+        if (primary.TurnoverRatio > 12m)
         {
-            decimal turnPen = Math.Min(15m, (primary.TurnoverRatio - 24m) * 0.4m);
+            decimal turnPen = Math.Min(15m, (primary.TurnoverRatio - 12m) * 0.55m);
             penalty += turnPen;
-            penalties.Add($"High turnover cost (-{turnPen:N1})");
+            penalties.Add($"High annual turnover ({primary.TurnoverRatio:N1}x > 12x cap: -{turnPen:N1})");
         }
 
         // 4. Complexity penalty

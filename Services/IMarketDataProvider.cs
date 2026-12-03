@@ -25,4 +25,6 @@ public interface IMarketDataProvider
     string ProviderName { get; }
     Task<MarketChartResult> FetchChartAsync(string symbol, string range, bool includeExtendedData, CancellationToken ct = default);
     Task<List<StockQuote>> FetchIntradayQuotesAsync(string symbol, string interval = "60m", string range = "1mo", CancellationToken ct = default);
+    Task<MarketChartResult> FetchChartPeriodAsync(string symbol, DateTime period1Utc, DateTime period2Utc, CancellationToken ct = default)
+        => FetchChartAsync(symbol, "1y", includeExtendedData: false, ct);
 }

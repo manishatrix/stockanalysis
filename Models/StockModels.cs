@@ -11,6 +11,51 @@ public class StockQuote
     public decimal? AdjustedClose { get; set; }
 }
 
+public class MacdCrossoverInfo
+{
+    /// <summary>
+    /// Bullish Crossover, Bullish Continuation, Bearish Crossover, Bearish, Neutral
+    /// </summary>
+    public string State { get; set; } = "Neutral";
+    public bool IsBullishCrossover { get; set; }
+    public bool IsBearishCrossover { get; set; }
+    public int? BarsSinceCrossover { get; set; }
+    public decimal? PrevMacdLine { get; set; }
+    public decimal? PrevMacdSignal { get; set; }
+    public decimal? PrevMacdHistogram { get; set; }
+    public bool IsAboveZeroLine { get; set; }
+    public bool IsHistogramExpanding { get; set; }
+    public bool IsMacdRising { get; set; }
+
+    /// <summary>
+    /// Likely to Sustain, Needs Confirmation, Likely Temporary, N/A
+    /// </summary>
+    public string SustainabilityVerdict { get; set; } = "N/A";
+    public bool IsLikelyToSustain { get; set; }
+    public bool IsLikelyTemporary { get; set; }
+    public int SustainabilityScore { get; set; }
+    public string Summary { get; set; } = string.Empty;
+    public List<string> SupportingFactors { get; set; } = new();
+    public List<string> WarningFactors { get; set; } = new();
+}
+
+public class EntryTrapAnalysis
+{
+    /// <summary>
+    /// Safe Entry Zone, Caution, Top-Buying Trap, Falling Knife Trap, Weak/Choppy Trap
+    /// </summary>
+    public string TrapRisk { get; set; } = "Safe Entry Zone";
+    public bool IsTopBuyingTrap { get; set; }
+    public bool IsFallingKnifeTrap { get; set; }
+    public bool IsChoppyTrap { get; set; }
+    public bool IsSafeToBuy { get; set; } = true;
+    public decimal ExtensionFromEma20Pct { get; set; }
+    public decimal ExtensionFromVwap20Pct { get; set; }
+    public string Summary { get; set; } = string.Empty;
+    public List<string> TrapWarnings { get; set; } = new();
+    public List<string> SafetyConfirmations { get; set; } = new();
+}
+
 public class TechnicalIndicators
 {
     public decimal? Ema20 { get; set; }
@@ -20,7 +65,16 @@ public class TechnicalIndicators
     public decimal? MacdLine { get; set; }
     public decimal? MacdSignal { get; set; }
     public decimal? MacdHistogram { get; set; }
+    public MacdCrossoverInfo MacdCrossover { get; set; } = new();
     public decimal? Atr14 { get; set; }
+    public decimal? Adx14 { get; set; }
+    public decimal? PlusDi14 { get; set; }
+    public decimal? MinusDi14 { get; set; }
+    public decimal? Vwap20 { get; set; }
+    public decimal? Mfi14 { get; set; }
+    public string ObvTrend { get; set; } = "Neutral"; // Accumulation, Bullish Divergence, Neutral, Distribution, Bearish Divergence
+    public decimal? ExtensionFromEma20Pct { get; set; }
+    public EntryTrapAnalysis EntryTrap { get; set; } = new();
     public long AvgVolume20 { get; set; }
     public decimal VolumeRatio { get; set; }
     public decimal SupportLevel { get; set; }
@@ -60,13 +114,16 @@ public class TradeQualityScore
 public class EntryZone
 {
     public decimal IdealEntry { get; set; }
+    public decimal BestEntryPrice { get; set; }
+    public decimal DistanceToBestEntryPct { get; set; }
+    public string BestEntryReason { get; set; } = string.Empty;
     public decimal AcceptableRangeMin { get; set; }
     public decimal AcceptableRangeMax { get; set; }
     public decimal BreakoutEntry { get; set; }
     public decimal PullbackEntry { get; set; }
     public decimal NoChasePrice { get; set; }
     public bool IsExtendedAboveNoChase { get; set; }
-    public string EntryStatus { get; set; } = "In Buy Zone"; // In Buy Zone, Pullback Opportunity, Breakout Trigger, Extended - Do Not Chase
+    public string EntryStatus { get; set; } = "In Buy Zone"; // In Buy Zone, Pullback Opportunity, Breakout Trigger, Extended - Do Not Chase, Falling Knife - Await Reclaim
 }
 
 public class TimeframeAlignment
@@ -570,10 +627,21 @@ public class UnifiedBuyRecommendation
     public string PositionalAction { get; set; } = string.Empty;
     public string SetupType { get; set; } = string.Empty;
     public decimal IdealEntry { get; set; }
+    public decimal SuggestedBestEntry { get; set; }
+    public decimal DistanceToBestEntryPct { get; set; }
+    public string BestEntryReason { get; set; } = string.Empty;
     public decimal EntryRangeMin { get; set; }
     public decimal EntryRangeMax { get; set; }
     public decimal NoChasePrice { get; set; }
     public bool IsExtendedAboveNoChase { get; set; }
+    public string MacdCrossoverState { get; set; } = "Neutral";
+    public string MacdSustainabilityVerdict { get; set; } = "N/A";
+    public int MacdSustainabilityScore { get; set; }
+    public string TrapRisk { get; set; } = "Safe Entry Zone";
+    public bool IsTrapFlagged { get; set; }
+    public decimal? Adx14 { get; set; }
+    public decimal? Mfi14 { get; set; }
+    public string ObvTrend { get; set; } = "Neutral";
     public decimal StopLoss { get; set; }
     public decimal StopLossPercent { get; set; }
     public bool ExceedsMaxRiskLimit { get; set; }

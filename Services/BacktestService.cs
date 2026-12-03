@@ -7,18 +7,21 @@ public class BacktestService : IBacktestService
     private readonly IMarketDataProvider _marketDataProvider;
     private readonly ITechnicalAnalysisService _taService;
     private readonly IPositionSizingService _positionSizingService;
+    private readonly ILocalHistoricalDataStore? _localStore;
     private readonly ILogger<BacktestService> _logger;
 
     public BacktestService(
         IMarketDataProvider marketDataProvider,
         ITechnicalAnalysisService taService,
         IPositionSizingService positionSizingService,
-        ILogger<BacktestService> logger)
+        ILogger<BacktestService> logger,
+        ILocalHistoricalDataStore? localStore = null)
     {
         _marketDataProvider = marketDataProvider;
         _taService = taService;
         _positionSizingService = positionSizingService;
         _logger = logger;
+        _localStore = localStore;
     }
 
     public async Task<BacktestResult> RunBacktestAsync(BacktestRequest request, CancellationToken ct = default)
@@ -28,14 +31,36 @@ public class BacktestService : IBacktestService
         request.Symbol = symbol;
         request.Range = range;
 
-        var stockChart = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData: false, ct);
+        List<StockQuote> stockQuotes;
+        if (_localStore != null)
+        {
+            var (localQuotes, _, _, _) = await _localStore.GetOrSyncHistoryAsync(symbol, range, forceDeltaSync: false, ct);
+            stockQuotes = localQuotes.Count >= 40
+                ? localQuotes
+                : (await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData: false, ct)).DailyQuotes;
+        }
+        else
+        {
+            stockQuotes = (await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData: false, ct)).DailyQuotes;
+        }
+
         List<StockQuote>? benchmarkQuotes = null;
         if (request.UseDynamicRegime)
         {
             try
             {
-                var niftyChart = await _marketDataProvider.FetchChartAsync("^NSEI", range, includeExtendedData: false, ct);
-                benchmarkQuotes = niftyChart.DailyQuotes;
+                if (_localStore != null)
+                {
+                    var (benchLocal, _, _, _) = await _localStore.GetOrSyncHistoryAsync("^NSEI", range, forceDeltaSync: false, ct);
+                    benchmarkQuotes = benchLocal.Count >= 40
+                        ? benchLocal
+                        : (await _marketDataProvider.FetchChartAsync("^NSEI", range, includeExtendedData: false, ct)).DailyQuotes;
+                }
+                else
+                {
+                    var niftyChart = await _marketDataProvider.FetchChartAsync("^NSEI", range, includeExtendedData: false, ct);
+                    benchmarkQuotes = niftyChart.DailyQuotes;
+                }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -43,7 +68,7 @@ public class BacktestService : IBacktestService
             }
         }
 
-        return SimulateStrategy(stockChart.DailyQuotes, benchmarkQuotes, request);
+        return SimulateStrategy(stockQuotes, benchmarkQuotes, request);
     }
 
     public BacktestResult SimulateStrategy(List<StockQuote> stockQuotes, List<StockQuote>? benchmarkQuotes, BacktestRequest request)

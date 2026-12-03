@@ -30,12 +30,16 @@ builder.Services.AddSingleton<IFitnessEvaluationService, FitnessEvaluationServic
 builder.Services.AddSingleton<IWalkForwardValidationService, WalkForwardValidationService>();
 builder.Services.AddSingleton<IStrategyApprovalService, StrategyApprovalService>();
 builder.Services.AddSingleton<IEvolutionPersistenceService, EvolutionPersistenceService>();
+builder.Services.AddSingleton<ILocalHistoricalDataStore, LocalHistoricalDataStore>();
+builder.Services.AddSingleton<IRuleGaAccelerator, RuleGaAccelerator>();
 builder.Services.AddSingleton<IEvolutionReportingService, EvolutionReportingService>();
 builder.Services.AddSingleton<IEvolutionEngineService, EvolutionEngineService>();
+builder.Services.AddSingleton<INifty500RuleGaService, Nifty500RuleGaService>();
 
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
 builder.Services.AddSingleton<IBacktestService, BacktestService>();
 builder.Services.AddSingleton<IUserProfilePersistenceService, UserProfilePersistenceService>();
+builder.Services.AddSingleton<IZerodhaKiteService, ZerodhaKiteService>();
 
 // Enable CORS for flexibility
 builder.Services.AddCors(options =>
@@ -239,6 +243,9 @@ app.MapGet("/api/evolution/current", (IEvolutionEngineService evo) =>
         exp.CurrentSeedIndex,
         exp.CurrentGeneration,
         exp.TotalGenerations,
+        exp.IsEliteRefresh,
+        exp.SourceEliteExperimentId,
+        exp.ElitesEvolvedAtUtc,
         exp.StatusMessage,
         exp.Config,
         dataReadinessSummary = exp.DataReadiness == null ? null : new
@@ -276,13 +283,56 @@ app.MapGet("/api/evolution/current", (IEvolutionEngineService evo) =>
 app.MapPost("/api/evolution/start", async ([FromQuery] bool? ifNotRunning, [FromBody] EvolutionConfig? config, IEvolutionEngineService evo, CancellationToken ct) =>
 {
     var exp = await evo.StartExperimentAsync(config, ct, ifNotRunning ?? false);
-    return Results.Ok(new { exp.ExperimentId, exp.LifecycleState, exp.StatusMessage, exp.IsRunning });
+    return Results.Ok(new { exp.ExperimentId, exp.LifecycleState, exp.StatusMessage, exp.IsRunning, exp.IsEliteRefresh });
+});
+
+app.MapPost("/api/evolution/refresh-elites", async ([FromQuery] bool? ifNotRunning, [FromQuery] int? maxAgeDays, [FromBody] EvolutionConfig? config, IEvolutionEngineService evo, CancellationToken ct) =>
+{
+    var exp = await evo.RefreshSavedElitesAsync(config, ct, ifNotRunning ?? false, maxAgeDays ?? 7);
+    return Results.Ok(new { exp.ExperimentId, exp.LifecycleState, exp.StatusMessage, exp.IsRunning, exp.IsEliteRefresh, exp.SourceEliteExperimentId });
 });
 
 app.MapPost("/api/dashboard/refresh-cache", (IStockDataService stockService) =>
 {
     stockService.InvalidateCaches();
     return Results.Ok(new { cleared = true });
+});
+
+// 2.12 Local 1999-2026 Historical Warehouse & Incremental Yahoo Delta Sync
+app.MapGet("/api/historical/status", async (ILocalHistoricalDataStore store, CancellationToken ct) =>
+{
+    var manifest = await store.GetManifestAsync(ct);
+    return Results.Ok(manifest);
+});
+
+app.MapPost("/api/historical/sync", async ([FromQuery] bool? force, ILocalHistoricalDataStore store, IUniverseDataService universe, CancellationToken ct) =>
+{
+    var symbols = universe.GetUniverseConstituents().Select(u => u.Symbol);
+    var manifest = await store.SyncUniverseIncrementalAsync(symbols, forceDeltaSync: force ?? false, ct: ct);
+    return Results.Ok(manifest);
+});
+
+// 2.13 Section 11-21 12-Gene Walk-Forward Nifty 500 Rule-Learning GA (RTX CUDA GPU + AVX2 SIMD)
+app.MapGet("/api/evolution/rule-ga/latest", (INifty500RuleGaService ruleGa, IRuleGaAccelerator accel) =>
+{
+    return Results.Ok(new
+    {
+        isRunning = ruleGa.IsRunning,
+        statusMessage = ruleGa.StatusMessage,
+        computeDevice = accel.DeviceStatus,
+        report = ruleGa.GetLatestReport()
+    });
+});
+
+app.MapPost("/api/evolution/rule-ga/run", ([FromBody] Nifty500RuleGaConfig? config, INifty500RuleGaService ruleGa, IHostApplicationLifetime lifetime) =>
+{
+    if (ruleGa.IsRunning)
+    {
+        return Results.Ok(new { started = false, isRunning = true, statusMessage = ruleGa.StatusMessage });
+    }
+    var cfg = config ?? new Nifty500RuleGaConfig();
+    _ = Task.Run(() => ruleGa.RunWalkForwardRuleGaAsync(cfg, lifetime.ApplicationStopping));
+    return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started 12-Gene Nifty 500 Walk-Forward Rule GA..." });
 });
 
 app.MapPost("/api/evolution/pause", (IEvolutionEngineService evo) =>
@@ -505,6 +555,138 @@ app.MapPost("/api/settings/ai", async ([FromBody] GeminiSettingsRequest req, IAp
         model = settings.GetGeminiModel(),
         source = settings.GetGeminiKeySource()
     });
+});
+
+// 7. Zerodha Kite Connect v3 Broker Integration (Free Personal Tier: Orders, GTT, Holdings, Margins)
+app.MapGet("/api/zerodha/status", (HttpRequest httpReq, IZerodhaKiteService kite) =>
+{
+    string origin = $"{httpReq.Scheme}://{httpReq.Host}";
+    return Results.Ok(kite.GetStatus(origin));
+});
+
+app.MapPost("/api/zerodha/config", async (HttpRequest httpReq, [FromBody] ZerodhaConfigUpdateRequest req, IAppSettingsService settings, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    if (req == null) return Results.BadRequest(new { error = "Invalid Zerodha configuration payload." });
+    await settings.SaveZerodhaConfigAsync(req, ct);
+    string origin = $"{httpReq.Scheme}://{httpReq.Host}";
+    return Results.Ok(kite.GetStatus(origin));
+});
+
+app.MapPost("/api/zerodha/disconnect", async (HttpRequest httpReq, IAppSettingsService settings, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    await settings.ClearZerodhaSessionAsync(ct);
+    string origin = $"{httpReq.Scheme}://{httpReq.Host}";
+    return Results.Ok(kite.GetStatus(origin));
+});
+
+app.MapGet("/api/zerodha/callback", async (HttpRequest httpReq, [FromQuery] string? request_token, [FromQuery] string? status, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    string origin = $"{httpReq.Scheme}://{httpReq.Host}";
+    if (!string.Equals(status, "success", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(request_token))
+    {
+        return Results.Content(
+            "<!DOCTYPE html><html><body style='font-family:sans-serif;background:#0b0e14;color:#f87171;padding:2rem;'>" +
+            "<h2>Zerodha Login Cancelled or Failed</h2><p>No valid request_token was received. You can close this window and retry from BharatStock AI.</p>" +
+            "<p><a href='/' style='color:#38bdf8;'>Return to BharatStock AI</a></p></body></html>",
+            "text/html");
+    }
+
+    try
+    {
+        var session = await kite.ExchangeRequestTokenAsync(request_token, origin, ct);
+        string safeUser = System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(session.UserName) ? session.UserId : $"{session.UserName} ({session.UserId})");
+        string html =
+            "<!DOCTYPE html><html><body style='font-family:sans-serif;background:#0b0e14;color:#f1f5f9;padding:2rem;text-align:center;'>" +
+            "<h2 style='color:#10b981;'>✓ Zerodha Kite Connected!</h2>" +
+            $"<p>Signed in as <b>{safeUser}</b> for today's IST trading session.</p>" +
+            "<p style='color:#94a3b8;'>Returning to BharatStock AI...</p>" +
+            "<script>" +
+            "if (window.opener && !window.opener.closed) { window.opener.postMessage({ type: 'zerodha-connected' }, '*'); setTimeout(() => window.close(), 900); }" +
+            "else { setTimeout(() => { window.location.href = '/'; }, 1200); }" +
+            "</script></body></html>";
+        return Results.Content(html, "text/html");
+    }
+    catch (Exception ex)
+    {
+        string safeErr = System.Net.WebUtility.HtmlEncode(ex.Message);
+        return Results.Content(
+            "<!DOCTYPE html><html><body style='font-family:sans-serif;background:#0b0e14;color:#f87171;padding:2rem;'>" +
+            $"<h2>Zerodha Token Exchange Failed</h2><p>{safeErr}</p>" +
+            "<p><a href='/' style='color:#38bdf8;'>Return to BharatStock AI</a></p></body></html>",
+            "text/html");
+    }
+});
+
+app.MapGet("/api/zerodha/account", async (IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    var overview = await kite.GetAccountOverviewAsync(ct);
+    return Results.Ok(overview);
+});
+
+app.MapPost("/api/zerodha/orders", async ([FromBody] ZerodhaOrderRequest req, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await kite.PlaceOrderAsync(req, ct);
+        return Results.Ok(result);
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+// 7.1 Kite Publisher Basket Payload (Official Zerodha Offsite Order Window — works with ZERO Static IP!)
+app.MapPost("/api/zerodha/publisher-payload", ([FromBody] ZerodhaOrderRequest req, IZerodhaKiteService kite) =>
+{
+    try
+    {
+        var payload = kite.BuildPublisherPayload(req);
+        return Results.Ok(payload);
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/zerodha/gtt", async ([FromBody] ZerodhaGttRequest req, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await kite.PlaceOcoGttAsync(req, ct);
+        return Results.Ok(result);
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPut("/api/zerodha/gtt/{triggerId:int}", async (int triggerId, [FromBody] ZerodhaGttRequest req, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await kite.ModifyOcoGttAsync(triggerId, req, ct);
+        return Results.Ok(result);
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapDelete("/api/zerodha/gtt/{triggerId:int}", async (int triggerId, IZerodhaKiteService kite, CancellationToken ct) =>
+{
+    try
+    {
+        bool ok = await kite.DeleteGttAsync(triggerId, ct);
+        return Results.Ok(new { deleted = ok, triggerId });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 });
 
 app.Run();

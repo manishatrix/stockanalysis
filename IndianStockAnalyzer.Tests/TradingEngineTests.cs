@@ -709,11 +709,28 @@ public class TradingEngineTests
 
     private sealed class FakeGeminiAppSettings : IAppSettingsService
     {
+        public ZerodhaSettingsConfig ZerodhaConfig { get; set; } = new();
         public string? GetGeminiApiKey() => "test-gemini-api-key-placeholder";
         public string GetGeminiModel() => "gemini-3-flash-preview";
         public bool HasGeminiApiKey() => true;
         public string GetGeminiKeySource() => "Test";
         public Task SaveGeminiSettingsAsync(string? apiKey, string? model = null, CancellationToken ct = default) => Task.CompletedTask;
+        public ZerodhaSettingsConfig GetZerodhaSettings() => ZerodhaConfig;
+        public Task SaveZerodhaConfigAsync(ZerodhaConfigUpdateRequest req, CancellationToken ct = default) => Task.CompletedTask;
+        public Task SaveZerodhaSessionAsync(string accessToken, string sessionDateIst, string? userId, string? userName, string? email, CancellationToken ct = default)
+        {
+            ZerodhaConfig.AccessToken = accessToken;
+            ZerodhaConfig.SessionDateIst = sessionDateIst;
+            ZerodhaConfig.UserId = userId;
+            ZerodhaConfig.UserName = userName;
+            return Task.CompletedTask;
+        }
+        public Task ClearZerodhaSessionAsync(CancellationToken ct = default)
+        {
+            ZerodhaConfig.AccessToken = null;
+            ZerodhaConfig.SessionDateIst = null;
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class TrackingHttpHandler : HttpMessageHandler
@@ -826,5 +843,433 @@ public class TradingEngineTests
         Assert.Equal(342m, positions[2].HighestPriceSeen);
         Assert.True(positions[2].Target1Booked);
         Assert.Equal(300m, positions[2].RealizedPartialPnl);
+    }
+
+    private sealed class MockKiteHandler : HttpMessageHandler
+    {
+        public List<(string Method, string Url, string Body, string AuthHeader, string KiteVer)> Calls { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : string.Empty;
+            string auth = request.Headers.TryGetValues("Authorization", out var a) ? string.Join(",", a) : string.Empty;
+            string ver = request.Headers.TryGetValues("X-Kite-Version", out var v) ? string.Join(",", v) : string.Empty;
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            Calls.Add((request.Method.Method, url, body, auth, ver));
+
+            if (url.EndsWith("/orders/regular"))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"status":"success","data":{"order_id":"261130000123456"}}""")
+                };
+            }
+            if (url.EndsWith("/gtt/triggers"))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"status":"success","data":{"trigger_id":987654}}""")
+                };
+            }
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"status":"success","data":{}}""")
+            };
+        }
+    }
+
+    [Fact]
+    public void ZerodhaKite_ComputesChecksumSymbolMappingAndTickSize()
+    {
+        string checksum = ZerodhaKiteService.ComputeSessionChecksum("mykey", "mytoken", "mysecret");
+        Assert.Equal(64, checksum.Length);
+        Assert.Equal(checksum, checksum.ToLowerInvariant());
+
+        var nse = ZerodhaKiteService.ToKiteExchangeAndSymbol("RELIANCE.NS");
+        Assert.Equal(("NSE", "RELIANCE"), nse);
+
+        var bse = ZerodhaKiteService.ToKiteExchangeAndSymbol("500325.BO");
+        Assert.Equal(("BSE", "500325"), bse);
+
+        Assert.Equal(350.65m, ZerodhaKiteService.RoundToTickSize(350.64m));
+        Assert.Equal(350.70m, ZerodhaKiteService.RoundToTickSize(350.68m));
+    }
+
+    [Fact]
+    public async Task ZerodhaKite_EnforcesMaxCapDryRunAndLiveOcoGttFlow()
+    {
+        var handler = new MockKiteHandler();
+        using var client = new HttpClient(handler);
+        var settings = new FakeGeminiAppSettings
+        {
+            ZerodhaConfig = new ZerodhaSettingsConfig
+            {
+                ApiKey = "kite_test_key",
+                ApiSecret = "kite_test_secret",
+                AccessToken = "kite_test_access",
+                SessionDateIst = YahooFinanceMarketDataProvider.GetIstNow().ToString("yyyy-MM-dd"),
+                UserId = "AB1234",
+                UserName = "Manish",
+                DryRunMode = true,
+                MaxOrderValueInr = 50000m
+            }
+        };
+
+        var svc = ZerodhaKiteService.WithHttpClient(client, settings, NullLogger<ZerodhaKiteService>.Instance);
+
+        // 1. Oversized order blocked by safety cap even in Dry-Run
+        await Assert.ThrowsAsync<InvalidOperationException>(() => svc.PlaceOrderAsync(new ZerodhaOrderRequest
+        {
+            Symbol = "RELIANCE.NS",
+            TransactionType = "BUY",
+            OrderType = "LIMIT",
+            Product = "CNC",
+            Quantity = 100,
+            Price = 1400m
+        }));
+        Assert.Empty(handler.Calls);
+
+        // 2. Dry-Run order succeeds with ZERO live HTTP calls to Zerodha
+        var dry = await svc.PlaceOrderAsync(new ZerodhaOrderRequest
+        {
+            Symbol = "NYKAA.NS",
+            TransactionType = "BUY",
+            OrderType = "LIMIT",
+            Product = "CNC",
+            Quantity = 10,
+            Price = 350.65m,
+            AttachOcoGtt = true,
+            StopLossPrice = 320m,
+            TargetPrice = 395m
+        });
+        Assert.True(dry.Success);
+        Assert.True(dry.IsDryRun);
+        Assert.NotNull(dry.GttTriggerId);
+        Assert.Empty(handler.Calls);
+
+        // 3. LIVE mode sends exact Kite Connect v3 /orders/regular + /gtt/triggers (two-leg OCO)
+        settings.ZerodhaConfig.DryRunMode = false;
+        var live = await svc.PlaceOrderAsync(new ZerodhaOrderRequest
+        {
+            Symbol = "NYKAA.NS",
+            TransactionType = "BUY",
+            OrderType = "LIMIT",
+            Product = "CNC",
+            Quantity = 10,
+            Price = 350.65m,
+            AttachOcoGtt = true,
+            StopLossPrice = 320m,
+            TargetPrice = 395m
+        });
+
+        Assert.True(live.Success);
+        Assert.False(live.IsDryRun);
+        Assert.Equal("261130000123456", live.OrderId);
+        Assert.Equal(987654, live.GttTriggerId);
+        Assert.Equal(2, handler.Calls.Count);
+        Assert.Equal("3", handler.Calls[0].KiteVer);
+        Assert.Equal("token kite_test_key:kite_test_access", handler.Calls[0].AuthHeader);
+        Assert.Contains("tradingsymbol=NYKAA", handler.Calls[0].Body);
+        Assert.Contains("type=two-leg", handler.Calls[1].Body);
+
+        // 4. Kite Publisher payload works WITHOUT Static IP or AccessToken
+        settings.ZerodhaConfig.AccessToken = null;
+        var pub = svc.BuildPublisherPayload(new ZerodhaOrderRequest
+        {
+            Symbol = "RELIANCE.NS",
+            TransactionType = "BUY",
+            OrderType = "LIMIT",
+            Product = "CNC",
+            Variety = "regular",
+            Quantity = 5,
+            Price = 1380.12m
+        });
+        Assert.Equal("https://kite.zerodha.com/connect/basket", pub.ActionUrl);
+        Assert.Equal("kite_test_key", pub.ApiKey);
+        Assert.Equal("NSE", pub.Exchange);
+        Assert.Equal("RELIANCE", pub.TradingSymbol);
+        Assert.Equal(1380.10m, pub.EffectivePrice);
+        Assert.Contains("\"tradingsymbol\":\"RELIANCE\"", pub.DataJson);
+        Assert.Contains("\"product\":\"CNC\"", pub.DataJson);
+    }
+
+    [Fact]
+    public void MacdBullishCrossover_InStage2UptrendWithVolume_ClassifiedAsLikelyToSustainAndTriggersBuy()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 300m;
+
+        // 195 bars realistic Stage-2 uptrend with normal swings (EMA20 > EMA50 > EMA200, realistic RSI ~55-62)
+        for (int i = 0; i < 195; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal wave = (decimal)Math.Sin(i * 0.55) * 0.011m;
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * (1.0022m + wave), 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(Math.Max(open, close) * 1.006m, 2),
+                Low = Math.Round(Math.Min(open, close) * 0.994m, 2),
+                Close = close,
+                Volume = 1_000_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // 7 bars controlled pullback so MACD dips just below Signal line while staying above zero & EMA50/EMA200
+        for (int i = 0; i < 7; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 0.9965m, 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(open * 1.003m, 2),
+                Low = Math.Round(close * 0.997m, 2),
+                Close = close,
+                Volume = 850_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // 6 bars institutional rebound on expanding volume to trigger a fresh bullish MACD line crossover above zero
+        decimal[] reboundSteps = { 1.004m, 1.006m, 1.007m, 1.008m, 1.010m, 1.011m };
+        long[] reboundVols = { 1_050_000, 1_150_000, 1_250_000, 1_450_000, 1_750_000, 2_150_000 };
+        for (int i = 0; i < reboundSteps.Length; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * reboundSteps[i], 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(close * 1.004m, 2),
+                Low = Math.Round(open * 0.997m, 2),
+                Close = close,
+                Volume = reboundVols[i]
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+        var positional = ta.GeneratePositionalSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.True(ind.MacdCrossover.IsBullishCrossover, $"Expected fresh bullish crossover, got State={ind.MacdCrossover.State}, MACD={ind.MacdLine}, Sig={ind.MacdSignal}, Hist={ind.MacdHistogram}");
+        Assert.Equal("Bullish Crossover", ind.MacdCrossover.State);
+        Assert.True(ind.MacdCrossover.IsLikelyToSustain, $"Expected Likely to Sustain, got {ind.MacdCrossover.SustainabilityVerdict} ({ind.MacdCrossover.SustainabilityScore}): {ind.MacdCrossover.Summary}");
+        Assert.False(ind.MacdCrossover.IsLikelyTemporary);
+        Assert.Equal("Likely to Sustain", ind.MacdCrossover.SustainabilityVerdict);
+        Assert.True(ind.MacdCrossover.SustainabilityScore >= 68);
+        Assert.True(swing.Checklist["MACD Bullish Crossover (Sustained)"]);
+        Assert.True(positional.Checklist["MACD Bullish Crossover (Sustained)"]);
+        Assert.True(
+            swing.Action.Contains("BUY") || swing.Action.Contains("ACCUMULATE"),
+            $"Expected BUY/STRONG BUY/ACCUMULATE on sustained MACD crossover, got {swing.Action} ({swing.SetupType})");
+    }
+
+    [Fact]
+    public void MacdBullishCrossover_InDowntrendWithWeakVolume_ClassifiedAsLikelyTemporaryAndBlockedFromBuy()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 900m;
+
+        // 205 bars steady Stage-4 downtrend (below EMA50 & EMA200, MACD deeply negative)
+        for (int i = 0; i < 205; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 0.9965m, 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(open * 1.003m, 2),
+                Low = Math.Round(close * 0.996m, 2),
+                Close = close,
+                Volume = 1_500_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // Sharp dip followed by tiny low-volume dead-cat bounce to nudge MACD slightly above Signal line
+        decimal[] bounceSteps = { 0.985m, 0.992m, 1.006m, 1.008m, 1.004m, 1.001m };
+        for (int i = 0; i < bounceSteps.Length; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * bounceSteps[i], 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(Math.Max(open, close) * 1.003m, 2),
+                Low = Math.Round(Math.Min(open, close) * 0.997m, 2),
+                Close = close,
+                Volume = 750_000 // weak 0.5x volume
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.True(ind.MacdCrossover.IsBullishCrossover, $"Expected fresh bullish crossover in downtrend, got State={ind.MacdCrossover.State}, MACD={ind.MacdLine}, Sig={ind.MacdSignal}");
+        Assert.True(ind.MacdCrossover.IsLikelyTemporary, $"Expected Likely Temporary, got {ind.MacdCrossover.SustainabilityVerdict} ({ind.MacdCrossover.SustainabilityScore}): {ind.MacdCrossover.Summary}");
+        Assert.False(ind.MacdCrossover.IsLikelyToSustain);
+        Assert.Equal("Likely Temporary", ind.MacdCrossover.SustainabilityVerdict);
+        Assert.False(swing.Checklist["MACD Bullish Crossover (Sustained)"]);
+        Assert.DoesNotContain("BUY", swing.Action);
+        Assert.Contains(swing.Rationales, r => r.Contains("Temporary", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void MacdBearishCrossover_IsDetectedAndNeverClassifiedAsSustainedBuy()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 400m;
+
+        for (int i = 0; i < 160; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 1.004m, 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = close * 1.004m, Low = open * 0.997m, Close = close, Volume = 1_000_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // Sharp reversal down over 3 sessions so MACD crosses below Signal within the fresh 0-3 bar window
+        decimal[] dropSteps = { 0.990m, 0.982m, 0.978m };
+        for (int i = 0; i < dropSteps.Length; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * dropSteps[i], 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = open * 1.002m, Low = close * 0.996m, Close = close, Volume = 1_800_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+
+        Assert.True(ind.MacdCrossover.IsBearishCrossover, $"Expected Bearish Crossover, got State={ind.MacdCrossover.State}, MACD={ind.MacdLine}, Sig={ind.MacdSignal}");
+        Assert.Equal("Bearish Crossover", ind.MacdCrossover.State);
+        Assert.False(ind.MacdCrossover.IsLikelyToSustain);
+    }
+
+    [Fact]
+    public void TopBuyingTrap_BlocksBuyAndSuggestsLowerPullbackBestEntry()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = BuildTrendingQuotes(210, 500m, 0.0018m);
+        var dt = quotes[^1].Date.AddDays(1);
+        decimal price = quotes[^1].Close;
+
+        // Parabolic 6-bar blow-off spike (+14%) to create classic top-buying trap
+        for (int i = 0; i < 6; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 1.023m, 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(close * 1.006m, 2),
+                Low = Math.Round(open * 0.998m, 2),
+                Close = close,
+                Volume = 2_200_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.NotNull(ind.Adx14);
+        Assert.NotNull(ind.Vwap20);
+        Assert.NotNull(ind.Mfi14);
+        Assert.True(ind.EntryTrap.IsTopBuyingTrap, $"Expected Top-Buying Trap, got {ind.EntryTrap.TrapRisk}: {ind.EntryTrap.Summary}");
+        Assert.DoesNotContain("BUY", swing.Action);
+        Assert.True(swing.SuggestedEntry < lastClose, $"Expected Best Entry ({swing.SuggestedEntry}) strictly below current price ({lastClose})");
+        Assert.Equal(swing.EntryZone.BestEntryPrice, swing.SuggestedEntry);
+        Assert.False(string.IsNullOrWhiteSpace(swing.EntryZone.BestEntryReason));
+    }
+
+    [Fact]
+    public void FallingKnifeTrap_BlocksBuyAndSuggestsHigherReclaimBestEntry()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 1000m;
+
+        // 200-bar steady decline + 6-bar accelerating waterfall selloff on heavy selling volume
+        for (int i = 0; i < 200; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 0.997m, 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = open * 1.003m, Low = close * 0.996m, Close = close, Volume = 1_100_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 0.982m, 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = open * 1.002m, Low = close * 0.995m, Close = close, Volume = 2_400_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+        var pos = ta.GeneratePositionalSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.True(ind.EntryTrap.IsFallingKnifeTrap, $"Expected Falling Knife Trap, got {ind.EntryTrap.TrapRisk}: {ind.EntryTrap.Summary}");
+        Assert.Contains("AVOID", swing.Action);
+        Assert.Contains("AVOID", pos.Action);
+        Assert.True(swing.SuggestedEntry > lastClose, $"Expected Reclaim Best Entry ({swing.SuggestedEntry}) strictly above falling price ({lastClose})");
+        Assert.True(pos.SuggestedEntry > lastClose, $"Expected Positional Reclaim Best Entry ({pos.SuggestedEntry}) strictly above falling price ({lastClose})");
     }
 }
