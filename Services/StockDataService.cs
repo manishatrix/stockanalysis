@@ -14,9 +14,11 @@ public class StockDataService : IStockDataService
     private readonly IUniverseAlgoOptimizerService _algoOptimizer;
     private readonly IEvolutionEngineService _evolutionEngine;
     private readonly ILocalHistoricalDataStore? _localStore;
+    private readonly ISmartMoneyGaService? _smartMoneyGa;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly List<StockMetadata> _stockUniverse;
+    private List<StockQuote>? _cachedNiftyBenchmarkQuotes;
 
     private readonly ConcurrentDictionary<string, (StockAnalysisResponse Response, DateTime CachedAt)> _cache = new();
     private readonly ConcurrentDictionary<string, (UnifiedBuyRankingsResponse Response, int AnalyzedCount, DateTime CachedAt)> _unifiedRankingsCache = new(StringComparer.OrdinalIgnoreCase);
@@ -90,7 +92,8 @@ public class StockDataService : IStockDataService
         ILogger<StockDataService> logger,
         IHostEnvironment environment,
         IHostApplicationLifetime applicationLifetime,
-        ILocalHistoricalDataStore? localStore = null)
+        ILocalHistoricalDataStore? localStore = null,
+        ISmartMoneyGaService? smartMoneyGa = null)
     {
         _marketDataProvider = marketDataProvider;
         _intelligenceService = intelligenceService;
@@ -99,6 +102,7 @@ public class StockDataService : IStockDataService
         _algoOptimizer = algoOptimizer;
         _evolutionEngine = evolutionEngine;
         _localStore = localStore;
+        _smartMoneyGa = smartMoneyGa;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _stockUniverse = LoadStockUniverse(environment.ContentRootPath);
@@ -111,12 +115,21 @@ public class StockDataService : IStockDataService
             return _stockUniverse.Take(12).ToList();
         }
 
-        query = query.Trim().ToUpperInvariant();
+        string q = query.Trim().ToUpperInvariant();
+        string qNoSuffix = q.Replace(".NS", "").Replace(".BO", "");
+        string? aliasTarget = SymbolAliases.TryGetValue(qNoSuffix, out var mapped) ? mapped : null;
+
         return _stockUniverse
-            .Where(s => s.Symbol.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        s.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        s.Sector.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        s.Category.Contains(query, StringComparison.OrdinalIgnoreCase))
+            .Where(s => s.Symbol.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        s.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        s.Sector.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        s.Category.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        (aliasTarget != null && s.Symbol.Equals(aliasTarget, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(s => aliasTarget != null && s.Symbol.Equals(aliasTarget, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(s => s.Symbol.Equals($"{qNoSuffix}.NS", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(s => s.Symbol.StartsWith(qNoSuffix, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(s => string.Equals(s.Category, "NIFTY 50", StringComparison.OrdinalIgnoreCase))
+            .ThenBy(s => s.Symbol.Length)
             .ToList();
     }
 
@@ -219,7 +232,11 @@ public class StockDataService : IStockDataService
     {
         if (_cachedRegime.HasValue && (DateTime.UtcNow - _cachedRegime.Value.CachedAt) < TimeSpan.FromMinutes(3))
         {
-            return _cachedRegime.Value.Info;
+            // Immediately refresh pre-scan cache as soon as live Nifty 500 breadth becomes available
+            if (_cachedRegime.Value.Info.BreadthFromLiveScan || !ComputeBreadthAndSectorsFromActiveScan().HasBreadth)
+            {
+                return _cachedRegime.Value.Info;
+            }
         }
 
         try
@@ -230,6 +247,10 @@ public class StockDataService : IStockDataService
 
             var niftyChart = niftyTask.Result;
             var (vixVal, vixChgPct) = vixTask.Result;
+            if (niftyChart.DailyQuotes.Count >= 60)
+            {
+                _cachedNiftyBenchmarkQuotes = niftyChart.DailyQuotes;
+            }
 
             var niftyInd = _taService.CalculateIndicators(
                 niftyChart.DailyQuotes,
@@ -271,13 +292,29 @@ public class StockDataService : IStockDataService
                 else if (vixVal.Value > 23m) regimeScore -= 14;
             }
 
+            bool weakBreadthDivergence = false;
             if (hasBreadth && breadthPct.HasValue)
             {
-                if (breadthPct.Value >= 62m) regimeScore += 10;
-                else if (breadthPct.Value >= 48m) regimeScore += 4;
-                else if (breadthPct.Value < 35m) regimeScore -= 12;
+                bool adWeak = adRatio.HasValue && adRatio.Value < 0.80m;
+                if (breadthPct.Value >= 62m && (!adRatio.HasValue || adRatio.Value >= 1.15m)) regimeScore += 10;
+                else if (breadthPct.Value >= 50m && !adWeak) regimeScore += 4;
+                else if (breadthPct.Value < 45m || (adRatio.HasValue && adRatio.Value < 0.75m))
+                {
+                    regimeScore -= 14;
+                    weakBreadthDivergence = true;
+                }
+                else
+                {
+                    regimeScore -= 6;
+                    weakBreadthDivergence = true;
+                }
             }
             regimeScore = Math.Clamp(regimeScore, 0, 100);
+            // Hard breadth cap: NEVER declare Strong Bullish when >50% of Nifty 500 is declining (breadth < 50% or A/D < 0.80)
+            if (weakBreadthDivergence)
+            {
+                regimeScore = Math.Min(regimeScore, 68);
+            }
 
             string regime;
             string displayName;
@@ -291,7 +328,7 @@ public class StockDataService : IStockDataService
                 summary = $"NIFTY 50 at {price:N0} ({niftyChart.ChangePercent:+0.00;-0.00}%) is below both 50 EMA ({ema50:N0}) and 200 EMA ({ema200:N0}).{(vixVal.HasValue ? $" India VIX: {vixVal:N2}." : string.Empty)} Capital preservation mode active.";
                 recStrategy = "70-100% Cash Preservation · Relative Strength Leaders & Extreme Washouts Only";
             }
-            else if (price > ema50 && ema50 > ema200 && dist52High <= 10m && (!vixVal.HasValue || vixVal.Value <= 20m) && regimeScore >= 72)
+            else if (price > ema50 && ema50 > ema200 && dist52High <= 10m && (!vixVal.HasValue || vixVal.Value <= 20m) && !weakBreadthDivergence && regimeScore >= 72)
             {
                 regime = "strong_bullish";
                 displayName = "🚀 Strong Bullish";
@@ -301,8 +338,10 @@ public class StockDataService : IStockDataService
             else if (price > ema200 && (price >= ema50 || ema50 > ema200) && regimeScore >= 52)
             {
                 regime = "weak_bullish";
-                displayName = "🐂 Weak Bullish (Selective)";
-                summary = $"NIFTY 50 at {price:N0} remains above 200 EMA ({ema200:N0}), but momentum/breadth or VIX ({vixVal?.ToString("N2") ?? "--"}) warrants selectivity.";
+                displayName = weakBreadthDivergence ? "🐂 Weak Bullish (Narrow Breadth)" : "🐂 Weak Bullish (Selective)";
+                summary = weakBreadthDivergence
+                    ? $"NIFTY 50 at {price:N0} is supported by heavyweights above 200 EMA ({ema200:N0}), but broad Nifty 500 breadth is weak ({breadthPct:N0}%, A/D {adRatio:N2}) — breakout failure risk is elevated."
+                    : $"NIFTY 50 at {price:N0} remains above 200 EMA ({ema200:N0}), but momentum/breadth or VIX ({vixVal?.ToString("N2") ?? "--"}) warrants selectivity.";
                 recStrategy = "Pullback Entries on Leading Sectors · Tighter Position Sizing";
             }
             else
@@ -419,7 +458,7 @@ public class StockDataService : IStockDataService
         bool refreshFromSource = false,
         bool includeExtendedData = true)
     {
-        string symbol = NormalizeSymbol(rawSymbol);
+        string symbol = ResolveSymbol(rawSymbol);
 
         if (string.Equals(marketRegime, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(marketRegime))
         {
@@ -476,6 +515,16 @@ public class StockDataService : IStockDataService
             {
                 chartResult = await _marketDataProvider.FetchChartAsync(symbol, range, includeExtendedData, ct);
             }
+            if (_cachedNiftyBenchmarkQuotes == null && _localStore != null && !symbol.StartsWith("^"))
+            {
+                try
+                {
+                    var (niftyLocal, _, _, _) = await _localStore.GetOrSyncHistoryAsync("^NSEI", "2y", forceDeltaSync: false, ct);
+                    if (niftyLocal.Count >= 60)
+                        _cachedNiftyBenchmarkQuotes = niftyLocal;
+                }
+                catch { /* non-fatal */ }
+            }
             response = BuildAnalysisResponse(chartResult, marketRegime);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -490,9 +539,27 @@ public class StockDataService : IStockDataService
                 throw;
             }
 
+            // Before ever showing fake synthetic numbers, try serving REAL local historical warehouse data!
+            if (_localStore != null && !symbol.StartsWith("^", StringComparison.Ordinal))
+            {
+                try
+                {
+                    var (localQuotes, adj, _, _) = await _localStore.GetOrSyncHistoryAsync(symbol, range, forceDeltaSync: false, ct);
+                    if (localQuotes.Count >= 35)
+                    {
+                        _logger.LogWarning(ex, "Live fetch failed for {Symbol}; serving real local warehouse EOD history ({Bars} bars).", symbol, localQuotes.Count);
+                        var localChart = BuildChartResultFromLocalQuotes(symbol, metaForIntel?.Name ?? symbol, localQuotes, adj);
+                        response = BuildAnalysisResponse(localChart, marketRegime);
+                        goto AfterPrimaryFetch;
+                    }
+                }
+                catch { /* fall through to synthetic only as absolute last resort */ }
+            }
+
             _logger.LogWarning(ex, "Failed to fetch live data for {Symbol}. Falling back to synthetic model.", symbol);
             response = GenerateFallbackResponse(symbol, marketRegime);
         }
+        AfterPrimaryFetch:
 
         if (intelTask != null)
         {
@@ -526,6 +593,15 @@ public class StockDataService : IStockDataService
         return response;
     }
 
+    private List<StockQuote>? GetCachedNiftyBenchmarkQuotes()
+    {
+        if (_cachedNiftyBenchmarkQuotes != null && _cachedNiftyBenchmarkQuotes.Count >= 60)
+            return _cachedNiftyBenchmarkQuotes;
+        if (_universeQuotes.TryGetValue("^NSEI", out var q) && q.Count >= 60)
+            return q;
+        return null;
+    }
+
     private StockAnalysisResponse BuildAnalysisResponse(MarketChartResult chart, string marketRegime)
     {
         var metadata = _stockUniverse.FirstOrDefault(s => s.Symbol.Equals(chart.Symbol, StringComparison.OrdinalIgnoreCase));
@@ -543,6 +619,19 @@ public class StockDataService : IStockDataService
             chart.Volume,
             chart.FiftyTwoWeekHigh,
             chart.FiftyTwoWeekLow);
+
+        if (!chart.Symbol.StartsWith("^", StringComparison.Ordinal))
+        {
+            var niftyBench = GetCachedNiftyBenchmarkQuotes();
+            var evolvedSmGenome = _smartMoneyGa?.GetLatestEvolvedGenome();
+            if (niftyBench != null || evolvedSmGenome != null)
+            {
+                indicators.SmartMoney = SmartMoneyDetectorService.AnalyzeSeries(
+                    chart.DailyQuotes,
+                    niftyBench,
+                    evolvedSmGenome);
+            }
+        }
 
         var swingSignal = _taService.GenerateSwingSignal(
             chart.DailyQuotes,
@@ -994,12 +1083,44 @@ public class StockDataService : IStockDataService
                 rec.GeminiSwingRating = cachedGem.SwingEntryRating;
                 rec.GeminiPositionalRating = cachedGem.PositionalEntryRating;
                 rec.GeminiSummary = cachedGem.Summary;
+
+                string activeModeGemRating = rec.RecommendedMode == "Positional"
+                    ? cachedGem.PositionalEntryRating
+                    : cachedGem.SwingEntryRating;
+                bool geminiBad = cachedGem.OverallRating == "Bad" || activeModeGemRating == "Bad";
+                bool geminiCautious = cachedGem.OverallRating == "Cautious" || activeModeGemRating == "Cautious";
+
+                if (geminiBad && rec.ActionVerdict is "🔥 TOP BUY TODAY" or "✅ STRONG CANDIDATE")
+                {
+                    rec.ActionVerdict = "👀 WAIT PULLBACK";
+                    rec.UnifiedScore = Math.Min(rec.UnifiedScore, 55.0m);
+                    rec.WhyRankedHere = string.IsNullOrWhiteSpace(rec.WhyRankedHere)
+                        ? "✨ Gemini Bad rating cap"
+                        : $"{rec.WhyRankedHere} · ✨ Gemini Bad rating cap";
+                }
+                else if (geminiCautious && rec.ActionVerdict == "🔥 TOP BUY TODAY")
+                {
+                    rec.ActionVerdict = "✅ STRONG CANDIDATE";
+                    rec.UnifiedScore = Math.Min(rec.UnifiedScore, 69.5m);
+                    rec.WhyRankedHere = string.IsNullOrWhiteSpace(rec.WhyRankedHere)
+                        ? "✨ Gemini Cautious rating cap"
+                        : $"{rec.WhyRankedHere} · ✨ Gemini Cautious rating cap";
+                }
             }
             recommendations.Add(rec);
         }
 
+        static int VerdictRankTier(string verdict) => verdict switch
+        {
+            "🔥 TOP BUY TODAY" => 3,
+            "✅ STRONG CANDIDATE" => 2,
+            "👀 WAIT PULLBACK" => 1,
+            _ => 0
+        };
+
         var ordered = recommendations
-            .OrderByDescending(r => r.UnifiedScore)
+            .OrderByDescending(r => VerdictRankTier(r.ActionVerdict))
+            .ThenByDescending(r => r.UnifiedScore)
             .ThenByDescending(r => r.BacktestedAlgoApproved && r.EvolutionEntryTriggeredNow)
             .ThenByDescending(r => r.TechnicalQualityScore)
             .ThenByDescending(r => r.UnseenProbabilityPct)
@@ -1100,10 +1221,13 @@ public class StockDataService : IStockDataService
         string trapRisk = trapInfo?.TrapRisk ?? "Safe Entry Zone";
         bool isTopTrap = trapInfo?.IsTopBuyingTrap ?? false;
         bool isKnifeTrap = trapInfo?.IsFallingKnifeTrap ?? false;
-        bool isTrapFlagged = isTopTrap || isKnifeTrap;
+        bool isChoppyTrap = trapInfo?.IsChoppyTrap ?? false;
+        bool isTrapFlagged = isTopTrap || isKnifeTrap || isChoppyTrap;
         decimal? adx14 = ind?.Adx14;
         decimal? mfi14 = ind?.Mfi14;
         string obvTrend = ind?.ObvTrend ?? "Neutral";
+        bool isObvDistribution = obvTrend is "Distribution" or "Bearish Divergence";
+        bool isBearishMacdSwing = recMode == "Swing" && (macdState == "Bearish Crossover" || macdState == "Bearish");
 
         string secRating = sectorInfo?.StrengthRating ?? "Neutral";
         decimal secScore = sectorInfo?.StrengthScore ?? 50m;
@@ -1139,7 +1263,9 @@ public class StockDataService : IStockDataService
         }
 
         if (unseenProb > 0) score += Math.Clamp(unseenProb * 0.10m, 0m, 8.5m);
-        if (holdoutRet > 0) score += 3m;
+        // Cap single-stock outlier holdout return bias at +40% (+3.2 max credit) and penalize thin sample n < 10
+        if (holdoutRet > 0) score += Math.Clamp(holdoutRet, 0m, 40m) * 0.08m;
+        if (evoApproved && unseenN > 0 && unseenN < 10) score -= 4m;
 
         if (secRating == "Leading") score += 5m;
         else if (secRating == "Improving") score += 3m;
@@ -1158,19 +1284,20 @@ public class StockDataService : IStockDataService
             else if (macdInfo.IsLikelyToSustain && macdInfo.State == "Bullish Continuation") score += 3.5m;
             else if (macdInfo.IsBullishCrossover && macdInfo.IsLikelyTemporary) score -= 6m;
             else if (macdInfo.IsBearishCrossover) score -= 7m;
+            else if (macdInfo.State == "Bearish") score -= (recMode == "Swing" ? 6m : 3m);
         }
         if (isKnifeTrap) score -= 24m;
         else if (isTopTrap) score -= 14m;
-        else if (trapInfo?.IsChoppyTrap == true) score -= 5m;
+        else if (isChoppyTrap) score -= 9m;
 
         if (adx14.HasValue && adx14.Value >= 20m && (ind?.PlusDi14 ?? 0m) > (ind?.MinusDi14 ?? 0m)
             && obvTrend is "Accumulation" or "Bullish Divergence")
         {
             score += 4m;
         }
-        else if (obvTrend is "Bearish Divergence" or "Distribution")
+        else if (isObvDistribution)
         {
-            score -= 4m;
+            score -= 7m;
         }
 
         // Entry Efficiency: reward actionable stocks close to Suggested Best Entry; penalize stretched chases
@@ -1182,6 +1309,37 @@ public class StockDataService : IStockDataService
         {
             score -= 4m;
         }
+
+        // Smart Money Early Detection & Survival Probability scoring
+        var sm = ind?.SmartMoney;
+        string smPhase = sm?.CurrentPhase ?? "Neutral";
+        int smScore = sm?.AccumulationScore ?? 0;
+        int smAge = sm?.AccumulationAgeDays ?? 0;
+        decimal smRemaining = sm?.ExpectedRemainingDays ?? 0m;
+        int smCont5d = sm?.ContinuationProb5dPct ?? 0;
+        int smSustained = sm?.SustainedTrendProbPct ?? 0;
+        string smDistRisk = sm?.DistributionRisk ?? "Low";
+        bool isEarlySm = sm?.IsEarlyEntryOpportunity ?? false;
+        bool isSmHighDist = smDistRisk == "High" || smPhase == "Distribution";
+        bool isSmWeakening = smPhase == "Accumulation Weakening";
+
+        if (isEarlySm) score += 6.5m;
+        else if (smPhase is "Initial Buying" or "Active Accumulation" or "Breakout After Accumulation" && smDistRisk == "Low" && smSustained >= 56)
+            score += 3.5m;
+        else if (isSmHighDist) score -= 12m;
+        else if (isSmWeakening) score -= 4.5m;
+        else if (smDistRisk == "Moderate") score -= 4m;
+
+        // Minervini VCP Squeeze & O'Neil Volume Dry-Up (VDU) Pre-Breakout Edge + High-Volatility Guardrail
+        bool isVcpSqueeze = ind?.IsVcpSqueeze ?? false;
+        bool isVduPullback = ind?.IsVolumeDryUpPullback ?? false;
+        decimal atrPct = ind?.AtrPercent ?? 2.5m;
+        bool hasNegativeEv = bestSignal != null && (bestSignal.ExpectedValue < 0m || (bestSignal.EmpiricalSetupSampleSize >= 4 && bestSignal.ExpectedValue <= 0m));
+
+        if (isVcpSqueeze) score += 5.5m;
+        if (isVduPullback) score += 4.0m;
+        if (atrPct >= 6.5m) score -= 6.0m;
+        if (hasNegativeEv) score -= 8.0m;
 
         // Incorporate Live Internet News Sentiment & Recent Financials Health
         string newsRating = intelligence?.NewsSentiment?.Rating ?? "Not Scanned";
@@ -1204,6 +1362,11 @@ public class StockDataService : IStockDataService
         else if (finRating == "Pathetic") score -= 12m;
 
         bool severeNewsOrFinRedFlag = newsRating == "Extremely Bad News" || finRating == "Pathetic";
+        bool hasBadFinancials = finRating is "Bad" or "Pathetic";
+        bool isLaggingThinSample = secRating == "Lagging" && unseenN > 0 && unseenN < 10;
+        bool topBuyDisqualified = isTrapFlagged || isSmHighDist || isSmWeakening || isObvDistribution
+                                  || isBearishMacdSwing || hasNegativeEv || hasBadFinancials
+                                  || isLaggingThinSample || severeNewsOrFinRedFlag || evoStatus == "REJECTED";
 
         decimal finalScore = Math.Round(Math.Clamp(score, 1m, 99m), 1);
 
@@ -1212,15 +1375,15 @@ public class StockDataService : IStockDataService
         {
             verdict = "⛔ AVOID";
         }
-        else if (isExtended || isTopTrap || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
+        else if (isExtended || isTopTrap || isChoppyTrap || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
         {
             verdict = "👀 WAIT PULLBACK";
         }
-        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && !isTrapFlagged && evoStatus != "REJECTED" && !severeNewsOrFinRedFlag)
+        else if (finalScore >= 70m && (isBuy || isAccum) && !isExtended && !topBuyDisqualified)
         {
             verdict = "🔥 TOP BUY TODAY";
         }
-        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !isTrapFlagged && !severeNewsOrFinRedFlag)
+        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !isTrapFlagged && !isSmHighDist && !severeNewsOrFinRedFlag)
         {
             verdict = "✅ STRONG CANDIDATE";
         }
@@ -1258,12 +1421,30 @@ public class StockDataService : IStockDataService
             reasons.Add($"Sustained MACD Cross ({macdScore}%)");
         else if (macdInfo != null && macdInfo.IsBullishCrossover && macdInfo.IsLikelyTemporary)
             reasons.Add($"Temporary MACD Cross risk ({macdScore}%)");
+        else if (isBearishMacdSwing)
+            reasons.Add($"Swing MACD {macdState} — wait momentum turn");
         if (isKnifeTrap)
             reasons.Add("Falling Knife Trap blocked");
         else if (isTopTrap)
             reasons.Add($"Top-Buying Trap — wait near ₹{entry:N1}");
+        else if (isChoppyTrap)
+            reasons.Add($"Weak/Choppy Trap (ADX {adx14:N0}) — await trend");
         if (adx14.HasValue && adx14.Value >= 20m && obvTrend is "Accumulation" or "Bullish Divergence")
             reasons.Add($"ADX {adx14:N0} + OBV {obvTrend}");
+        else if (isObvDistribution)
+            reasons.Add($"⚠️ OBV {obvTrend}");
+        if (isEarlySm)
+            reasons.Add($"🏦 Early Smart Money (Day {smAge}, ~{smRemaining:F1}d left, {smSustained}% sustained)");
+        else if (smPhase is "Active Accumulation" or "Breakout After Accumulation" && smDistRisk == "Low")
+            reasons.Add($"🏦 Smart Money {smPhase} ({smSustained}% sustained)");
+        else if (isSmHighDist)
+            reasons.Add($"⚠️ Smart Money {smPhase} ({smDistRisk} Dist Risk)");
+        else if (isSmWeakening)
+            reasons.Add($"⚠️ Smart Money Weakening (Day {smAge})");
+        if (isVcpSqueeze)
+            reasons.Add($"🎯 VCP Squeeze (ATR5/20 {ind?.VcpContractionRatio:N2})");
+        if (isVduPullback)
+            reasons.Add("💧 Volume Dry-Up Pullback");
         if (isExtended)
             reasons.Add($"Extended above No-Chase ₹{noChase:N1} — await pullback");
         else if (exceedsRisk)
@@ -1301,6 +1482,14 @@ public class StockDataService : IStockDataService
             Adx14 = adx14,
             Mfi14 = mfi14,
             ObvTrend = obvTrend,
+            SmartMoneyPhase = smPhase,
+            SmartMoneyScore = smScore,
+            SmartMoneyAgeDays = smAge,
+            SmartMoneyRemainingDays = smRemaining,
+            SmartMoneyContinuationProbPct = smCont5d,
+            SmartMoneySustainedTrendProbPct = smSustained,
+            SmartMoneyDistributionRisk = smDistRisk,
+            IsEarlySmartMoneyEntry = isEarlySm,
             StopLoss = sl,
             StopLossPercent = slPct,
             ExceedsMaxRiskLimit = exceedsRisk,
@@ -1599,7 +1788,18 @@ public class StockDataService : IStockDataService
                 throw new InvalidDataException("A Nifty 500 constituent row is missing required fields.");
             }
 
+            string companyName = fields[0].Trim();
             string symbol = fields[2].Trim().ToUpperInvariant();
+            string isin = fields.Length >= 5 ? fields[4].Trim().ToUpperInvariant() : string.Empty;
+
+            // Purge NSE demerger/corporate-action placeholder tickers (e.g., DUMMYHEG / DUM* ISIN)
+            if (symbol.StartsWith("DUMMY", StringComparison.OrdinalIgnoreCase) ||
+                companyName.StartsWith("Dummy ", StringComparison.OrdinalIgnoreCase) ||
+                isin.StartsWith("DUM", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (!seenSymbols.Add(symbol))
             {
                 throw new InvalidDataException($"Duplicate symbol {symbol} in the Nifty 500 constituent file.");
@@ -1609,15 +1809,15 @@ public class StockDataService : IStockDataService
             stocks.Add(new StockMetadata
             {
                 Symbol = $"{symbol}.NS",
-                Name = curated?.Name ?? fields[0].Trim(),
+                Name = curated?.Name ?? companyName,
                 Sector = curated?.Sector ?? fields[1].Trim(),
                 Category = nifty50Symbols.Contains(symbol) ? "NIFTY 50" : curated?.Category ?? "NIFTY 500"
             });
         }
 
-        if (stocks.Count < 500)
+        if (stocks.Count < 490)
         {
-            throw new InvalidDataException($"Expected at least 500 Nifty 500 constituents, but loaded {stocks.Count}.");
+            throw new InvalidDataException($"Expected at least 490 Nifty 500 constituents, but loaded {stocks.Count}.");
         }
 
         return stocks;
@@ -1782,6 +1982,51 @@ public class StockDataService : IStockDataService
             "bearish" => "🐻 BEARISH",
             _ => "🌐 ALL REGIMES"
         };
+    }
+
+    private static readonly Dictionary<string, string> SymbolAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["HDFC"] = "HDFCBANK.NS",           // Merged into HDFC Bank (Jul 2023)
+        ["HDFCBANK"] = "HDFCBANK.NS",
+        ["ZOMATO"] = "ETERNAL.NS",          // Renamed to Eternal Ltd (2025)
+        ["LTI"] = "LTIM.NS",                // Merged into LTIMindtree
+        ["MINDTREE"] = "LTIM.NS",
+        ["PVR"] = "PVRINOX.NS",
+        ["IDFC"] = "IDFCFIRSTB.NS",
+        ["INFRATEL"] = "INDUSTOWER.NS",
+        ["KOTAK"] = "KOTAKBANK.NS",
+        ["ICICI"] = "ICICIBANK.NS",
+        ["AXIS"] = "AXISBANK.NS",
+        ["SBI"] = "SBIN.NS",
+        ["AIRTEL"] = "BHARTIARTL.NS",
+        ["L&T"] = "LT.NS",
+        ["LARSEN"] = "LT.NS",
+        ["BAJAJ"] = "BAJFINANCE.NS"
+    };
+
+    public string ResolveSymbol(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return "RELIANCE.NS";
+        string clean = input.Trim().ToUpperInvariant();
+        if (clean.StartsWith("^")) return clean;
+
+        string normalized = NormalizeSymbol(clean);
+        if (_stockUniverse.Any(s => s.Symbol.Equals(normalized, StringComparison.OrdinalIgnoreCase)))
+            return normalized;
+
+        string noSuffix = clean.Replace(".NS", "").Replace(".BO", "");
+        if (SymbolAliases.TryGetValue(noSuffix, out var aliased))
+            return aliased;
+
+        // If user typed a partial name/symbol without explicit .NS/.BO (e.g., "hdfc bank", "infosys"), resolve to top match
+        if (!clean.Contains('.'))
+        {
+            var matches = SearchSymbols(clean);
+            if (matches.Count > 0)
+                return matches[0].Symbol;
+        }
+
+        return normalized;
     }
 
     private static string NormalizeSymbol(string input)

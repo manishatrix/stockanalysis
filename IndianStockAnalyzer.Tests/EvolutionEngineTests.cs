@@ -840,4 +840,249 @@ public class EvolutionEngineTests
             Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task SmartMoneyGaService_Evolves10GeneChromosomeValidatesCalibrationAndRanksOpportunities()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_smga_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var bench = CreateSeries(260, 22000m, 0.0004m);
+
+            List<StockQuote> BuildPatternSeries(bool endWithEarlyAccum, bool endWithDistribution, int seed)
+            {
+                var rng = new Random(seed);
+                var list = new List<StockQuote>(260);
+                var dt = new DateTime(2024, 1, 1);
+                decimal px = 300m;
+
+                for (int i = 0; i < 260; i++)
+                {
+                    while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+                    bool histAccum = (i >= 40 && i <= 47) || (i >= 100 && i <= 108) || (i >= 190 && i <= 197);
+                    bool histDist = (i >= 62 && i <= 65) || (i >= 125 && i <= 128) || (i >= 215 && i <= 218);
+                    bool tailAccum = endWithEarlyAccum && i >= 257;
+                    bool tailDist = endWithDistribution && i >= 256;
+
+                    decimal open = Math.Round(px, 2);
+                    decimal high, low, close;
+                    long vol;
+
+                    if (histAccum || tailAccum)
+                    {
+                        low = Math.Round(px * 0.986m, 2);
+                        close = Math.Round(px * 1.012m, 2);
+                        high = Math.Round(close * 1.002m, 2);
+                        vol = 2_700_000;
+                    }
+                    else if (histDist || tailDist)
+                    {
+                        high = Math.Round(px * 1.028m, 2);
+                        close = Math.Round(px * 0.982m, 2);
+                        low = Math.Round(close * 0.996m, 2);
+                        vol = 3_100_000;
+                    }
+                    else
+                    {
+                        decimal step = 1m + (decimal)((rng.NextDouble() - 0.48) * 0.012);
+                        close = Math.Round(Math.Max(20m, px * step), 2);
+                        high = Math.Round(Math.Max(open, close) * 1.006m, 2);
+                        low = Math.Round(Math.Min(open, close) * 0.994m, 2);
+                        vol = 950_000;
+                    }
+
+                    list.Add(new StockQuote { Date = dt, Open = open, High = high, Low = low, Close = close, Volume = vol });
+                    px = close;
+                    dt = dt.AddDays(1);
+                }
+
+                return list;
+            }
+
+            var dataset = new UniverseHistoricalDataset
+            {
+                BenchmarkNifty50Quotes = bench,
+                Stocks = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["EARLYACC.NS"] = new ValidatedStockHistory
+                    {
+                        Metadata = new StockMetadata { Symbol = "EARLYACC.NS", Name = "Early Accum Ltd", Sector = "Capital Goods" },
+                        Quotes = BuildPatternSeries(endWithEarlyAccum: true, endWithDistribution: false, seed: 101)
+                    },
+                    ["HEAVYDIST.NS"] = new ValidatedStockHistory
+                    {
+                        Metadata = new StockMetadata { Symbol = "HEAVYDIST.NS", Name = "Heavy Dist Ltd", Sector = "Metals" },
+                        Quotes = BuildPatternSeries(endWithEarlyAccum: false, endWithDistribution: true, seed: 202)
+                    },
+                    ["STEADY1.NS"] = new ValidatedStockHistory
+                    {
+                        Metadata = new StockMetadata { Symbol = "STEADY1.NS", Name = "Steady One Ltd", Sector = "IT" },
+                        Quotes = BuildPatternSeries(endWithEarlyAccum: true, endWithDistribution: false, seed: 303)
+                    },
+                    ["STEADY2.NS"] = new ValidatedStockHistory
+                    {
+                        Metadata = new StockMetadata { Symbol = "STEADY2.NS", Name = "Steady Two Ltd", Sector = "Banking" },
+                        Quotes = BuildPatternSeries(endWithEarlyAccum: false, endWithDistribution: false, seed: 404)
+                    }
+                }
+            };
+
+            var svc = new SmartMoneyGaService(
+                new StubUniverseDataService(dataset),
+                new TestHostEnvironment(tempRoot),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<SmartMoneyGaService>.Instance);
+
+            var report = await svc.RunSmartMoneyGaOnDatasetAsync(dataset);
+
+            Assert.Equal(4, report.StocksScanned);
+            Assert.NotNull(report.EvolvedGenome);
+            Assert.InRange(report.EvolvedGenome.RelVolThreshold, SmartMoneyGaGenome.Lower[0], SmartMoneyGaGenome.Upper[0]);
+            Assert.InRange(report.EvolvedGenome.MinClvThreshold, SmartMoneyGaGenome.Lower[1], SmartMoneyGaGenome.Upper[1]);
+            Assert.Equal(4, report.ProbabilityCalibration.Count);
+            Assert.Contains(report.TopAccumulationOpportunities, x => x.Symbol == "EARLYACC.NS");
+            Assert.Contains(report.HighDistributionWarnings, x => x.Symbol == "HEAVYDIST.NS");
+            Assert.False(string.IsNullOrWhiteSpace(report.HonestVerdict));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private sealed class SequencedIntradayProvider : IMarketDataProvider
+    {
+        private readonly Queue<List<StockQuote>> _responses;
+        public string ProviderName => "SequencedTest";
+        public SequencedIntradayProvider(params List<StockQuote>[] responses) => _responses = new Queue<List<StockQuote>>(responses);
+        public Task<MarketChartResult> FetchChartAsync(string symbol, string range, bool includeExtendedData, CancellationToken ct = default)
+            => Task.FromResult(new MarketChartResult { Symbol = symbol });
+        public Task<List<StockQuote>> FetchIntradayQuotesAsync(string symbol, string interval = "60m", string range = "1mo", CancellationToken ct = default)
+            => Task.FromResult(_responses.Count > 0 ? _responses.Dequeue() : new List<StockQuote>());
+    }
+
+    [Fact]
+    public async Task IntradayHistoricalDataStore_MergesDeduplicatesAndPreservesOlderBarsAcrossDays()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bharatstock_intraday_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var day1Bars = new List<StockQuote>
+            {
+                new() { Date = new DateTime(2026, 12, 3, 9, 15, 0), Open = 100m, High = 102m, Low = 99m, Close = 101m, Volume = 10_000 },
+                new() { Date = new DateTime(2026, 12, 3, 9, 20, 0), Open = 101m, High = 103m, Low = 100.5m, Close = 102m, Volume = 12_000 }
+            };
+            // Day 2 fetch drops the 09:15 bar (simulating Yahoo 60d expiry), updates 09:20 with reconciled close/vol, and adds Day 2 bar
+            var day2Bars = new List<StockQuote>
+            {
+                new() { Date = new DateTime(2026, 12, 3, 9, 20, 0), Open = 101m, High = 103.5m, Low = 100.5m, Close = 102.5m, Volume = 15_000 },
+                new() { Date = new DateTime(2026, 12, 4, 9, 15, 0), Open = 102.5m, High = 104m, Low = 102m, Close = 103.8m, Volume = 18_000 }
+            };
+
+            var provider = new SequencedIntradayProvider(day1Bars, day2Bars);
+            var store = new IntradayHistoricalDataStore(
+                provider,
+                new TestHostEnvironment(tempRoot),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<IntradayHistoricalDataStore>.Instance);
+
+            var (tot1, added1) = await store.SyncSymbolIntervalAsync("RELIANCE.NS", "5m");
+            Assert.Equal(2, tot1);
+            Assert.Equal(2, added1);
+
+            var (tot2, added2) = await store.SyncSymbolIntervalAsync("RELIANCE.NS", "5m");
+            Assert.Equal(3, tot2);   // Retained expired 09:15 bar + deduplicated 09:20 + appended Day 2 bar
+            Assert.Equal(1, added2);
+
+            var history = store.ReadIntradayHistory("RELIANCE.NS", "5m");
+            Assert.Equal(3, history.Count);
+            Assert.Equal(new DateTime(2026, 12, 3, 9, 15, 0), history[0].Date);
+            Assert.Equal(102.5m, history[1].Close);  // Reconciled finalized bar
+            Assert.Equal(15_000, history[1].Volume);
+            Assert.Equal(new DateTime(2026, 12, 4, 9, 15, 0), history[2].Date);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PostMarketReconciliation_ComputesExactIstScheduleAndLatestCompletedTradingDay()
+    {
+        // Monday 10:00 AM IST -> latest completed trading day is previous Friday; next run is Monday 16:10 IST
+        var monMorning = new DateTime(2026, 12, 7, 10, 0, 0);
+        Assert.Equal(new DateTime(2026, 12, 4), PostMarketReconciliationService.GetLatestCompletedTradingDateIst(monMorning));
+        Assert.Equal(new DateTime(2026, 12, 7, 16, 10, 0), PostMarketReconciliationService.ComputeNextScheduledRunIst(monMorning));
+
+        // Friday 16:25 IST -> latest completed is Friday; next run skips weekend to Monday 16:10 IST
+        var friPostClose = new DateTime(2026, 12, 4, 16, 25, 0);
+        Assert.Equal(new DateTime(2026, 12, 4), PostMarketReconciliationService.GetLatestCompletedTradingDateIst(friPostClose));
+        Assert.Equal(new DateTime(2026, 12, 7, 16, 10, 0), PostMarketReconciliationService.ComputeNextScheduledRunIst(friPostClose));
+
+        // Sunday 11:00 IST -> latest completed is Friday; next run is Monday 16:10 IST
+        var sunMorning = new DateTime(2026, 12, 6, 11, 0, 0);
+        Assert.Equal(new DateTime(2026, 12, 4), PostMarketReconciliationService.GetLatestCompletedTradingDateIst(sunMorning));
+        Assert.Equal(new DateTime(2026, 12, 7, 16, 10, 0), PostMarketReconciliationService.ComputeNextScheduledRunIst(sunMorning));
+    }
+
+    [Fact]
+    public void TechnicalIndicatorService_MapToSectorGroup_DoesNotMisclassifyCapitalGoodsOrHospitalsAsIT()
+    {
+        var svc = new TechnicalIndicatorService();
+        Assert.Equal("Capital Goods", svc.MapToSectorGroup("Capital Goods"));
+        Assert.Equal("Capital Goods", svc.MapToSectorGroup("Industrial Manufacturing"));
+        Assert.Equal("Healthcare", svc.MapToSectorGroup("Hospital"));
+        Assert.Equal("Healthcare", svc.MapToSectorGroup("Healthcare"));
+        Assert.Equal("Energy", svc.MapToSectorGroup("Utilities"));
+        Assert.Equal("Information Technology", svc.MapToSectorGroup("Information Technology"));
+        Assert.Equal("Information Technology", svc.MapToSectorGroup("IT"));
+        Assert.Equal("Information Technology", svc.MapToSectorGroup("IT - Software"));
+        Assert.Equal("Automobile", svc.MapToSectorGroup("Automobile and Auto Components"));
+        Assert.Equal("Financial Services", svc.MapToSectorGroup("Financial Services"));
+        Assert.Equal("Banking", svc.MapToSectorGroup("Private Sector Bank"));
+    }
+
+    [Fact]
+    public void StrategyApprovalService_RejectsThinSamplesSub55ProbAndWeakHoldout()
+    {
+        var svc = new StrategyApprovalService();
+        static List<ExecutedSimTrade> MakeTrades(int wins, int losses)
+        {
+            var list = new List<ExecutedSimTrade>();
+            for (int i = 0; i < wins; i++) list.Add(new ExecutedSimTrade { NetReturnFraction = 0.04 });
+            for (int i = 0; i < losses; i++) list.Add(new ExecutedSimTrade { NetReturnFraction = -0.02 });
+            return list;
+        }
+
+        var fullHealthy = new StockBacktestOutcome { TotalTrades = 20, WinningTrades = 14, NetReturnPct = 35.0, ProfitFactor = 1.8, MaxDrawdownPct = 14.0 };
+
+        // 1. Thin unseen sample (n = 6 < 10) -> INSUFFICIENT EVIDENCE
+        var thinWf = new StockBacktestOutcome { TotalTrades = 4, WinningTrades = 4, NetReturnPct = 8.0, ProfitFactor = 2.0, Trades = MakeTrades(4, 0) };
+        var thinHo = new StockBacktestOutcome { TotalTrades = 2, WinningTrades = 2, NetReturnPct = 5.0, ProfitFactor = 2.0, Trades = MakeTrades(2, 0) };
+        var thinRes = svc.EvaluateStockApproval(fullHealthy, thinWf, thinHo, eligible: true, entryTriggeredNow: true);
+        Assert.False(thinRes.Approved);
+        Assert.Equal("INSUFFICIENT EVIDENCE", thinRes.ApprovalStatus);
+
+        // 2. Sub-55% unseen calibrated probability (5 wins / 12 trades -> ~44%) -> REJECTED
+        var weakProbWf = new StockBacktestOutcome { TotalTrades = 8, WinningTrades = 3, NetReturnPct = 5.0, ProfitFactor = 1.2, Trades = MakeTrades(3, 5) };
+        var weakProbHo = new StockBacktestOutcome { TotalTrades = 4, WinningTrades = 2, NetReturnPct = 4.0, ProfitFactor = 1.2, Trades = MakeTrades(2, 2) };
+        var weakProbRes = svc.EvaluateStockApproval(fullHealthy, weakProbWf, weakProbHo, eligible: true, entryTriggeredNow: true);
+        Assert.False(weakProbRes.Approved);
+        Assert.Equal("REJECTED", weakProbRes.ApprovalStatus);
+
+        // 3. Weak holdout (< 3.0%) even with good win rate -> REJECTED
+        var okWf = new StockBacktestOutcome { TotalTrades = 8, WinningTrades = 6, NetReturnPct = 12.0, ProfitFactor = 1.7, Trades = MakeTrades(6, 2) };
+        var weakHo = new StockBacktestOutcome { TotalTrades = 4, WinningTrades = 3, NetReturnPct = 1.3, ProfitFactor = 1.1, Trades = MakeTrades(3, 1) };
+        var weakHoRes = svc.EvaluateStockApproval(fullHealthy, okWf, weakHo, eligible: true, entryTriggeredNow: true);
+        Assert.False(weakHoRes.Approved);
+        Assert.Equal("REJECTED", weakHoRes.ApprovalStatus);
+
+        // 4. Clean strong unseen evidence (n = 12, 9 wins -> 67% prob, WF +12%, HO +8%) -> APPROVED
+        var strongHo = new StockBacktestOutcome { TotalTrades = 4, WinningTrades = 3, NetReturnPct = 8.5, ProfitFactor = 1.8, Trades = MakeTrades(3, 1) };
+        var strongRes = svc.EvaluateStockApproval(fullHealthy, okWf, strongHo, eligible: true, entryTriggeredNow: true);
+        Assert.True(strongRes.Approved);
+        Assert.Equal("APPROVED FOR PAPER TRADING", strongRes.ApprovalStatus);
+        Assert.True(strongRes.CalibratedProbPct >= 55);
+    }
 }

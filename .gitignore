@@ -5,6 +5,7 @@ data/intelligence_cache/
 data/ohlcv_cache/
 data/historical/
 data/evolution/
+data/logs/
 
 # Build outputs & IDE state
 bin/

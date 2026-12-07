@@ -71,6 +71,7 @@ function renderUnifiedTopPicks() {
   let rows = (unifiedPicksResponse.recommendations || []).filter(r => {
     if (filter === 'actionable' && r.actionVerdict !== '🔥 TOP BUY TODAY' && r.actionVerdict !== '✅ STRONG CANDIDATE') return false;
     if (filter === 'top-buy' && r.actionVerdict !== '🔥 TOP BUY TODAY') return false;
+    if (filter === 'early-sm' && !(r.isEarlySmartMoneyEntry || ((r.smartMoneyPhase === 'Initial Buying' || r.smartMoneyPhase === 'Active Accumulation' || r.smartMoneyPhase === 'Breakout After Accumulation') && r.smartMoneyDistributionRisk === 'Low'))) return false;
     if (filter === 'macd-sustained' && !(r.macdCrossoverState === 'Bullish Crossover' && r.macdSustainabilityVerdict === 'Likely to Sustain')) return false;
     if (filter === 'safe-no-trap' && (r.isTrapFlagged || (r.actionVerdict !== '🔥 TOP BUY TODAY' && r.actionVerdict !== '✅ STRONG CANDIDATE'))) return false;
     if (filter === 'evo-approved' && !r.backtestedAlgoApproved) return false;
@@ -135,6 +136,15 @@ function renderUnifiedTopPicks() {
     const trapColor = r.isTrapFlagged ? 'var(--bearish)' : trapRisk === 'Safe Entry Zone' ? 'var(--bullish)' : 'var(--accent-amber)';
     const adxText = r.adx14 != null ? `ADX ${Number(r.adx14).toFixed(0)}` : '';
     const obvText = r.obvTrend && r.obvTrend !== 'Neutral' ? r.obvTrend : '';
+    const smPhase = r.smartMoneyPhase || 'Neutral';
+    const smColor = r.smartMoneyDistributionRisk === 'High' || smPhase === 'Distribution'
+      ? 'var(--bearish)'
+      : r.isEarlySmartMoneyEntry || smPhase === 'Initial Buying' || smPhase === 'Active Accumulation' || smPhase === 'Breakout After Accumulation'
+        ? '#38bdf8'
+        : 'var(--text-dim)';
+    const smLine = smPhase !== 'Neutral'
+      ? `<div style="font-size:0.65rem; margin-top:2px; color:${smColor}; font-weight:700;">🏦 ${r.isEarlySmartMoneyEntry ? 'Early ' : ''}${smPhase}${r.smartMoneyRemainingDays > 0 ? ` · Day ${r.smartMoneyAgeDays} (~${Number(r.smartMoneyRemainingDays).toFixed(1)}d left)` : ''} · ${r.smartMoneySustainedTrendProbPct || 0}% Sust</div>`
+      : '';
 
     return `
       <tr onclick="loadStock('${r.symbol}'); switchDashboardTab('analysis');">
@@ -153,6 +163,7 @@ function renderUnifiedTopPicks() {
           <div><b>${r.recommendedMode}</b> · ${r.technicalQualityScore}/100</div>
           <div style="font-size:0.68rem; color:var(--text-muted);">MTF ${r.mtfAlignedCount}/${r.mtfTotalCount}${adxText ? ` · ${adxText}` : ''}${obvText ? ` · ${obvText}` : ''}</div>
           <div style="font-size:0.66rem; margin-top:2px; color:${trapColor}; font-weight:700;">${r.isTrapFlagged ? '⚠ ' : '🛡 '}${trapRisk}${macdMini ? ' · ' + macdMini : ''}</div>
+          ${smLine}
         </td>
         <td title="${typeof escapeHtmlAttr === 'function' ? escapeHtmlAttr(r.bestEntryReason || '') : ''}">
           <div><b style="color:#38bdf8;">Best: ₹${bestEntry.toFixed(1)}</b> <span style="font-size:0.66rem; font-weight:700; color:${entryDiffColor};">(${entryDiffLabel})</span></div>

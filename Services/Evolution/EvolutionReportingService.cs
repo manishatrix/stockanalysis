@@ -213,8 +213,39 @@ public class EvolutionReportingService : IEvolutionReportingService
             var holdoutOutcome = _backtester.SimulateSingleStock(s, chosenGenome, holdoutStart, s.Count - 1, config);
             bool entryNow = _genomeService.ShouldEnter(s, s.Count - 1, chosenGenome);
 
+            // Cross-model Smart Money Distribution Guardrail: never flag BUY CANDIDATE NOW during active Institutional Distribution
+            bool activeInstitutionalDistribution = false;
+            if (s.Count >= 60)
+            {
+                int tailStart = Math.Max(0, s.Count - 140);
+                var tailQuotes = new List<StockQuote>(s.Count - tailStart);
+                for (int ti = tailStart; ti < s.Count; ti++)
+                {
+                    tailQuotes.Add(new StockQuote
+                    {
+                        Date = s.Dates[ti],
+                        Open = (decimal)s.Open[ti],
+                        High = (decimal)s.High[ti],
+                        Low = (decimal)s.Low[ti],
+                        Close = (decimal)s.Close[ti],
+                        Volume = (long)Math.Max(0.0, s.Volume[ti])
+                    });
+                }
+                var smCheck = SmartMoneyDetectorService.AnalyzeSeries(tailQuotes);
+                if (smCheck.CurrentPhase == "Distribution" || smCheck.DistributionRisk == "High")
+                {
+                    activeInstitutionalDistribution = true;
+                    entryNow = false;
+                }
+            }
+
             var (status, approved, prob, sampleN, reliability, rationale) =
                 _approvalService.EvaluateStockApproval(fullOutcome, wfOutcome, holdoutOutcome, item.EligibleForSwing, entryNow);
+
+            if (activeInstitutionalDistribution)
+            {
+                rationale += " ⚠️ Active Institutional Distribution detected — live buy trigger suppressed.";
+            }
 
             var regimeReturns = new Dictionary<string, decimal>();
             foreach (MacroRegime5 reg in Enum.GetValues<MacroRegime5>())
@@ -315,11 +346,12 @@ public class EvolutionReportingService : IEvolutionReportingService
 
         if (entryTriggeredNow) score += approved ? 400m : 100m;
         score += prob * 2.5m;
-        score += Math.Clamp(holdoutRet, -30m, 50m);
-        score += Math.Clamp(oosRet, -30m, 50m) * 0.8m;
+        // Cap single-stock holdout/WF outliers (e.g. +214% outlier) so consistent multi-trade leaders rank highest
+        score += Math.Clamp(holdoutRet, -25m, 40m);
+        score += Math.Clamp(oosRet, -25m, 40m) * 0.8m;
         score += Math.Clamp(sharpe * 10m, -20m, 30m);
         score += stability * 0.3m;
-        score += Math.Clamp(netRet * 0.15m, -15m, 25m);
+        score += Math.Clamp(netRet * 0.12m, -15m, 20m);
         return Math.Round(score, 2);
     }
 

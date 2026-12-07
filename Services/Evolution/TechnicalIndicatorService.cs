@@ -218,18 +218,23 @@ public class TechnicalIndicatorService : ITechnicalIndicatorService
     public string MapToSectorGroup(string rawSector)
     {
         if (string.IsNullOrWhiteSpace(rawSector)) return "Other";
-        string s = rawSector.ToUpperInvariant();
+        string s = rawSector.Trim().ToUpperInvariant();
+
+        // Check specific NSE industries FIRST and NEVER match substring "IT" inside "CAPITAL" / "HOSPITAL" / "UTILITIES"
         if (s.Contains("BANK")) return "Banking";
         if (s.Contains("FINANCIAL") || s.Contains("NBFC") || s.Contains("INSURANCE") || s.Contains("EXCHANGE")) return "Financial Services";
-        if (s.Contains("IT") || s.Contains("INFORMATION TECH") || s.Contains("SOFTWARE")) return "Information Technology";
+        if (s.Contains("DEFENCE") || s.Contains("AEROSPACE")) return "Defence";
+        if (s.Contains("CAPITAL GOODS") || s.Contains("CONSTRUCTION") || s.Contains("INFRA") || s.Contains("INDUSTRIAL") || s.Contains("CABLES") || s.Contains("ENGINEERING")) return "Capital Goods";
         if (s.Contains("AUTO")) return "Automobile";
         if (s.Contains("PHARMA")) return "Pharma";
         if (s.Contains("HEALTH") || s.Contains("HOSPITAL")) return "Healthcare";
-        if (s.Contains("DEFENCE") || s.Contains("AEROSPACE")) return "Defence";
-        if (s.Contains("CAPITAL GOODS") || s.Contains("INFRA") || s.Contains("INDUSTRIAL") || s.Contains("CABLES") || s.Contains("ENGINEERING")) return "Capital Goods";
-        if (s.Contains("OIL") || s.Contains("GAS") || s.Contains("POWER") || s.Contains("ENERGY") || s.Contains("RENEWABLE")) return "Energy";
+        if (s.Contains("INFORMATION TECH") || s.Contains("SOFTWARE") || s == "IT" || s.StartsWith("IT ") || s.EndsWith(" IT") || s.Contains(" IT ")) return "Information Technology";
+        if (s.Contains("OIL") || s.Contains("GAS") || s.Contains("POWER") || s.Contains("ENERGY") || s.Contains("RENEWABLE") || s.Contains("UTIL")) return "Energy";
         if (s.Contains("METAL") || s.Contains("MINING") || s.Contains("STEEL")) return "Metals";
-        if (s.Contains("FMCG") || s.Contains("CONSUMER")) return "FMCG";
+        if (s.Contains("CHEMICAL")) return "Chemicals";
+        if (s.Contains("REALTY") || s.Contains("REAL ESTATE")) return "Realty";
+        if (s.Contains("TELECOM")) return "Telecom";
+        if (s.Contains("FMCG") || s.Contains("FAST MOVING") || s.Contains("CONSUMER")) return "FMCG";
         return "Other";
     }
 

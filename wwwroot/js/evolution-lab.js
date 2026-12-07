@@ -35,6 +35,7 @@ async function refreshEvolutionLab(includeLists = true) {
   if (includeLists) {
     loadHistoricalWarehouseStatus();
     loadNifty500RuleGaStatus();
+    loadSmartMoneyGaStatus();
   }
   try {
     const curRes = await fetch('/api/evolution/current');
@@ -487,16 +488,66 @@ let ruleGaPollTimer = null;
 
 async function loadHistoricalWarehouseStatus() {
   const el = document.getElementById('hist-warehouse-summary');
-  if (!el) return;
+  if (el) {
+    try {
+      const res = await fetch('/api/historical/status', { cache: 'no-store' });
+      if (res.ok) {
+        const m = await res.json();
+        const earliest = m.earliestBarDate ? String(m.earliestBarDate).slice(0, 10) : '--';
+        const latest = m.latestBarDate ? String(m.latestBarDate).slice(0, 10) : '--';
+        el.textContent = `📦 Local Warehouse: ${m.totalStoredSymbols || 0} symbols (${m.nifty500CoveredSymbols || 0}/501 Nifty 500) · ${Number(m.totalBarsStored || 0).toLocaleString('en-IN')} daily bars (${earliest} → ${latest}) · ${m.splitGlitchesRepaired || 0} split glitches repaired.`;
+      }
+    } catch (err) {
+      console.debug('Historical warehouse status error:', err);
+    }
+  }
+  loadReconciliationStatus();
+}
+
+let reconPollTimer = null;
+
+async function loadReconciliationStatus() {
+  if (reconPollTimer) { clearTimeout(reconPollTimer); reconPollTimer = null; }
+  const el = document.getElementById('hist-reconciliation-summary');
+  const btn = document.getElementById('btn-hist-reconcile');
   try {
-    const res = await fetch('/api/historical/status', { cache: 'no-store' });
+    const res = await fetch('/api/historical/reconciliation/status', { cache: 'no-store' });
     if (!res.ok) return;
-    const m = await res.json();
-    const earliest = m.earliestBarDate ? String(m.earliestBarDate).slice(0, 10) : '--';
-    const latest = m.latestBarDate ? String(m.latestBarDate).slice(0, 10) : '--';
-    el.textContent = `📦 Local Warehouse: ${m.totalStoredSymbols || 0} symbols (${m.nifty500CoveredSymbols || 0}/501 Nifty 500) · ${Number(m.totalBarsStored || 0).toLocaleString('en-IN')} bars (${earliest} → ${latest}) · ${m.splitGlitchesRepaired || 0} split glitches repaired · ${m.symbolsStitchedWithYahoo || 0} Yahoo-stitched.`;
+    const s = await res.json();
+    const iw = s.intradayWarehouse || {};
+    if (btn) {
+      btn.disabled = Boolean(s.isRunning);
+      btn.textContent = s.isRunning ? '⏳ Reconciling EOD + 5m/15m...' : '📥 Reconcile EOD + 5m/15m';
+    }
+    if (el) {
+      const nextStr = s.nextScheduledRunIst ? String(s.nextScheduledRunIst).replace('T', ' ').slice(0, 16) + ' IST' : '16:10 IST';
+      const archiveTxt = (iw.totalBars5m > 0 || iw.totalBars15m > 0)
+        ? `Intraday Archive: 5m ${Number(iw.totalBars5m || 0).toLocaleString('en-IN')} bars (${iw.totalSymbols5m || 0} sym) · 15m ${Number(iw.totalBars15m || 0).toLocaleString('en-IN')} bars (${iw.totalSymbols15m || 0} sym)`
+        : 'Intraday 5m/15m archive ready to seed';
+      el.textContent = s.isRunning
+        ? `⏳ ${s.statusMessage || 'Reconciling...'}`
+        : `⏱ Auto Post-Market Reconciliation (Next: ${nextStr}) · Last: ${s.lastReconciledTradingDateIst || 'Pending'} · ${archiveTxt}`;
+    }
+    if (s.isRunning) {
+      reconPollTimer = setTimeout(loadReconciliationStatus, 2500);
+    }
   } catch (err) {
-    console.debug('Historical warehouse status error:', err);
+    console.debug('Reconciliation status error:', err);
+  }
+}
+
+async function runPostMarketReconciliationNow() {
+  const btn = document.getElementById('btn-hist-reconcile');
+  const el = document.getElementById('hist-reconciliation-summary');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Reconciling EOD + 5m/15m...'; }
+  try {
+    const res = await fetch('/api/historical/reconciliation/run?includeIntraday=true', { method: 'POST' });
+    const d = await res.json();
+    if (el) el.textContent = `⏳ ${d.statusMessage || 'Started reconciliation...'}`;
+    loadReconciliationStatus();
+  } catch (err) {
+    if (el) el.textContent = `Reconciliation error: ${err.message}`;
+    if (btn) { btn.disabled = false; btn.textContent = '📥 Reconcile EOD + 5m/15m'; }
   }
 }
 
@@ -677,5 +728,134 @@ function renderNifty500RuleGaReport(r) {
         <td style="font-size:0.7rem;">${p.mom20RankPct}% / ${p.mom60RankPct}% / ${p.rs60RankPct}% / ${p.lowVolRankPct}%</td>
       </tr>
     `).join('');
+  }
+}
+
+
+// ============================================================
+// Smart Money 4-Model Early Detection & Survival GA Controller
+// ============================================================
+let smartMoneyGaPollTimer = null;
+
+async function runSmartMoneyGa() {
+  const btn = document.getElementById('btn-run-smart-money-ga');
+  const statusEl = document.getElementById('sm-ga-status-bar');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Running Smart Money GA...'; }
+  try {
+    const res = await fetch('/api/evolution/smart-money-ga/run', { method: 'POST' });
+    const data = await res.json();
+    if (statusEl) statusEl.innerHTML = `<strong>Smart Money 4-Model GA:</strong> ${escapeHtmlAttr(data.statusMessage || 'Running...')}`;
+    loadSmartMoneyGaStatus();
+  } catch (err) {
+    if (statusEl) statusEl.innerHTML = `<strong>Error:</strong> ${escapeHtmlAttr(err.message)}`;
+    if (btn) { btn.disabled = false; btn.textContent = '🏦 Run Smart Money 4-Model GA'; }
+  }
+}
+
+async function loadSmartMoneyGaStatus() {
+  if (smartMoneyGaPollTimer) { clearTimeout(smartMoneyGaPollTimer); smartMoneyGaPollTimer = null; }
+  const btn = document.getElementById('btn-run-smart-money-ga');
+  const statusEl = document.getElementById('sm-ga-status-bar');
+  try {
+    const res = await fetch('/api/evolution/smart-money-ga/latest', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (btn) {
+      btn.disabled = Boolean(data.isRunning);
+      btn.textContent = data.isRunning ? '⏳ Running Smart Money GA...' : '🏦 Run Smart Money 4-Model GA';
+    }
+    if (statusEl) {
+      const msg = (data.statusMessage && data.statusMessage !== 'Idle')
+        ? data.statusMessage
+        : 'Ready to evolve 10-gene Smart Money Early Accumulation & Survival model across Nifty 500.';
+      statusEl.innerHTML = `<strong>Smart Money 4-Model GA (${data.isRunning ? 'RUNNING' : 'READY'}):</strong> ${escapeHtmlAttr(msg)}`;
+    }
+    if (data.report) {
+      renderSmartMoneyGaReport(data.report);
+    }
+    if (data.isRunning) {
+      smartMoneyGaPollTimer = setTimeout(loadSmartMoneyGaStatus, 2000);
+    }
+  } catch (err) {
+    console.debug('Smart Money GA poll error:', err);
+  }
+}
+
+function renderSmartMoneyGaReport(r) {
+  const wrap = document.getElementById('sm-ga-results-wrap');
+  if (!wrap || !r) return;
+  wrap.hidden = false;
+
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  set('smga-ga1-prec', `${r.ga1EarlyDetectionPrecisionPct ?? '--'}% (${r.historicalEpisodesMined || 0} OOS ep)`);
+  set('smga-ga2-cont', `${r.ga2OosContinuationAccuracyPct ?? '--'}%`);
+  set('smga-ga3-mae', `${r.ga3DurationMaeDays ?? '--'} days`);
+  set('smga-ga4-dist', `${Number(r.ga4DistributionAvoidanceDropPct ?? 0) >= 0 ? '-' : '+'}${Math.abs(Number(r.ga4DistributionAvoidanceDropPct ?? 0)).toFixed(2)}% avg`);
+  set('smga-oos-ret', `${Number(r.oosAvg10dReturnAfterSignalPct ?? 0) >= 0 ? '+' : ''}${r.oosAvg10dReturnAfterSignalPct ?? '--'}%`);
+  set('smga-early-ext', `+${r.ga1AvgEarlyEntryExtensionPct ?? '--'}% from Day 0`);
+
+  const gBox = document.getElementById('sm-ga-genome-box');
+  if (gBox) {
+    const g = r.evolvedGenome || {};
+    gBox.innerHTML = `
+      <div><b style="color:#34d399;">${escapeHtmlAttr(r.honestVerdict || '')}</b></div>
+      <div style="margin-top:0.25rem; color:#cbd5e1;">
+        <b>Stocks Scanned:</b> ${r.stocksScanned || 0} (${r.elapsedSeconds ?? '--'}s) ·
+        <b>Train:</b> ${escapeHtmlAttr(r.trainPeriod || '--')} ·
+        <b>Embargoed OOS:</b> ${escapeHtmlAttr(r.outOfSamplePeriod || '--')} ·
+        <b>OOS Fitness:</b> ${r.oosFitnessScore ?? '--'}
+      </div>
+      <div style="margin-top:0.25rem; font-family:monospace; color:#38bdf8;">
+        RelVol≥${g.relVolThreshold}x, CLV≥${g.minClvThreshold}, OBV(${g.obvLookback}D), RS(${g.rsLookback}D), Win=${g.accumWindow}D, MaxEarlyExt≤${g.maxEarlyPriceExtensionPct}%, UpDnVol≥${g.minUpDownVolRatio}x, MinSess=${g.minAccumSessions}, DistSens=${g.distributionSensitivity}, Horizon=${g.durationHorizonDays}D · Logistic Calibrated (b=${g.calibrationIntercept ?? 0})
+      </div>
+    `;
+  }
+
+  const calBody = document.getElementById('smga-calibration-tbody');
+  if (calBody) {
+    calBody.innerHTML = (r.probabilityCalibration || []).map(b => `
+      <tr>
+        <td><b>${escapeHtmlAttr(b.predictedBand || '')}</b></td>
+        <td>${b.sampleCount}</td>
+        <td>${b.avgPredictedProbPct}%</td>
+        <td class="${Number(b.actualContinuationRatePct) >= 48 ? 'portfolio-positive' : ''}"><b>${b.actualContinuationRatePct}%</b></td>
+        <td class="${Number(b.avgForward10dReturnPct) >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${Number(b.avgForward10dReturnPct) >= 0 ? '+' : ''}${b.avgForward10dReturnPct}%</td>
+      </tr>
+    `).join('');
+  }
+
+  const oppsBody = document.getElementById('smga-opps-tbody');
+  if (oppsBody) {
+    const opps = r.topAccumulationOpportunities || [];
+    oppsBody.innerHTML = opps.length === 0
+      ? '<tr><td colspan="7" class="portfolio-empty">No qualifying early accumulation opportunities detected today.</td></tr>'
+      : opps.map(o => `
+        <tr onclick="loadStock('${o.symbol}'); switchDashboardTab('analysis');">
+          <td><b>#${o.rank}</b></td>
+          <td><b>${escapeHtmlAttr(o.symbol)}</b><div class="tbl-name">${escapeHtmlAttr(o.companyName || '')}</div></td>
+          <td><span class="tbl-badge ${o.currentPhase === 'Initial Buying' || o.currentPhase === 'Breakout After Accumulation' ? 'strong-buy' : 'buy'}">${escapeHtmlAttr(o.currentPhase)}</span></td>
+          <td><b>${o.accumulationScore}</b></td>
+          <td>Day ${o.accumulationAgeDays} · <b style="color:#38bdf8;">~${Number(o.expectedRemainingDays).toFixed(1)}d</b></td>
+          <td class="portfolio-positive">${o.continuationProb5dPct}% / <b>${o.sustainedTrendProbPct}%</b></td>
+          <td>${Number(o.priceChangeSinceDay0Pct) >= 0 ? '+' : ''}${Number(o.priceChangeSinceDay0Pct).toFixed(1)}%</td>
+        </tr>
+      `).join('');
+  }
+
+  const distBody = document.getElementById('smga-dist-tbody');
+  if (distBody) {
+    const dists = r.highDistributionWarnings || [];
+    distBody.innerHTML = dists.length === 0
+      ? '<tr><td colspan="6" class="portfolio-empty">No high institutional distribution warnings today.</td></tr>'
+      : dists.map(d => `
+        <tr onclick="loadStock('${d.symbol}'); switchDashboardTab('analysis');">
+          <td><b>#${d.rank}</b></td>
+          <td><b>${escapeHtmlAttr(d.symbol)}</b><div class="tbl-name">${escapeHtmlAttr(d.companyName || '')}</div></td>
+          <td><span class="tbl-badge sell">${escapeHtmlAttr(d.currentPhase)}</span></td>
+          <td class="portfolio-negative"><b>${d.accumulationScore}/100</b></td>
+          <td>${Number(d.relativeVolume).toFixed(2)}x</td>
+          <td class="${Number(d.relativeStrength10dPct) >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${Number(d.relativeStrength10dPct) >= 0 ? '+' : ''}${Number(d.relativeStrength10dPct).toFixed(1)}%</td>
+        </tr>
+      `).join('');
   }
 }

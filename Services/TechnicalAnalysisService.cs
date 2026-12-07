@@ -124,9 +124,22 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         {
             indicators.ExtensionFromEma20Pct = Math.Round(((currentPrice - indicators.Ema20.Value) / indicators.Ema20.Value) * 100m, 2);
         }
+        if (indicators.Atr14.HasValue && currentPrice > 0m)
+        {
+            indicators.AtrPercent = Math.Round((indicators.Atr14.Value / currentPrice) * 100m, 2);
+        }
 
-        // 12. Anti-Trap Entry Guardrail (Top-Buying Trap vs Falling Knife Trap vs Safe Entry Zone)
+        // 11B. Minervini Volatility Contraction Pattern (VCP) & O'Neil Volume Dry-Up (VDU) Pullback
+        var (vcpRatio, isVcpSqueeze, isVduPullback) = EvaluateVcpAndVolumeDryUp(quotes, indicators, currentPrice);
+        indicators.VcpContractionRatio = vcpRatio;
+        indicators.IsVcpSqueeze = isVcpSqueeze;
+        indicators.IsVolumeDryUpPullback = isVduPullback;
+
+        // 12. Anti-Trap Entry Guardrail (ATR-Normalized Top-Buying Trap vs Falling Knife Trap vs Safe Entry Zone)
         indicators.EntryTrap = EvaluateEntryTrap(quotes, indicators, currentPrice);
+
+        // 13. Smart Money Early Detection, Microstructure Footprints & Kaplan-Meier Survival Analysis
+        indicators.SmartMoney = SmartMoneyDetectorService.AnalyzeSeries(quotes);
 
         return indicators;
     }
@@ -171,11 +184,21 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         signal.SuggestedEntry = signal.EntryZone.IdealEntry;
         signal.EntryZoneText = $"₹{signal.EntryZone.AcceptableRangeMin:N2} - ₹{signal.EntryZone.AcceptableRangeMax:N2}";
 
-        // Section 5A Refinement: Calculate TRUE structural stop without artificially tightening it
+        // Section 5A Refinement: Calculate TRUE structural stop without artificially tightening it.
+        // In an advancing Stage-2 uptrend, anchor structural support to the recent 8-session swing low / rising 20 EMA
+        // rather than a stale 20-day basement low that sits 10%+ below price.
         decimal entryRef = signal.SuggestedEntry > 0 ? signal.SuggestedEntry : currentPrice;
+        decimal recentSwingLow = quotes.Count >= 8
+            ? quotes.Skip(quotes.Count - 8).Min(q => q.Low)
+            : support;
+        bool isAdvancingUptrend = marketRegime != "sideways" && currentPrice >= ema20 && ema20 >= ema50;
+        decimal activeSwingSupport = isAdvancingUptrend
+            ? Math.Max(support, Math.Min(recentSwingLow, ema20))
+            : support;
+
         decimal structuralSl = marketRegime == "sideways"
             ? Math.Min(support * 0.985m, Math.Min(currentPrice, entryRef) - (1.15m * atr))
-            : Math.Min(Math.Min(currentPrice, entryRef) - (1.4m * atr), support * 0.992m);
+            : Math.Min(Math.Min(currentPrice, entryRef) - (1.4m * atr), activeSwingSupport * 0.992m);
 
         structuralSl = Math.Max(0.5m, Math.Round(structuralSl, 2));
         if (structuralSl >= entryRef)
@@ -196,6 +219,10 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
 
         var macdInfo = ind.MacdCrossover ?? new MacdCrossoverInfo();
         var trapInfo = ind.EntryTrap ?? new EntryTrapAnalysis();
+        var sm = ind.SmartMoney ?? new SmartMoneyAnalysis();
+        bool isSmDistributionBlocked = sm.CurrentPhase == "Distribution" && sm.DistributionRisk == "High" && sm.DistributionScore >= 64;
+        bool isSmBullishSupport = sm.IsEarlyEntryOpportunity
+            || ((sm.CurrentPhase is "Initial Buying" or "Active Accumulation" or "Breakout After Accumulation") && sm.DistributionRisk == "Low" && sm.SustainedTrendProbPct >= 55);
         decimal adx = ind.Adx14 ?? 20m;
         decimal plusDi = ind.PlusDi14 ?? 20m;
         decimal minusDi = ind.MinusDi14 ?? 20m;
@@ -368,8 +395,8 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
 
             bool isTrendBullish = currentPrice >= ema20 && ema20 >= ema50;
             bool isAbove200Ema = currentPrice >= ema200;
-            bool isRsiSweetSpot = rsi >= 48m && rsi <= 68m;
-            bool isRsiOverbought = rsi > 70m;
+            bool isRsiSweetSpot = rsi >= 48m && rsi <= 72m;
+            bool isRsiOverbought = rsi >= 75m || (rsi >= 70m && mfi >= 82m);
             bool isVolumeSurging = volRatio >= 1.35m;
             decimal projectedRrr = risk > 0 ? Math.Round((signal.Target1 - entryRef) / risk, 2) : 1.6m;
             bool isRrrAcceptable = projectedRrr >= 1.6m;
@@ -379,7 +406,8 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             signal.Checklist["MACD Bullish Crossover (Sustained)"] = isMacdBullishSustained;
             signal.Checklist["Anti-Trap Guardrail (No Top-Chase / Falling Knife)"] = !trapInfo.IsTopBuyingTrap && !trapInfo.IsFallingKnifeTrap;
             signal.Checklist["Trend Strength & Money Flow (ADX >= 18, OBV/MFI)"] = isDirectionalHealthy && isFlowHealthy;
-            signal.Checklist["Momentum Sweet Spot (RSI 48 - 68)"] = isRsiSweetSpot;
+            signal.Checklist["Smart Money Footprint (Accumulation / Low Dist Risk)"] = !isSmDistributionBlocked && sm.DistributionRisk != "High" && (isSmBullishSupport || sm.AccumulationScore >= 50);
+            signal.Checklist["Momentum Sweet Spot (RSI 48 - 72)"] = isRsiSweetSpot;
             signal.Checklist["Institutional Volume Spike (>= 1.35x)"] = isVolumeSurging;
             signal.Checklist["Within No-Chase Zone & Structural Stop <= 5.5%"] = !signal.EntryZone.IsExtendedAboveNoChase && !signal.ExceedsMaxRiskLimit;
             signal.Checklist["Risk/Reward Ratio (RRR >= 1.6)"] = isRrrAcceptable;
@@ -395,13 +423,19 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             else if (isTemporaryMacdCross) winProb -= 6;
             else if (macdInfo.IsBearishCrossover) winProb -= 8;
             if (isDirectionalHealthy && isFlowHealthy) winProb += 4;
+            if (sm.IsEarlyEntryOpportunity) winProb += 6;
+            else if (isSmBullishSupport) winProb += 4;
+            else if (isSmDistributionBlocked) winProb -= 14;
+            else if (sm.DistributionRisk == "Moderate") winProb -= 4;
             if (trapInfo.IsTopBuyingTrap) winProb -= 12;
             if (trapInfo.IsFallingKnifeTrap) winProb -= 16;
             if (isRsiOverbought) winProb -= 12;
             if (!isAbove200Ema) winProb -= 14;
             signal.WinProbabilityPercent = Math.Clamp(winProb, 24, 86);
 
-            bool pullbackTrigger = isTrendBullish && isAbove200Ema && Math.Abs(currentPrice - ema20) / currentPrice <= 0.03m && rsi >= 44m && rsi <= 64m;
+            bool pullbackTrigger = isTrendBullish && isAbove200Ema && Math.Abs(currentPrice - ema20) / currentPrice <= 0.035m && rsi >= 44m && rsi <= 68m;
+            bool vcpOrVduTrigger = isTrendBullish && isAbove200Ema && (ind.IsVcpSqueeze || ind.IsVolumeDryUpPullback) && isRrrAcceptable && isFlowHealthy && !isRsiOverbought;
+            bool leaderMomentumTrigger = isTrendBullish && isAbove200Ema && ind.MinerviniTrendPassed && isDirectionalHealthy && isFlowHealthy && !isRsiOverbought && isRrrAcceptable && (isMacdBullishSustained || isSmBullishSupport);
             bool breakoutTrigger = isTrendBullish && isAbove200Ema && isVolumeSurging && isRsiSweetSpot && isRrrAcceptable && ind.MinerviniTrendPassed;
             bool macdSustainedBuyTrigger = isFreshSustainedMacdCross && isAbove200Ema && currentPrice >= ema20 && !isRsiOverbought && isRrrAcceptable;
 
@@ -416,13 +450,19 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             else if (signal.EntryZone.IsExtendedAboveNoChase || isRsiOverbought || trapInfo.IsTopBuyingTrap)
             {
                 signal.Action = "HOLD / NEUTRAL";
-                signal.RiskGrade = trapInfo.IsTopBuyingTrap ? "C (Top-Buying Trap)" : "C (Overextended)";
+                signal.RiskGrade = trapInfo.IsTopBuyingTrap ? "C (Top-Buying Trap)" : isRsiOverbought ? "C (Overheated RSI/MFI)" : "C (Overextended)";
                 signal.SetupType = trapInfo.IsTopBuyingTrap
                     ? "Top-Buying Trap Blocked — Wait for Pullback"
-                    : "Extended Above No-Chase Price — Await Pullback";
+                    : isRsiOverbought
+                        ? "Overheated Momentum (RSI/MFI) — Await Cooling"
+                        : "Extended Above No-Chase Price — Await Pullback";
                 if (trapInfo.IsTopBuyingTrap)
                 {
                     signal.Rationales.Add(trapInfo.Summary);
+                }
+                else if (isRsiOverbought)
+                {
+                    signal.Rationales.Add($"Short-term momentum is overheated (RSI {rsi:N1}, MFI {mfi:N1}) — wait for cooling before entry.");
                 }
                 else
                 {
@@ -430,37 +470,54 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
                 }
                 signal.Rationales.Add($"Suggested Best Entry (Limit Pullback): ₹{signal.SuggestedEntry:N2} ({signal.EntryZone.BestEntryReason}).");
             }
-            else if ((breakoutTrigger || (macdSustainedBuyTrigger && isTrendBullish && isVolumeSurging && ind.MinerviniTrendPassed)) && !signal.ExceedsMaxRiskLimit && !isWeakBull)
+            else if ((breakoutTrigger || (vcpOrVduTrigger && ind.MinerviniTrendPassed && isDirectionalHealthy) || (leaderMomentumTrigger && (isVolumeSurging || sm.IsEarlyEntryOpportunity || adx >= 25m)) || (macdSustainedBuyTrigger && isTrendBullish && isVolumeSurging && ind.MinerviniTrendPassed)) && !signal.ExceedsMaxRiskLimit && !isWeakBull)
             {
                 signal.Action = "STRONG BUY";
                 signal.RiskGrade = "A+ (Prime Setup)";
-                signal.SetupType = isFreshSustainedMacdCross
-                    ? "Institutional SEPA Breakout + Sustained MACD Crossover"
-                    : "Institutional SEPA Breakout + Volume Surge";
+                signal.SetupType = vcpOrVduTrigger && !breakoutTrigger
+                    ? (ind.IsVcpSqueeze ? "Minervini VCP Volatility Squeeze Coiling Entry" : "O'Neil Volume Dry-Up (VDU) Pullback Entry")
+                    : (isFreshSustainedMacdCross
+                        ? "Institutional SEPA Breakout + Sustained MACD Crossover"
+                        : (leaderMomentumTrigger && !breakoutTrigger
+                            ? "Stage-2 Institutional Leader Trend Continuation"
+                            : "Institutional SEPA Breakout + Volume Surge"));
                 signal.Rationales.Add($"Meets Minervini SEPA Trend Template within {ind.DistanceFrom52WHighPct}% of 52W high.");
-                signal.Rationales.Add($"Volume surge ({volRatio:N1}x) confirms institutional participation.");
+                if (ind.IsVcpSqueeze)
+                    signal.Rationales.Add($"Volatility Contraction Squeeze (ATR5/ATR20 = {ind.VcpContractionRatio:N2}) — tight institutional base before expansion.");
+                if (ind.IsVolumeDryUpPullback)
+                    signal.Rationales.Add("Volume Dry-Up (VDU) on pullback near 20 EMA — institutional holders are not selling.");
+                if (isVolumeSurging)
+                    signal.Rationales.Add($"Volume surge ({volRatio:N1}x) confirms institutional participation.");
                 if (isFreshSustainedMacdCross)
                 {
                     signal.Rationales.Add(macdInfo.Summary);
                 }
             }
-            else if ((breakoutTrigger || pullbackTrigger || macdSustainedBuyTrigger) && !signal.ExceedsMaxRiskLimit)
+            else if ((breakoutTrigger || vcpOrVduTrigger || leaderMomentumTrigger || pullbackTrigger || macdSustainedBuyTrigger) && !signal.ExceedsMaxRiskLimit)
             {
                 signal.Action = "BUY";
                 signal.RiskGrade = isWeakBull ? "B+ (Selective Bull)" : "A (High Probability)";
                 signal.SetupType = breakoutTrigger
                     ? (isFreshSustainedMacdCross ? "Selective Breakout + Sustained MACD Cross" : "Selective Trend Breakout")
-                    : (macdSustainedBuyTrigger && !pullbackTrigger
-                        ? "Sustained MACD Bullish Crossover Buy"
-                        : (isFreshSustainedMacdCross ? "20 EMA Pullback + Sustained MACD Cross" : "20 EMA Pullback Rebound"));
+                    : (vcpOrVduTrigger
+                        ? (ind.IsVcpSqueeze ? "VCP Volatility Squeeze Base Entry" : "Volume Dry-Up (VDU) 20 EMA Pullback")
+                        : (leaderMomentumTrigger && !pullbackTrigger
+                            ? "Stage-2 Institutional Leader Continuation"
+                            : (macdSustainedBuyTrigger && !pullbackTrigger
+                                ? "Sustained MACD Bullish Crossover Buy"
+                                : (isFreshSustainedMacdCross ? "20 EMA Pullback + Sustained MACD Cross" : "20 EMA Pullback Rebound"))));
 
+                if (ind.IsVcpSqueeze)
+                    signal.Rationales.Add($"Volatility Contraction Squeeze (ATR5/ATR20 = {ind.VcpContractionRatio:N2}) enables tight structural stop.");
+                if (ind.IsVolumeDryUpPullback)
+                    signal.Rationales.Add("Orderly Volume Dry-Up (VDU) pullback to 20 EMA confirms low selling pressure.");
                 if (macdSustainedBuyTrigger)
                 {
                     signal.Rationales.Add(macdInfo.Summary);
                 }
                 signal.Rationales.Add($"Price respecting rising 20 EMA (₹{ema20:N2}) with structural stop at ₹{signal.StopLoss:N2} ({signal.StopLossPercent:N1}% risk).");
             }
-            else if ((breakoutTrigger || pullbackTrigger || macdSustainedBuyTrigger) && signal.ExceedsMaxRiskLimit)
+            else if ((breakoutTrigger || vcpOrVduTrigger || leaderMomentumTrigger || pullbackTrigger || macdSustainedBuyTrigger) && signal.ExceedsMaxRiskLimit)
             {
                 signal.Action = "ACCUMULATE";
                 signal.RiskGrade = "B (Wide Structural Stop)";
@@ -502,9 +559,29 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             {
                 signal.Rationales.Add($"⚠️ {macdInfo.Summary}");
             }
+            if (isSmDistributionBlocked && signal.Action is "STRONG BUY" or "BUY" or "ACCUMULATE")
+            {
+                signal.Action = currentPrice < ema20 ? "SELL / AVOID" : "HOLD / NEUTRAL";
+                signal.RiskGrade = "C (Smart Money Distribution)";
+                signal.SetupType = "Institutional Distribution Blocked — Await Supply Exhaustion";
+                signal.Rationales.Insert(0, $"🏦 Smart Money Guardrail: {sm.Summary}");
+            }
+            else if (sm.IsEarlyEntryOpportunity)
+            {
+                signal.Rationales.Add($"🏦 Early Smart Money Entry: {sm.CurrentPhase} (Day {sm.AccumulationAgeDays}, ~{sm.ExpectedRemainingDays:F1}d est. remaining, {sm.ContinuationProb5dPct}% 5D continuation, {sm.SustainedTrendProbPct}% sustained trend prob).");
+            }
+            else if (isSmBullishSupport)
+            {
+                signal.Rationales.Add($"🏦 Smart Money Support: {sm.CurrentPhase} (Score {sm.AccumulationScore}/100, {sm.SustainedTrendProbPct}% sustained trend prob).");
+            }
+            else if (isSmDistributionBlocked)
+            {
+                signal.Rationales.Add($"⚠️ Smart Money Distribution Warning ({sm.DistributionScore}/100): {sm.Summary}");
+            }
         }
 
         FinalizeSignalMetrics(signal, entryRef, risk);
+        ApplyEmpiricalProbabilityAndCapitalGuardrails(quotes, ind, signal, entryRef, risk, isSwing: true);
         signal.MultiTimeframe = CalculateMultiTimeframeConfirmation(quotes, intradayQuotes, ind, currentPrice, isSwing: true);
         signal.QualityScore = CalculateTradeQualityScore(ind, signal, currentPrice, marketRegime, isSwing: true);
         signal.ConfidenceScore = signal.QualityScore.TotalScore;
@@ -601,6 +678,10 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
 
         var macdInfo = ind.MacdCrossover ?? new MacdCrossoverInfo();
         var trapInfo = ind.EntryTrap ?? new EntryTrapAnalysis();
+        var sm = ind.SmartMoney ?? new SmartMoneyAnalysis();
+        bool isSmDistributionBlocked = sm.CurrentPhase == "Distribution" && sm.DistributionRisk == "High" && sm.DistributionScore >= 64;
+        bool isSmBullishSupport = sm.IsEarlyEntryOpportunity
+            || ((sm.CurrentPhase is "Initial Buying" or "Active Accumulation" or "Breakout After Accumulation") && sm.DistributionRisk == "Low" && sm.SustainedTrendProbPct >= 55);
         decimal adx = ind.Adx14 ?? 20m;
         decimal plusDi = ind.PlusDi14 ?? 20m;
         decimal minusDi = ind.MinusDi14 ?? 20m;
@@ -624,6 +705,7 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         signal.Checklist["MACD Bullish Crossover (Sustained)"] = isMacdBullishSustained;
         signal.Checklist["Anti-Trap Guardrail (No Top-Chase / Falling Knife)"] = !trapInfo.IsTopBuyingTrap && !trapInfo.IsFallingKnifeTrap;
         signal.Checklist["Trend Strength & Money Flow (ADX >= 18, OBV/MFI)"] = isDirectionalHealthy && isFlowHealthy;
+        signal.Checklist["Smart Money Footprint (No Institutional Distribution)"] = !isSmDistributionBlocked && sm.DistributionRisk != "High" && (isSmBullishSupport || sm.AccumulationScore >= 50);
         signal.Checklist["Structural Momentum (RSI 50-72)"] = isRsiPositionalHealthy;
         signal.Checklist["Sustained Participation (Vol >= 1.2x)"] = isVolumeSustained;
         signal.Checklist["Within No-Chase Zone & Stop <= 10%"] = !signal.EntryZone.IsExtendedAboveNoChase && !signal.ExceedsMaxRiskLimit;
@@ -639,6 +721,10 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         else if (isTemporaryMacdCross) winProb -= 5;
         else if (macdInfo.IsBearishCrossover) winProb -= 6;
         if (isDirectionalHealthy && isFlowHealthy) winProb += 4;
+        if (sm.IsEarlyEntryOpportunity) winProb += 6;
+        else if (isSmBullishSupport) winProb += 4;
+        else if (isSmDistributionBlocked) winProb -= 14;
+        else if (sm.DistributionRisk == "Moderate") winProb -= 4;
         if (trapInfo.IsTopBuyingTrap) winProb -= 10;
         if (trapInfo.IsFallingKnifeTrap) winProb -= 15;
         if (currentPrice < ema200) winProb -= 18;
@@ -801,9 +887,29 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             {
                 signal.Rationales.Add($"⚠️ {macdInfo.Summary}");
             }
+            if (isSmDistributionBlocked && signal.Action is "STRONG BUY" or "BUY" or "ACCUMULATE")
+            {
+                signal.Action = currentPrice < ema50 ? "SELL / AVOID" : "HOLD / NEUTRAL";
+                signal.RiskGrade = "C (Smart Money Distribution)";
+                signal.SetupType = "Institutional Distribution Blocked — Await Supply Exhaustion";
+                signal.Rationales.Insert(0, $"🏦 Smart Money Guardrail: {sm.Summary}");
+            }
+            else if (sm.IsEarlyEntryOpportunity)
+            {
+                signal.Rationales.Add($"🏦 Early Smart Money Entry: {sm.CurrentPhase} (Day {sm.AccumulationAgeDays}, ~{sm.ExpectedRemainingDays:F1}d est. remaining, {sm.ContinuationProb5dPct}% 5D continuation, {sm.SustainedTrendProbPct}% sustained trend prob).");
+            }
+            else if (isSmBullishSupport)
+            {
+                signal.Rationales.Add($"🏦 Smart Money Support: {sm.CurrentPhase} (Score {sm.AccumulationScore}/100, {sm.SustainedTrendProbPct}% sustained trend prob).");
+            }
+            else if (isSmDistributionBlocked)
+            {
+                signal.Rationales.Add($"⚠️ Smart Money Distribution Warning ({sm.DistributionScore}/100): {sm.Summary}");
+            }
         }
 
         FinalizeSignalMetrics(signal, entryRef, risk);
+        ApplyEmpiricalProbabilityAndCapitalGuardrails(quotes, ind, signal, entryRef, risk, isSwing: false);
         signal.MultiTimeframe = CalculateMultiTimeframeConfirmation(quotes, null, ind, currentPrice, isSwing: false);
         signal.QualityScore = CalculateTradeQualityScore(ind, signal, currentPrice, marketRegime, isSwing: false);
         signal.ConfidenceScore = signal.QualityScore.TotalScore;
@@ -1027,16 +1133,18 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             idealEntry = Math.Round(Math.Min(currentPrice, pullbackEntry * 1.005m), 2);
             bestReason = $"Range support / Lower BB limit entry near ₹{pullbackEntry:N2}";
         }
-        else if (trap.IsTopBuyingTrap || currentPrice > ema20 * 1.028m || rsi > 68m)
+        else if (trap.IsTopBuyingTrap || currentPrice > Math.Max(ema20 * 1.028m, Math.Min(ema20 * 1.055m, ema20 + (1.45m * atr))) || rsi > 71m)
         {
             // Stretched above moving average / VWAP — suggest disciplined pullback entry strictly below LTP
             idealEntry = Math.Round(Math.Min(currentPrice * 0.985m, pullbackEntry), 2);
             bestReason = $"Wait for pullback to 20 EMA / 20D VWAP (₹{pullbackEntry:N2}) — avoid top-buying";
         }
-        else if (ind.BreakoutVolumeConfirmed)
+        else if (ind.BreakoutVolumeConfirmed || ind.IsVcpSqueeze)
         {
-            idealEntry = Math.Round(Math.Min(currentPrice, Math.Max(breakoutEntry * 0.998m, currentPrice - (0.15m * atr))), 2);
-            bestReason = $"Volume-confirmed breakout limit near ₹{idealEntry:N2}";
+            idealEntry = Math.Round(Math.Min(currentPrice, Math.Max(pullbackEntry, currentPrice - (0.18m * atr))), 2);
+            bestReason = ind.IsVcpSqueeze
+                ? $"VCP Squeeze low-risk limit entry near ₹{idealEntry:N2}"
+                : $"Volume-confirmed breakout limit near ₹{idealEntry:N2}";
         }
         else
         {
@@ -1048,7 +1156,7 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
 
         decimal rangeMin = Math.Round(idealEntry * 0.992m, 2);
         decimal rangeMax = Math.Round(idealEntry * 1.008m, 2);
-        decimal noChase = Math.Round(Math.Max(rangeMax, Math.Min(idealEntry + (0.9m * atr), idealEntry * 1.025m)), 2);
+        decimal noChase = Math.Round(Math.Max(rangeMax, Math.Min(idealEntry + (1.0m * atr), idealEntry * 1.04m)), 2);
 
         bool isExtended = !isFallingKnifeReclaim && currentPrice > noChase;
         decimal distPct = idealEntry > 0m ? Math.Round(((currentPrice - idealEntry) / idealEntry) * 100m, 2) : 0m;
@@ -1167,6 +1275,234 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
 
         decimal pWin = signal.WinProbabilityPercent / 100m;
         signal.ExpectedValue = Math.Round((pWin * signal.Target1Percent) - ((1m - pWin) * signal.StopLossPercent), 2);
+    }
+
+    /// <summary>
+    /// Replaces raw additive heuristic win-rate estimates with a strictly causal per-stock
+    /// Triple-Barrier empirical probability (López de Prado) shrunk via Empirical Bayes toward
+    /// the RRR-adjusted Nifty 500 base rate, then enforces capital-preservation EV / RRR / ATR guardrails.
+    /// </summary>
+    private static void ApplyEmpiricalProbabilityAndCapitalGuardrails(
+        List<StockQuote> quotes,
+        TechnicalIndicators ind,
+        TradeSignal signal,
+        decimal entryRef,
+        decimal risk,
+        bool isSwing)
+    {
+        var (empiricalPct, sampleCount) = CalculateEmpiricalTripleBarrierProbability(
+            quotes, signal.StopLossPercent, signal.Target1Percent, isSwing);
+
+        signal.EmpiricalSetupSampleSize = sampleCount;
+        signal.EmpiricalSetupWinRatePct = empiricalPct;
+
+        // Empirical Bayes blend: anchor to Triple-Barrier historical probability, allow bounded +/-10%
+        // confluence adjustment from the current structural checklist (never inflates fake 85%+ win rates!)
+        decimal heuristicDelta = (signal.WinProbabilityPercent - 54m) * 0.28m;
+        decimal confluenceAdj = Math.Clamp(heuristicDelta, -10m, 10m);
+        if (ind.IsVcpSqueeze) confluenceAdj += 2.5m;
+        if (ind.IsVolumeDryUpPullback) confluenceAdj += 2.0m;
+
+        int calibratedWinProb = Math.Clamp((int)Math.Round(empiricalPct + confluenceAdj), 22, 72);
+        signal.WinProbabilityPercent = calibratedWinProb;
+
+        // Recompute Expected Value using the empirically calibrated win probability
+        decimal pWin = calibratedWinProb / 100m;
+        signal.ExpectedValue = Math.Round((pWin * signal.Target1Percent) - ((1m - pWin) * signal.StopLossPercent), 2);
+
+        if (sampleCount >= 4)
+        {
+            signal.Rationales.Add($"📊 Triple-Barrier Calibrated Win Est.: {calibratedWinProb}% (stock historical barrier rate {empiricalPct:N1}%, n={sampleCount} prior setups; EV {signal.ExpectedValue:+0.00;-0.00;0.00}%).");
+        }
+
+        // Capital-Preservation Guardrail #1: Never issue BUY / STRONG BUY on thin/negative expectancy or poor RRR
+        decimal minRrr = isSwing ? 1.45m : 1.75m;
+        if (signal.Action is "STRONG BUY" or "BUY" && (signal.ExpectedValue <= 0.15m || signal.RiskRewardRatio < minRrr))
+        {
+            signal.Action = "HOLD / NEUTRAL";
+            signal.RiskGrade = "C (Thin Expectancy / RRR)";
+            signal.SetupType = "Capital Preservation — Insufficient EV or Risk/Reward";
+            signal.Rationales.Insert(0, $"🛡️ Capital-Preservation Guardrail: Calibrated EV ({signal.ExpectedValue:+0.00;-0.00;0.00}%) or RRR (1:{signal.RiskRewardRatio:N2}) is below safety floor — wait for a tighter pullback entry.");
+        }
+
+        // Capital-Preservation Guardrail #2: Cap sizing / aggression on hyper-volatile whip-out stocks (ATR% >= 6.5%)
+        if (ind.AtrPercent.HasValue && ind.AtrPercent.Value >= 6.5m && signal.Action is "STRONG BUY" or "BUY")
+        {
+            if (ind.AtrPercent.Value >= 7.8m)
+            {
+                signal.Action = "ACCUMULATE";
+                signal.RiskGrade = "B (High Volatility — Half Size)";
+            }
+            else if (signal.Action == "STRONG BUY")
+            {
+                signal.Action = "BUY";
+            }
+            signal.PositionSizingGuideline = $"Half-size volatility cap (ATR {ind.AtrPercent:N1}%/day): cap risk at 0.5% of portfolio to avoid stop whip-outs.";
+            signal.Rationales.Add($"⚠️ Elevated Daily Volatility (ATR {ind.AtrPercent:N1}%): position size reduced to protect against gap/stop whip-outs.");
+        }
+    }
+
+    /// <summary>
+    /// Strictly causal Triple-Barrier historical simulation on the stock's own prior bars:
+    /// checks how often past constructive trend bars hit Target1% before StopLoss% within horizon bars,
+    /// then applies Beta-Binomial Empirical Bayes shrinkage (prior weight m = 10) for statistical honesty.
+    /// </summary>
+    private static (decimal CalibratedWinRatePct, int SampleCount) CalculateEmpiricalTripleBarrierProbability(
+        List<StockQuote> quotes,
+        decimal stopLossPct,
+        decimal target1Pct,
+        bool isSwing)
+    {
+        decimal slFrac = Math.Clamp(stopLossPct / 100m, 0.015m, 0.14m);
+        decimal tpFrac = Math.Clamp(target1Pct / 100m, 0.025m, 0.30m);
+
+        // Conservative RRR-aware prior p0: random-walk hit prob sl/(sl+tp) + small positive equity drift (+5%)
+        decimal priorProb = Math.Clamp((slFrac / (slFrac + tpFrac)) + 0.05m, 0.34m, 0.52m);
+        const decimal priorWeight = 10m;
+
+        int horizon = isSwing ? 15 : 35;
+        if (quotes == null || quotes.Count < 65 + horizon)
+        {
+            return (Math.Round(priorProb * 100m, 1), 0);
+        }
+
+        int n = quotes.Count;
+        var ema20 = new decimal[n];
+        var ema50 = new decimal[n];
+        decimal k20 = 2m / 21m;
+        decimal k50 = 2m / 51m;
+        ema20[0] = quotes[0].Close;
+        ema50[0] = quotes[0].Close;
+        for (int i = 1; i < n; i++)
+        {
+            ema20[i] = (quotes[i].Close - ema20[i - 1]) * k20 + ema20[i - 1];
+            ema50[i] = (quotes[i].Close - ema50[i - 1]) * k50 + ema50[i - 1];
+        }
+
+        int sampleCount = 0;
+        decimal weightedWins = 0m;
+        int cooldown = Math.Max(6, horizon / 2);
+        int lastEvalBar = -cooldown;
+        int maxStart = n - horizon - 2; // Strictly prior bars with full realized horizon (zero leakage)
+
+        for (int i = 55; i <= maxStart; i++)
+        {
+            if (i - lastEvalBar < cooldown) continue;
+            decimal entry = quotes[i].Close;
+            if (entry <= 0m) continue;
+
+            // Comparable constructive bullish setup (above EMA20 & EMA50, not deeply extended)
+            bool setupMatch = isSwing
+                ? (entry >= ema20[i] && ema20[i] >= ema50[i] && entry <= ema20[i] * 1.06m)
+                : (entry >= ema50[i] && ema20[i] >= ema50[i] * 0.99m && entry <= ema50[i] * 1.10m);
+
+            if (!setupMatch) continue;
+
+            lastEvalBar = i;
+            sampleCount++;
+
+            decimal stopPx = entry * (1m - slFrac);
+            decimal targetPx = entry * (1m + tpFrac);
+            int outcome = 0; // +1 = TP first, -1 = SL first, 0 = time expiry
+
+            for (int k = 1; k <= horizon; k++)
+            {
+                var bar = quotes[i + k];
+                // Conservative: if both stop and target hit in same bar, assume stop hit first
+                if (bar.Low <= stopPx)
+                {
+                    outcome = -1;
+                    break;
+                }
+                if (bar.High >= targetPx)
+                {
+                    outcome = 1;
+                    break;
+                }
+            }
+
+            if (outcome == 1)
+            {
+                weightedWins += 1.0m;
+            }
+            else if (outcome == 0)
+            {
+                decimal finalRet = (quotes[i + horizon].Close - entry) / entry;
+                if (finalRet >= tpFrac * 0.5m) weightedWins += 0.65m;
+                else if (finalRet > 0.005m) weightedWins += 0.45m;
+            }
+        }
+
+        decimal shrunkProb = (weightedWins + (priorWeight * priorProb)) / (sampleCount + priorWeight);
+        return (Math.Round(Math.Clamp(shrunkProb * 100m, 24m, 70m), 1), sampleCount);
+    }
+
+    /// <summary>
+    /// Detects Minervini Volatility Contraction Pattern (VCP: ATR5/ATR20 <= 0.75 in Stage-2 base near 52W highs)
+    /// and O'Neil Volume Dry-Up (VDU: low-volume red/pullback sessions near rising 20 EMA).
+    /// </summary>
+    private static (decimal? VcpRatio, bool IsVcpSqueeze, bool IsVolumeDryUpPullback) EvaluateVcpAndVolumeDryUp(
+        List<StockQuote> quotes,
+        TechnicalIndicators ind,
+        decimal currentPrice)
+    {
+        if (quotes.Count < 25 || currentPrice <= 0m) return (null, false, false);
+
+        int n = quotes.Count;
+        decimal SumTr(int startIdx, int count)
+        {
+            decimal sum = 0m;
+            for (int i = startIdx; i < startIdx + count; i++)
+            {
+                decimal h = quotes[i].High;
+                decimal l = quotes[i].Low;
+                decimal pc = quotes[i - 1].Close;
+                sum += Math.Max(h - l, Math.Max(Math.Abs(h - pc), Math.Abs(l - pc)));
+            }
+            return sum / Math.Max(1, count);
+        }
+
+        decimal atr5 = SumTr(n - 5, 5);
+        decimal atr20 = SumTr(n - 20, 20);
+        decimal? vcpRatio = atr20 > 0m ? Math.Round(atr5 / atr20, 2) : null;
+
+        decimal ema20 = ind.Ema20 ?? currentPrice;
+        decimal ema50 = ind.Ema50 ?? ema20;
+        bool stage2Base = currentPrice >= ema50 && ema20 >= ema50 * 0.99m && currentPrice >= ema20 * 0.97m;
+        bool notExtended = ind.ExtensionFromEma20Pct.HasValue && ind.ExtensionFromEma20Pct.Value <= 4.5m;
+        bool notDistributing = ind.ObvTrend is not ("Distribution" or "Bearish Divergence");
+
+        bool isVcpSqueeze = vcpRatio.HasValue
+            && vcpRatio.Value <= 0.75m
+            && stage2Base
+            && notExtended
+            && ind.DistanceFrom52WHighPct <= 18m
+            && notDistributing;
+
+        // Volume Dry-Up (VDU) Pullback: within -1.5%..+3.0% of 20 EMA, red/quiet sessions have < 0.78x 20D avg volume
+        bool isVduPullback = false;
+        if (stage2Base && ind.AvgVolume20 > 0 && ind.ExtensionFromEma20Pct.HasValue
+            && ind.ExtensionFromEma20Pct.Value >= -1.5m && ind.ExtensionFromEma20Pct.Value <= 3.0m
+            && notDistributing)
+        {
+            long downVolSum = 0;
+            int downCount = 0;
+            for (int i = n - 5; i < n; i++)
+            {
+                if (quotes[i].Close <= quotes[i - 1].Close)
+                {
+                    downVolSum += Math.Max(0L, quotes[i].Volume);
+                    downCount++;
+                }
+            }
+            if (downCount >= 1)
+            {
+                decimal avgDownVolRatio = (decimal)(downVolSum / (double)downCount) / ind.AvgVolume20;
+                isVduPullback = avgDownVolRatio <= 0.78m;
+            }
+        }
+
+        return (vcpRatio, isVcpSqueeze, isVduPullback);
     }
 
     private static MultiTimeframeConfirmation CalculateMultiTimeframeConfirmation(
@@ -2109,20 +2445,20 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             && last.High >= ind.ResistanceLevel * 0.99m
             && ind.VolumeRatio >= 1.4m;
 
-        // --- A. TOP-BUYING TRAP CHECKS (Chasing Exhaustion / Bull Trap) ---
+        // --- A. TOP-BUYING TRAP CHECKS (ATR-Normalized Chasing Exhaustion / Bull Trap) ---
         int topSignals = 0;
-        if (extEma20Pct >= 5.5m || (atrExtAboveEma20 >= 2.5m && extEma20Pct >= 3.8m))
+        if (extEma20Pct >= 8.0m || (atrExtAboveEma20 >= 2.2m && extEma20Pct >= 5.0m))
         {
             topSignals += 2;
             trap.TrapWarnings.Add($"Stretched +{extEma20Pct:N1}% ({atrExtAboveEma20:N1}x ATR) above 20 EMA — high pullback/top-buying risk");
         }
-        else if (extEma20Pct >= 3.5m && extVwap20Pct >= 4.0m)
+        else if (extEma20Pct >= 5.0m && extVwap20Pct >= 4.0m)
         {
             topSignals += 1;
-            trap.TrapWarnings.Add($"Extended +{extEma20Pct:N1}% above 20 EMA & +{extVwap20Pct:N1}% above 20D VWAP");
+            trap.TrapWarnings.Add($"Moderately extended +{extEma20Pct:N1}% ({atrExtAboveEma20:N1}x ATR) above 20 EMA & +{extVwap20Pct:N1}% above 20D VWAP");
         }
 
-        if (rsi >= 72m || (mfi >= 84m && rsi >= 66m))
+        if (rsi >= 75m || (mfi >= 82m && rsi >= 70m))
         {
             topSignals += 2;
             trap.TrapWarnings.Add($"Overheated momentum (RSI {rsi:N1}, MFI {mfi:N1}) — prone to buyer exhaustion");
@@ -2190,6 +2526,14 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         if (obvTrend is "Accumulation" or "Bullish Divergence")
         {
             trap.SafetyConfirmations.Add($"Volume flow confirms {obvTrend} (MFI {mfi:N1})");
+        }
+        if (ind.IsVcpSqueeze)
+        {
+            trap.SafetyConfirmations.Add($"VCP Volatility Squeeze (ATR5/ATR20 = {ind.VcpContractionRatio:N2}) — tight institutional coil");
+        }
+        if (ind.IsVolumeDryUpPullback)
+        {
+            trap.SafetyConfirmations.Add("Volume Dry-Up (VDU) pullback — sellers exhausted near 20 EMA");
         }
 
         // Final Anti-Trap Verdict

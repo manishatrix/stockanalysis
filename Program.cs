@@ -31,10 +31,16 @@ builder.Services.AddSingleton<IWalkForwardValidationService, WalkForwardValidati
 builder.Services.AddSingleton<IStrategyApprovalService, StrategyApprovalService>();
 builder.Services.AddSingleton<IEvolutionPersistenceService, EvolutionPersistenceService>();
 builder.Services.AddSingleton<ILocalHistoricalDataStore, LocalHistoricalDataStore>();
+builder.Services.AddSingleton<IIntradayHistoricalDataStore, IntradayHistoricalDataStore>();
 builder.Services.AddSingleton<IRuleGaAccelerator, RuleGaAccelerator>();
 builder.Services.AddSingleton<IEvolutionReportingService, EvolutionReportingService>();
 builder.Services.AddSingleton<IEvolutionEngineService, EvolutionEngineService>();
 builder.Services.AddSingleton<INifty500RuleGaService, Nifty500RuleGaService>();
+builder.Services.AddSingleton<ISmartMoneyDetectorService, SmartMoneyDetectorService>();
+builder.Services.AddSingleton<ISmartMoneyGaService, SmartMoneyGaService>();
+builder.Services.AddSingleton<PostMarketReconciliationService>();
+builder.Services.AddSingleton<IPostMarketReconciliationService>(sp => sp.GetRequiredService<PostMarketReconciliationService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PostMarketReconciliationService>());
 
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
 builder.Services.AddSingleton<IBacktestService, BacktestService>();
@@ -312,6 +318,26 @@ app.MapPost("/api/historical/sync", async ([FromQuery] bool? force, ILocalHistor
     return Results.Ok(manifest);
 });
 
+app.MapGet("/api/historical/reconciliation/status", (IPostMarketReconciliationService recon) =>
+{
+    return Results.Ok(recon.GetStatus());
+});
+
+app.MapPost("/api/historical/reconciliation/run", (
+    [FromQuery] bool? includeIntraday,
+    IPostMarketReconciliationService recon,
+    IHostApplicationLifetime lifetime) =>
+{
+    var cur = recon.GetStatus();
+    if (cur.IsRunning)
+    {
+        return Results.Ok(new { started = false, isRunning = true, statusMessage = cur.StatusMessage });
+    }
+    bool incIntraday = includeIntraday ?? true;
+    _ = Task.Run(() => recon.RunReconciliationNowAsync(incIntraday, lifetime.ApplicationStopping));
+    return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started post-market Daily EOD + 5m/15m intraday reconciliation..." });
+});
+
 // 2.13 Section 11-21 12-Gene Walk-Forward Nifty 500 Rule-Learning GA (RTX CUDA GPU + AVX2 SIMD)
 app.MapGet("/api/evolution/rule-ga/latest", (INifty500RuleGaService ruleGa, IRuleGaAccelerator accel) =>
 {
@@ -333,6 +359,28 @@ app.MapPost("/api/evolution/rule-ga/run", ([FromBody] Nifty500RuleGaConfig? conf
     var cfg = config ?? new Nifty500RuleGaConfig();
     _ = Task.Run(() => ruleGa.RunWalkForwardRuleGaAsync(cfg, lifetime.ApplicationStopping));
     return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started 12-Gene Nifty 500 Walk-Forward Rule GA..." });
+});
+
+app.MapGet("/api/evolution/smart-money-ga/latest", (ISmartMoneyGaService smGa) =>
+{
+    return Results.Ok(new
+    {
+        isRunning = smGa.IsRunning,
+        statusMessage = smGa.StatusMessage,
+        report = smGa.GetLatestReport()
+    });
+});
+
+app.MapPost("/api/evolution/smart-money-ga/run", (
+    ISmartMoneyGaService smGa,
+    IHostApplicationLifetime lifetime) =>
+{
+    if (smGa.IsRunning)
+    {
+        return Results.Ok(new { started = false, isRunning = true, statusMessage = smGa.StatusMessage });
+    }
+    _ = Task.Run(() => smGa.RunSmartMoneyGaAsync(lifetime.ApplicationStopping));
+    return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started 4-Model Smart Money Early Detection GA..." });
 });
 
 app.MapPost("/api/evolution/pause", (IEvolutionEngineService evo) =>

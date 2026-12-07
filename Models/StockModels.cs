@@ -74,7 +74,12 @@ public class TechnicalIndicators
     public decimal? Mfi14 { get; set; }
     public string ObvTrend { get; set; } = "Neutral"; // Accumulation, Bullish Divergence, Neutral, Distribution, Bearish Divergence
     public decimal? ExtensionFromEma20Pct { get; set; }
+    public decimal? AtrPercent { get; set; }
+    public decimal? VcpContractionRatio { get; set; } // ATR(5) / ATR(20); <= 0.75 = tight volatility squeeze
+    public bool IsVcpSqueeze { get; set; }
+    public bool IsVolumeDryUpPullback { get; set; }   // Low-volume orderly pullback near 20 EMA in uptrend
     public EntryTrapAnalysis EntryTrap { get; set; } = new();
+    public SmartMoneyAnalysis SmartMoney { get; set; } = new();
     public long AvgVolume20 { get; set; }
     public decimal VolumeRatio { get; set; }
     public decimal SupportLevel { get; set; }
@@ -191,6 +196,8 @@ public class TradeSignal
     public int ConfidenceScore { get; set; }
     public TradeQualityScore QualityScore { get; set; } = new();
     public int WinProbabilityPercent { get; set; }
+    public int EmpiricalSetupSampleSize { get; set; }
+    public decimal? EmpiricalSetupWinRatePct { get; set; }
     public decimal ExpectedValue { get; set; }
     public string RiskGrade { get; set; } = "B"; // A+, A, B, C (Avoid)
     public string InstitutionalVolumeStatus { get; set; } = "Normal";
@@ -642,6 +649,14 @@ public class UnifiedBuyRecommendation
     public decimal? Adx14 { get; set; }
     public decimal? Mfi14 { get; set; }
     public string ObvTrend { get; set; } = "Neutral";
+    public string SmartMoneyPhase { get; set; } = "Neutral";
+    public int SmartMoneyScore { get; set; }
+    public int SmartMoneyAgeDays { get; set; }
+    public decimal SmartMoneyRemainingDays { get; set; }
+    public int SmartMoneyContinuationProbPct { get; set; }
+    public int SmartMoneySustainedTrendProbPct { get; set; }
+    public string SmartMoneyDistributionRisk { get; set; } = "Low";
+    public bool IsEarlySmartMoneyEntry { get; set; }
     public decimal StopLoss { get; set; }
     public decimal StopLossPercent { get; set; }
     public bool ExceedsMaxRiskLimit { get; set; }

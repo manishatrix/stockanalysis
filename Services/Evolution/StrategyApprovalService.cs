@@ -90,15 +90,11 @@ public class StrategyApprovalService : IStrategyApprovalService
         string reliability = sampleN switch
         {
             >= 15 => "High",
-            >= 8 => "Moderate",
+            >= 10 => "Moderate",
             _ => "Low"
         };
 
-        bool wfHealthy = wfOutcome.TotalTrades == 0 || (wfOutcome.NetReturnPct > 0 && wfOutcome.ProfitFactor >= 1.05);
-        bool holdoutHealthy = holdoutOutcome.TotalTrades == 0 || holdoutOutcome.NetReturnPct > -2.0;
-        bool fullHealthy = fullOutcome.NetReturnPct > 0 && fullOutcome.ProfitFactor >= 1.15 && fullOutcome.MaxDrawdownPct <= 35.0;
-        bool enoughUnseen = unseenSample >= 3;
-
+        bool enoughUnseen = unseenSample >= 10;
         if (!enoughUnseen)
         {
             return (
@@ -107,14 +103,18 @@ public class StrategyApprovalService : IStrategyApprovalService
                 calibratedProb,
                 sampleN,
                 reliability,
-                $"Only {sampleN} unseen validation trades (< 3 required for approval).");
+                $"Only {sampleN} unseen validation trades (< 10 required for statistical approval).");
         }
 
-        bool approved = fullHealthy && wfHealthy && holdoutHealthy && unseenWinRate >= 42.0;
+        bool wfHealthy = wfOutcome.TotalTrades == 0 || (wfOutcome.NetReturnPct >= 3.0 && wfOutcome.ProfitFactor >= 1.10);
+        bool holdoutHealthy = holdoutOutcome.TotalTrades == 0 || holdoutOutcome.NetReturnPct >= 3.0;
+        bool fullHealthy = fullOutcome.NetReturnPct > 0 && fullOutcome.ProfitFactor >= 1.15 && fullOutcome.MaxDrawdownPct <= 35.0;
+
+        bool approved = fullHealthy && wfHealthy && holdoutHealthy && calibratedProb >= 55 && unseenWinRate >= 50.0;
         string status = approved ? "APPROVED FOR PAPER TRADING" : "REJECTED";
         string rationale = approved
-            ? $"Unseen win rate {unseenWinRate:N0}% (n={sampleN}, {reliability} reliability); WF {wfOutcome.NetReturnPct:+0.0;-0.0}%, Holdout {holdoutOutcome.NetReturnPct:+0.0;-0.0}%, Full {fullOutcome.NetReturnPct:+0.0;-0.0}% (PF {fullOutcome.ProfitFactor:N2}){(entryTriggeredNow ? " · Signal Active" : "")}."
-            : $"Failed statistical gate (n={sampleN}): Full {fullOutcome.NetReturnPct:+0.0;-0.0}% (PF {fullOutcome.ProfitFactor:N2}), WF {wfOutcome.NetReturnPct:+0.0;-0.0}%, Holdout {holdoutOutcome.NetReturnPct:+0.0;-0.0}%.";
+            ? $"Unseen prob {calibratedProb}% / raw win {unseenWinRate:N0}% (n={sampleN}, {reliability} reliability); WF {wfOutcome.NetReturnPct:+0.0;-0.0}%, Holdout {holdoutOutcome.NetReturnPct:+0.0;-0.0}%, Full {fullOutcome.NetReturnPct:+0.0;-0.0}% (PF {fullOutcome.ProfitFactor:N2}){(entryTriggeredNow ? " · Signal Active" : "")}."
+            : $"Failed statistical gate (prob {calibratedProb}%, n={sampleN}): Full {fullOutcome.NetReturnPct:+0.0;-0.0}% (PF {fullOutcome.ProfitFactor:N2}), WF {wfOutcome.NetReturnPct:+0.0;-0.0}%, Holdout {holdoutOutcome.NetReturnPct:+0.0;-0.0}%.";
 
         return (status, approved, calibratedProb, sampleN, reliability, rationale);
     }

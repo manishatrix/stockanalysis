@@ -1897,11 +1897,27 @@ function resetToAutoRegime() {
   if (typeof loadUnifiedTopPicks === 'function') loadUnifiedTopPicks(false);
 }
 
-function searchStock() {
+async function searchStock() {
   const input = document.getElementById('symbol-search');
-  if (input && input.value.trim()) {
-    loadStock(input.value.trim());
+  const raw = input ? input.value.trim() : '';
+  if (!raw) return;
+
+  let target = raw;
+  // Resolve shorthand / merged symbols / company names (e.g. "hdfc" -> "HDFCBANK.NS") via ranked search API
+  if (!raw.startsWith('^') && !/\.(NS|BO)$/i.test(raw)) {
+    try {
+      const res = await fetch(`/api/stocks/search?q=${encodeURIComponent(raw)}`);
+      if (res.ok) {
+        const matches = await res.json();
+        if (Array.isArray(matches) && matches.length > 0 && matches[0].symbol) {
+          target = matches[0].symbol;
+          if (input) input.value = target;
+        }
+      }
+    } catch { /* backend ResolveSymbol also resolves aliases */ }
   }
+
+  loadStock(target);
 }
 
 function changeRange(range) {
@@ -2136,6 +2152,9 @@ function renderStockData(data) {
     : (trendStr.includes('Decline') || trendStr.includes('Capitulation'))
       ? 'var(--bearish)'
       : 'var(--accent-amber)';
+
+  // Smart Money Early Detection & Survival Analysis Panel
+  renderSmartMoneyPanel(ind.smartMoney || null);
 
   // Corporate Events list
   renderCorporateEvents(data.corporateEvents || []);
@@ -2587,6 +2606,131 @@ function renderStockIntelligence(news, fin) {
   }
 }
 
+function renderSmartMoneyPanel(sm) {
+  const panel = document.getElementById('smart-money-panel');
+  if (!panel) return;
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+
+  if (!sm) {
+    set('sm-phase-badge', 'UNAVAILABLE');
+    set('sm-summary-text', 'Smart Money analysis unavailable for this timeframe.');
+    return;
+  }
+
+  const phase = sm.currentPhase || 'Neutral';
+  const distRisk = sm.distributionRisk || 'Low';
+  const phaseBadge = document.getElementById('sm-phase-badge');
+  const distBadge = document.getElementById('sm-dist-badge');
+  const earlyPill = document.getElementById('sm-early-pill');
+
+  if (earlyPill) earlyPill.hidden = !sm.isEarlyEntryOpportunity;
+
+  if (phaseBadge) {
+    phaseBadge.textContent = phase.toUpperCase();
+    phaseBadge.className = `tbl-badge ${
+      phase === 'Distribution' ? 'sell'
+      : (phase === 'Initial Buying' || phase === 'Breakout After Accumulation') ? 'strong-buy'
+      : phase === 'Active Accumulation' ? 'buy'
+      : 'hold'
+    }`;
+  }
+
+  if (distBadge) {
+    distBadge.textContent = `Dist Risk: ${distRisk} (${sm.distributionScore ?? 0})`;
+    distBadge.style.color = distRisk === 'High' ? '#f87171' : distRisk === 'Moderate' ? '#fbbf24' : '#34d399';
+    distBadge.style.borderColor = distRisk === 'High' ? 'rgba(239,68,68,0.45)' : distRisk === 'Moderate' ? 'rgba(245,158,11,0.4)' : 'rgba(16,185,129,0.4)';
+  }
+
+  set('sm-proxy-note', sm.deliveryProxyNote || 'OHLCV Absorption Proxy');
+
+  const scoreEl = document.getElementById('sm-accum-score');
+  if (scoreEl) {
+    scoreEl.textContent = `${sm.accumulationScore ?? 0} / 100`;
+    scoreEl.style.color = (sm.accumulationScore ?? 0) >= 65 ? 'var(--bullish)' : (sm.distributionScore ?? 0) >= 62 ? 'var(--bearish)' : '#f8fafc';
+  }
+  set('sm-next-phase', `Next: ${sm.potentialNextPhase || '--'}`);
+
+  const hasStart = Boolean(sm.accumulationStartDate);
+  set('sm-age-rem', hasStart ? `Day ${sm.accumulationAgeDays ?? 0} · ~${Number(sm.expectedRemainingDays ?? 0).toFixed(1)}d left` : 'No Active Run');
+  const day0Str = hasStart ? String(sm.accumulationStartDate).split('T')[0] : '--';
+  const chgDay0 = Number(sm.priceChangeSinceDay0Pct ?? 0);
+  set('sm-day0-date', hasStart ? `Day 0: ${day0Str} (${chgDay0 >= 0 ? '+' : ''}${chgDay0.toFixed(1)}%)` : 'Awaiting Day 0 footprint');
+
+  const sustEl = document.getElementById('sm-sustained-prob');
+  if (sustEl) {
+    sustEl.textContent = `${sm.sustainedTrendProbPct ?? 0}%`;
+    sustEl.style.color = (sm.sustainedTrendProbPct ?? 0) >= 62 ? 'var(--bullish)' : (sm.sustainedTrendProbPct ?? 0) < 40 ? 'var(--bearish)' : '#fbbf24';
+  }
+  set('sm-hist-ep', `${sm.historicalEpisodesAnalyzed ?? 0} prior episodes (${Number(sm.historicalPositiveFollowThroughPct ?? 0).toFixed(0)}% follow-thru)`);
+
+  set('sm-absorption', `${sm.absorptionScore ?? 0} / 100`);
+  set('sm-sessions-10', `${sm.accumulationSessionsLast10 ?? 0} / 10 accum sessions`);
+
+  const setBar = (barId, valId, pct) => {
+    const p = Math.max(0, Math.min(100, Number(pct ?? 0)));
+    const b = document.getElementById(barId);
+    if (b) {
+      b.style.width = `${p}%`;
+      b.style.background = p >= 65 ? 'linear-gradient(90deg, #0ea5e9, #10b981)'
+        : p >= 45 ? 'linear-gradient(90deg, #f59e0b, #38bdf8)'
+        : 'linear-gradient(90deg, #ef4444, #f59e0b)';
+    }
+    set(valId, `${p}%`);
+  };
+  setBar('sm-p1-bar', 'sm-p1-val', sm.continuationProb1dPct);
+  setBar('sm-p3-bar', 'sm-p3-val', sm.continuationProb3dPct);
+  setBar('sm-p5-bar', 'sm-p5-val', sm.continuationProb5dPct);
+  setBar('sm-p10-bar', 'sm-p10-val', sm.continuationProb10dPct);
+
+  set('sm-fp-relvol', `${Number(sm.relativeVolume ?? 0).toFixed(2)}x`);
+  set('sm-fp-clv', Number(sm.closeLocationValue ?? 0).toFixed(2));
+  set('sm-fp-wick', `${Math.round(Number(sm.lowerWickRecoveryRatio ?? 0) * 100)}%`);
+  set('sm-fp-updn', `${Number(sm.upDownVolumeRatio10d ?? 0).toFixed(2)}x`);
+  const obvS = Number(sm.obvSlope10d ?? 0);
+  set('sm-fp-obv', `${obvS >= 0 ? '+' : ''}${obvS.toFixed(2)}`);
+  const rs = Number(sm.relativeStrength10dPct ?? 0);
+  const rsEl = document.getElementById('sm-fp-rs');
+  if (rsEl) {
+    rsEl.textContent = `${rs >= 0 ? '+' : ''}${rs.toFixed(1)}%`;
+    rsEl.style.color = rs >= 1.5 ? 'var(--bullish)' : rs <= -1.5 ? 'var(--bearish)' : '#e2e8f0';
+  }
+
+  set('sm-summary-text', sm.summary || '');
+
+  const tlEl = document.getElementById('sm-timeline-list');
+  if (tlEl) {
+    const tl = Array.isArray(sm.recentTimeline) ? sm.recentTimeline : [];
+    if (tl.length === 0) {
+      tlEl.innerHTML = '<div class="event-empty">No active Day 0 → Today accumulation sequence.</div>';
+    } else {
+      tlEl.innerHTML = tl.map(t => {
+        const chg = Number(t.dailyChangePct ?? 0);
+        return `
+          <div class="sm-tl-row">
+            <span class="sm-tl-day">Day ${t.dayIndex}</span>
+            <span style="color:var(--text-dim);">${escapeHtmlAttr(t.date || '')}</span>
+            <span style="color:${chg >= 0 ? 'var(--bullish)' : 'var(--bearish)'}; font-weight:700;">${chg >= 0 ? '+' : ''}${chg.toFixed(1)}%</span>
+            <span style="color:#cbd5e1;" title="Vol ${Number(t.relativeVolume ?? 0).toFixed(2)}x · CLV ${Number(t.closeLocationValue ?? 0).toFixed(2)}">${escapeHtmlAttr(t.evidenceLabel || '')} <small style="color:var(--text-dim);">(${Number(t.relativeVolume ?? 0).toFixed(1)}x)</small></span>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  const evEl = document.getElementById('sm-evidence-list');
+  if (evEl) {
+    const evs = Array.isArray(sm.evidencePoints) ? sm.evidencePoints : [];
+    const warns = Array.isArray(sm.warningPoints) ? sm.warningPoints : [];
+    const items = [
+      ...warns.map(w => `<li style="color:#fca5a5;">⚠ ${escapeHtmlAttr(w)}</li>`),
+      ...evs.map(e => `<li style="color:#a7f3d0;">✔ ${escapeHtmlAttr(e)}</li>`)
+    ];
+    evEl.innerHTML = items.length > 0
+      ? items.join('')
+      : '<li style="color:var(--text-dim);">Normal background institutional activity — awaiting volume + CLV cluster.</li>';
+  }
+}
+
 function renderCorporateEvents(events) {
   const container = document.getElementById('corporate-events-list');
   if (!container) return;
@@ -2637,8 +2781,11 @@ function renderTradeSignal() {
   else banner.classList.add('sell');
 
   const winProb = signal.winProbabilityPercent || 50;
+  const tbN = Number(signal.empiricalSetupSampleSize || 0);
   const evVal = signal.expectedValue ?? 0;
-  document.getElementById('win-prob-val').textContent = `${winProb}% Win Est.`;
+  document.getElementById('win-prob-val').textContent = tbN >= 4
+    ? `${winProb}% Win Est. (TB n=${tbN})`
+    : `${winProb}% Win Est.`;
   document.getElementById('ev-metric').textContent = `${evVal >= 0 ? '+' : ''}${evVal.toFixed(2)}% EV`;
   document.getElementById('risk-grade-badge').textContent = `Grade ${signal.riskGrade || 'B'}`;
   document.getElementById('inst-vol-badge').textContent = signal.institutionalVolumeStatus || 'Normal';
@@ -2664,6 +2811,30 @@ function renderTradeSignal() {
       }
     } else {
       trapBadge.hidden = true;
+    }
+  }
+
+  const smBadge = document.getElementById('signal-sm-badge');
+  if (smBadge) {
+    const sm = currentStockData.indicators?.smartMoney;
+    if (sm && sm.currentPhase) {
+      smBadge.hidden = false;
+      smBadge.title = sm.summary || '';
+      if (sm.currentPhase === 'Distribution' || sm.distributionRisk === 'High') {
+        smBadge.className = 'stat-pill algo-pill rejected';
+        smBadge.textContent = `⚠️ SM Distribution (${sm.distributionScore}%)`;
+      } else if (sm.isEarlyEntryOpportunity) {
+        smBadge.className = 'stat-pill algo-pill approved';
+        smBadge.textContent = `🏦 Early SM: Day ${sm.accumulationAgeDays} (~${Number(sm.expectedRemainingDays || 0).toFixed(1)}d left · ${sm.sustainedTrendProbPct}%)`;
+      } else if (sm.currentPhase === 'Active Accumulation' || sm.currentPhase === 'Breakout After Accumulation' || sm.currentPhase === 'Initial Buying') {
+        smBadge.className = 'stat-pill algo-pill approved';
+        smBadge.textContent = `🏦 SM ${sm.currentPhase} (${sm.sustainedTrendProbPct}% Sust)`;
+      } else {
+        smBadge.className = 'stat-pill algo-pill';
+        smBadge.textContent = `🏦 SM: ${sm.currentPhase} (${sm.accumulationScore}/100)`;
+      }
+    } else {
+      smBadge.hidden = true;
     }
   }
 
@@ -2929,6 +3100,30 @@ function renderChartData(data) {
           }
         });
       }
+
+      const smInfo = data.indicators?.smartMoney || null;
+      if (smInfo && smInfo.accumulationStartDate) {
+        const day0Time = String(smInfo.accumulationStartDate).split('T')[0];
+        if (cleanQuotes.some(q => q.dateStr === day0Time)) {
+          candleMarkers.push({
+            time: day0Time,
+            position: 'belowBar',
+            color: '#38bdf8',
+            shape: 'circle',
+            text: `🏦 SM Day 0 (${smInfo.sustainedTrendProbPct || 0}% Sust)`
+          });
+        }
+      }
+      if (smInfo && smInfo.currentPhase === 'Distribution' && cleanQuotes.length > 0) {
+        candleMarkers.push({
+          time: cleanQuotes[cleanQuotes.length - 1].dateStr,
+          position: 'aboveBar',
+          color: '#f87171',
+          shape: 'arrowDown',
+          text: `⚠️ SM DIST (${smInfo.distributionScore || 0})`
+        });
+      }
+      candleMarkers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
       if (typeof candleSeries.setMarkers === 'function') {
         candleSeries.setMarkers(candleMarkers);

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
-  <link rel="stylesheet" href="/css/dashboard.css?v=20261202">
+  <link rel="stylesheet" href="/css/dashboard.css?v=20261203c">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -660,6 +660,76 @@
           </div>
         </div>
 
+        <!-- Smart Money Early Detection & Survival Analysis Panel (Sections 3–8) -->
+        <div class="smart-money-panel" id="smart-money-panel">
+          <div class="sm-header">
+            <div>
+              <span class="section-head">🏦 SMART MONEY INTELLIGENCE</span>
+              <span id="sm-proxy-note" class="badge-mini" style="margin-left:0.45rem;">OHLCV Absorption Proxy</span>
+            </div>
+            <div class="sm-badges-row">
+              <span id="sm-early-pill" class="tbl-badge strong-buy" hidden>⚡ EARLY ACCUMULATION ENTRY</span>
+              <span id="sm-phase-badge" class="tbl-badge hold">NEUTRAL</span>
+              <span id="sm-dist-badge" class="badge-mini">Dist Risk: Low</span>
+            </div>
+          </div>
+
+          <div class="sm-kpi-grid">
+            <div class="sm-kpi-cell">
+              <span>Accumulation Score</span>
+              <strong id="sm-accum-score">-- / 100</strong>
+              <small id="sm-next-phase">Next: --</small>
+            </div>
+            <div class="sm-kpi-cell">
+              <span>Age vs Remaining Life</span>
+              <strong id="sm-age-rem">--</strong>
+              <small id="sm-day0-date">Day 0: --</small>
+            </div>
+            <div class="sm-kpi-cell">
+              <span>Sustained Trend Prob</span>
+              <strong id="sm-sustained-prob">--%</strong>
+              <small id="sm-hist-ep">Historical episodes: --</small>
+            </div>
+            <div class="sm-kpi-cell">
+              <span>Absorption &amp; Flow</span>
+              <strong id="sm-absorption">-- / 100</strong>
+              <small id="sm-sessions-10">-- / 10 accum sessions</small>
+            </div>
+          </div>
+
+          <div class="sm-survival-strip">
+            <div class="sm-surv-label">Conditional Continuation Probability <code>P(T &gt; t+k | T &gt; t)</code></div>
+            <div class="sm-surv-bars">
+              <div class="sm-surv-item"><span>Next 1D</span><div class="sm-bar"><div id="sm-p1-bar" style="width:0%"></div></div><b id="sm-p1-val">--%</b></div>
+              <div class="sm-surv-item"><span>Next 3D</span><div class="sm-bar"><div id="sm-p3-bar" style="width:0%"></div></div><b id="sm-p3-val">--%</b></div>
+              <div class="sm-surv-item"><span>Next 5D</span><div class="sm-bar"><div id="sm-p5-bar" style="width:0%"></div></div><b id="sm-p5-val">--%</b></div>
+              <div class="sm-surv-item"><span>Next 10D</span><div class="sm-bar"><div id="sm-p10-bar" style="width:0%"></div></div><b id="sm-p10-val">--%</b></div>
+            </div>
+          </div>
+
+          <div class="sm-footprints-grid" id="sm-footprints-grid">
+            <div class="sm-fp"><span>Rel Volume</span><b id="sm-fp-relvol">--</b></div>
+            <div class="sm-fp"><span>Close Loc (CLV)</span><b id="sm-fp-clv">--</b></div>
+            <div class="sm-fp"><span>Lower Wick</span><b id="sm-fp-wick">--</b></div>
+            <div class="sm-fp"><span>10D Up/Dn Vol</span><b id="sm-fp-updn">--</b></div>
+            <div class="sm-fp"><span>OBV Slope</span><b id="sm-fp-obv">--</b></div>
+            <div class="sm-fp"><span>RS vs Nifty</span><b id="sm-fp-rs">--</b></div>
+          </div>
+
+          <div id="sm-summary-text" class="intel-summary" style="margin-top:0.45rem;">Analyzing institutional volume footprints, supply absorption, and survival probabilities...</div>
+
+          <div class="sm-details-grid">
+            <div>
+              <div class="sm-sub-title">Day 0 → Today Footprint Timeline</div>
+              <div id="sm-timeline-list" class="sm-timeline-list"></div>
+            </div>
+            <div>
+              <div class="sm-sub-title">Microstructure Evidence &amp; Risk Warnings</div>
+              <ul id="sm-evidence-list" class="fin-highlights"></ul>
+            </div>
+          </div>
+        </div>
+
         <!-- Multi-Timeframe Confirmation & Corporate Events Strip -->
         <div class="mtf-events-grid">
           <div class="mtf-panel">
@@ -751,6 +821,7 @@
             <span class="stat-pill ev-badge" id="ev-metric">--% EV</span>
             <span class="stat-pill inst-badge" id="inst-vol-badge">Volume Activity</span>
             <span class="stat-pill algo-pill" id="signal-trap-badge" hidden>🛡️ Trap Check</span>
+            <span class="stat-pill algo-pill" id="signal-sm-badge" hidden>🏦 Smart Money: --</span>
             <span class="stat-pill algo-pill" id="signal-macd-badge" hidden>📈 MACD: --</span>
             <span class="stat-pill algo-pill" id="signal-algo-badge" hidden>🧬 Algo: --</span>
             <span class="stat-pill" id="signal-news-badge" hidden>📰 News: --</span>
@@ -1401,6 +1472,7 @@
         <select id="picks-verdict-filter" class="signal-filter-select" style="width:auto;" onchange="renderUnifiedTopPicks()">
           <option value="actionable" selected>Actionable (Top Buy + Strong Candidates)</option>
           <option value="top-buy">🔥 Top Buy Today Only</option>
+          <option value="early-sm">🏦 Early Smart Money Accumulation</option>
           <option value="macd-sustained">📈 Sustained MACD Crossover Only</option>
           <option value="safe-no-trap">🛡️ Zero-Trap Safe Buys Only</option>
           <option value="evo-approved">🧬 Evolution Approved Only</option>
@@ -1527,6 +1599,7 @@
         <div>
           <div class="section-head" style="color:#38bdf8;">🧬 Nifty 500 12-Gene Rule-Learning GA (Writeup Sections 11–21) &amp; 1999–2026 Local Warehouse</div>
           <small id="hist-warehouse-summary" style="color:var(--text-muted); font-size:0.75rem;">Checking local 1999–2026 historical dataset manifest...</small>
+          <div id="hist-reconciliation-summary" style="color:#34d399; font-size:0.72rem; margin-top:2px;">⏱ Automated post-market reconciliation (Daily EOD + permanent 5m/15m intraday archive): checking schedule...</div>
         </div>
         <div style="display:flex; gap:0.45rem; flex-wrap:wrap; align-items:center;">
           <select id="rga-compute-mode" class="signal-filter-select" style="width:auto;" title="Auto selects fastest backend (256-bit AVX2 SIMD CPU: ~12,000+ evals/s); Force CUDA GPU runs FP32 on RTX">
@@ -1540,6 +1613,7 @@
             <option value="heavy">Heavy RTX GPU (Pop 400 · 100 Gen)</option>
           </select>
           <button class="btn-table-action" id="btn-hist-delta-sync" type="button" onclick="syncHistoricalMissingBars()" title="Fetches ONLY missing recent bars from Yahoo Finance (never re-downloads 27 years)">🔄 Sync Missing Bars (Delta)</button>
+          <button class="btn-table-action" id="btn-hist-reconcile" type="button" style="border-color:rgba(16,185,129,0.45); color:#34d399;" onclick="runPostMarketReconciliationNow()" title="Reconciles EOD daily bars AND appends latest 5m &amp; 15m candles into permanent local archive">📥 Reconcile EOD + 5m/15m</button>
           <button class="btn-search" id="btn-run-rule-ga" type="button" style="background:#0284c7;" onclick="runNifty500RuleGa()" title="Runs 12-gene walk-forward GA with point-in-time liquidity mask, era costs, 20% STCG, DSR, null test, baselines &amp; untouched 3Y holdout">🧬 Run 12-Gene Walk-Forward GA</button>
         </div>
       </div>
@@ -1585,6 +1659,61 @@
             <thead><tr><th>#</th><th>Symbol</th><th>Sector</th><th>LTP</th><th>Rule Score</th><th>Weight %</th><th>ATR Stop</th><th>Mom20 / Mom60 / RS60 / LowVol</th></tr></thead>
             <tbody id="rga-today-picks-tbody"></tbody>
           </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4-Model Smart Money Early Detection & Survival GA Card (smartmoneyearlydetector.txt) -->
+    <div class="chart-card" style="padding:1rem; border-color:rgba(16,185,129,0.35);">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.6rem; margin-bottom:0.6rem;">
+        <div>
+          <div class="section-head">🏦 Smart Money 4-Model GA (Early Accumulation, Kaplan-Meier Survival &amp; Distribution)</div>
+          <small style="color:var(--text-dim); font-size:0.74rem;">
+            Evolves a 10-gene institutional footprint chromosome across your Nifty 500 warehouse (chronological walk-forward + 15-bar embargo), validates OOS probability calibration, and ranks Early Accumulation vs Distribution Warnings.
+          </small>
+        </div>
+        <button class="btn-search" type="button" id="btn-run-smart-money-ga" style="background:#10b981; font-size:0.75rem; padding:0.4rem 0.85rem;" onclick="runSmartMoneyGa()">🏦 Run Smart Money 4-Model GA</button>
+      </div>
+
+      <div id="sm-ga-status-bar" class="portfolio-notice" style="margin-bottom:0.7rem;">
+        <strong>Smart Money 4-Model GA:</strong> Click <em>Run Smart Money 4-Model GA</em> to evolve the 10-gene institutional footprint model across the Nifty 500 universe.
+      </div>
+
+      <div id="sm-ga-results-wrap" hidden>
+        <div class="bt-kpi-grid" style="margin-bottom:0.7rem;">
+          <article class="portfolio-summary-card"><span>GA1 Early Detection Precision</span><strong id="smga-ga1-prec">--</strong></article>
+          <article class="portfolio-summary-card"><span>GA2 OOS Continuation Acc</span><strong id="smga-ga2-cont">--</strong></article>
+          <article class="portfolio-summary-card"><span>GA3 Duration MAE</span><strong id="smga-ga3-mae">--</strong></article>
+          <article class="portfolio-summary-card"><span>GA4 Dist Drop Avoided (10D)</span><strong id="smga-ga4-dist">--</strong></article>
+          <article class="portfolio-summary-card"><span>OOS Avg 10D Return</span><strong id="smga-oos-ret">--</strong></article>
+          <article class="portfolio-summary-card"><span>Avg Early Entry Extension</span><strong id="smga-early-ext">--</strong></article>
+        </div>
+
+        <div id="sm-ga-genome-box" class="portfolio-guidance" style="margin-bottom:0.7rem; font-size:0.76rem;">--</div>
+
+        <div class="table-responsive" style="margin-bottom:0.7rem;">
+          <div class="section-head" style="margin-bottom:0.35rem;">Out-of-Sample Survival Probability Calibration (Predicted vs Actual Continuation)</div>
+          <table class="stock-table">
+            <thead><tr><th>Predicted 5D Band</th><th>OOS Samples</th><th>Avg Predicted Prob</th><th>Actual Empirical Continuation</th><th>Avg 10D Forward Return</th></tr></thead>
+            <tbody id="smga-calibration-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="bt-charts-grid">
+          <div class="table-responsive" style="max-height:320px; overflow-y:auto;">
+            <div class="section-head" style="margin-bottom:0.35rem;">🏦 Top Early Accumulation Opportunities Today (Age vs Remaining Life)</div>
+            <table class="stock-table">
+              <thead><tr><th>#</th><th>Symbol</th><th>Phase</th><th>Score</th><th>Age / Rem</th><th>5D Cont / Sust</th><th>From Day 0</th></tr></thead>
+              <tbody id="smga-opps-tbody"></tbody>
+            </table>
+          </div>
+          <div class="table-responsive" style="max-height:320px; overflow-y:auto;">
+            <div class="section-head" style="margin-bottom:0.35rem;">⚠️ High Institutional Distribution Warnings Today</div>
+            <table class="stock-table">
+              <thead><tr><th>#</th><th>Symbol</th><th>Phase</th><th>Dist Score</th><th>RelVol</th><th>RS 10D</th></tr></thead>
+              <tbody id="smga-dist-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
@@ -1713,10 +1842,10 @@
     </div>
   </section>
 
-  <script src="/js/dashboard.js?v=20261202"></script>
-  <script src="/js/trading-workbench.js?v=20261202"></script>
-  <script src="/js/evolution-lab.js?v=20261203b"></script>
-  <script src="/js/top-picks.js?v=20261202"></script>
-  <script src="/js/zerodha-broker.js?v=20261202b"></script>
+  <script src="/js/dashboard.js?v=20261205"></script>
+  <script src="/js/trading-workbench.js?v=20261204"></script>
+  <script src="/js/evolution-lab.js?v=20261204"></script>
+  <script src="/js/top-picks.js?v=20261204"></script>
+  <script src="/js/zerodha-broker.js?v=20261204"></script>
 </body>
 </html>

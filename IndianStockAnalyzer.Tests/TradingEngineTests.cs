@@ -1272,4 +1272,281 @@ public class TradingEngineTests
         Assert.True(swing.SuggestedEntry > lastClose, $"Expected Reclaim Best Entry ({swing.SuggestedEntry}) strictly above falling price ({lastClose})");
         Assert.True(pos.SuggestedEntry > lastClose, $"Expected Positional Reclaim Best Entry ({pos.SuggestedEntry}) strictly above falling price ({lastClose})");
     }
+
+    [Fact]
+    public void SmartMoneyDetector_DetectsEarlyAccumulationAbsorptionAndMonotonicSurvivalCurve()
+    {
+        var quotes = new List<StockQuote>();
+        var bench = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 250m;
+        decimal nPrice = 24000m;
+
+        // 120 bars of normal base with two prior completed accumulation episodes + final 3 bars of fresh institutional absorption
+        for (int i = 0; i < 120; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            bool inPriorAccum = (i >= 35 && i <= 42) || (i >= 70 && i <= 76);
+            bool inFreshAccum = i >= 117;
+
+            decimal open, high, low, close;
+            long vol;
+            if (inPriorAccum || inFreshAccum)
+            {
+                // High volume + contained price rise + strong lower-wick recovery & high CLV (supply absorption)
+                open = Math.Round(price, 2);
+                low = Math.Round(price * 0.985m, 2);
+                close = Math.Round(price * 1.011m, 2);
+                high = Math.Round(close * 1.002m, 2);
+                vol = 2_600_000;
+            }
+            else if (i == 44 || i == 45 || i == 78 || i == 79)
+            {
+                // Clean distribution end to prior episodes so Kaplan-Meier has completed historical episodes
+                open = Math.Round(price, 2);
+                high = Math.Round(price * 1.015m, 2);
+                close = Math.Round(price * 0.978m, 2);
+                low = Math.Round(close * 0.996m, 2);
+                vol = 2_400_000;
+            }
+            else
+            {
+                decimal drift = (i % 2 == 0) ? 1.001m : 0.9995m;
+                open = Math.Round(price, 2);
+                close = Math.Round(price * drift, 2);
+                high = Math.Round(Math.Max(open, close) * 1.006m, 2);
+                low = Math.Round(Math.Min(open, close) * 0.994m, 2);
+                vol = 900_000;
+            }
+
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = high, Low = low, Close = close, Volume = vol });
+            bench.Add(new StockQuote { Date = dt, Open = nPrice, High = nPrice * 1.003m, Low = nPrice * 0.997m, Close = nPrice, Volume = 10_000_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        var sm = SmartMoneyDetectorService.AnalyzeSeries(quotes, bench);
+
+        Assert.Contains(sm.CurrentPhase, new[] { "Initial Buying", "Active Accumulation", "Breakout After Accumulation" });
+        Assert.NotNull(sm.AccumulationStartDate);
+        Assert.True(sm.AccumulationScore >= 60, $"Expected AccumulationScore >= 60, got {sm.AccumulationScore}");
+        Assert.True(sm.AbsorptionScore >= 50, $"Expected AbsorptionScore >= 50, got {sm.AbsorptionScore}");
+        Assert.Equal("Low", sm.DistributionRisk);
+        Assert.True(sm.ExpectedRemainingDays > 2.0m, $"Expected remaining days > 2, got {sm.ExpectedRemainingDays}");
+        Assert.True(sm.ContinuationProb1dPct >= sm.ContinuationProb3dPct);
+        Assert.True(sm.ContinuationProb3dPct >= sm.ContinuationProb5dPct);
+        Assert.True(sm.ContinuationProb5dPct >= sm.ContinuationProb10dPct);
+        Assert.True(sm.SustainedTrendProbPct >= 50, $"Expected SustainedTrendProbPct >= 50, got {sm.SustainedTrendProbPct}");
+        Assert.NotEmpty(sm.RecentTimeline);
+        Assert.Equal(0, sm.RecentTimeline[0].DayIndex);
+    }
+
+    [Fact]
+    public void SmartMoneyDetector_DetectsHeavyDistributionAndBlocksSwingBuy()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2025, 1, 1);
+        decimal price = 400m;
+
+        // 195-bar steady uptrend so stock sits cleanly above EMA 50/200
+        for (int i = 0; i < 195; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * 1.0025m, 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = Math.Round(close * 1.004m, 2),
+                Low = Math.Round(open * 0.996m, 2),
+                Close = close,
+                Volume = 1_000_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // 5 consecutive heavy-volume churning / upper-wick rejection distribution bars at highs
+        for (int i = 0; i < 5; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price * 1.005m, 2);
+            decimal high = Math.Round(price * 1.032m, 2);
+            decimal close = Math.Round(price * 0.986m, 2);
+            decimal low = Math.Round(close * 0.996m, 2);
+            quotes.Add(new StockQuote
+            {
+                Date = dt,
+                Open = open,
+                High = high,
+                Low = low,
+                Close = close,
+                Volume = 3_200_000
+            });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.Equal("Distribution", ind.SmartMoney.CurrentPhase);
+        Assert.Equal("High", ind.SmartMoney.DistributionRisk);
+        Assert.True(ind.SmartMoney.DistributionScore >= 64);
+        Assert.DoesNotContain("BUY", swing.Action);
+    }
+
+    [Fact]
+    public void QuantUpgrades_DetectVcpSqueezeVduPullbackAndCalibrateTripleBarrierProbability()
+    {
+        var ta = new TechnicalAnalysisService();
+        var quotes = new List<StockQuote>();
+        var dt = new DateTime(2024, 6, 1);
+        decimal price = 500m;
+
+        // 220-bar Stage-2 uptrend with wider historical ranges, then 6-bar tight VCP coil + low-volume dry-up pullback near 20 EMA
+        for (int i = 0; i < 220; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal step = (i % 7 == 0) ? 0.992m : 1.003m;
+            decimal close = Math.Round(price * step, 2);
+            decimal hi = Math.Round(Math.Max(open, close) * 1.018m, 2);
+            decimal lo = Math.Round(Math.Min(open, close) * 0.982m, 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = hi, Low = lo, Close = close, Volume = 1_500_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        // 6 tight VCP contraction bars with drying-up volume on mild pullback
+        for (int i = 0; i < 6; i++)
+        {
+            while (dt.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) dt = dt.AddDays(1);
+            decimal open = Math.Round(price, 2);
+            decimal close = Math.Round(price * (i % 2 == 0 ? 0.998m : 1.001m), 2);
+            decimal hi = Math.Round(Math.Max(open, close) * 1.004m, 2);
+            decimal lo = Math.Round(Math.Min(open, close) * 0.996m, 2);
+            quotes.Add(new StockQuote { Date = dt, Open = open, High = hi, Low = lo, Close = close, Volume = 650_000 });
+            price = close;
+            dt = dt.AddDays(1);
+        }
+
+        decimal lastClose = quotes[^1].Close;
+        decimal high52 = quotes.Max(q => q.High);
+        decimal low52 = quotes.Min(q => q.Low);
+
+        var ind = ta.CalculateIndicators(quotes, lastClose, quotes[^1].Volume, high52, low52);
+        var swing = ta.GenerateSwingSignal(quotes, ind, lastClose, high52, low52, "strong_bullish");
+
+        Assert.NotNull(ind.VcpContractionRatio);
+        Assert.True(ind.VcpContractionRatio <= 0.75m, $"Expected tight VCP ratio <= 0.75, got {ind.VcpContractionRatio}");
+        Assert.True(ind.IsVcpSqueeze, "Expected VCP Squeeze to be detected on tight coiling Stage-2 base");
+        Assert.True(ind.IsVolumeDryUpPullback, "Expected Volume Dry-Up (VDU) pullback to be detected");
+        Assert.False(ind.EntryTrap.IsTopBuyingTrap);
+        Assert.True(swing.EmpiricalSetupSampleSize >= 4, $"Expected Triple-Barrier sample size >= 4, got {swing.EmpiricalSetupSampleSize}");
+        Assert.InRange(swing.WinProbabilityPercent, 22, 72);
+    }
+
+    [Fact]
+    public void UnifiedBuyRanking_DisqualifiesChoppyTrapBearishSwingMacdObvDistributionBadFinancialsAndWeakeningSm()
+    {
+        var sizing = new PositionSizingService();
+        static (WatchlistItem Item, StockAnalysisResponse Full, StockResearchReport Evo) MakeCleanBase()
+        {
+            var item = new WatchlistItem
+            {
+                Symbol = "CLEAN.NS", DisplayName = "CLEAN", Name = "Clean Corp", Sector = "Capital Goods", Category = "NIFTY 500",
+                Price = 500m, ChangePercent = 1.4m, SwingAction = "STRONG BUY", PositionalAction = "BUY",
+                TradeQualityScore = 82, StopLoss = 480m, Target1 = 540m, RiskReward = 2.0m, IsAnalyzed = true
+            };
+            var full = new StockAnalysisResponse
+            {
+                Symbol = "CLEAN.NS",
+                Indicators = new TechnicalIndicators
+                {
+                    Adx14 = 28m, PlusDi14 = 26m, MinusDi14 = 12m, ObvTrend = "Accumulation", AtrPercent = 2.4m,
+                    MacdCrossover = new MacdCrossoverInfo { State = "Bullish Continuation", IsLikelyToSustain = true, SustainabilityScore = 72 },
+                    EntryTrap = new EntryTrapAnalysis { TrapRisk = "Safe Entry Zone", IsTopBuyingTrap = false, IsFallingKnifeTrap = false, IsChoppyTrap = false },
+                    SmartMoney = new SmartMoneyAnalysis { CurrentPhase = "Active Accumulation", AccumulationScore = 68, DistributionRisk = "Low", SustainedTrendProbPct = 62 }
+                },
+                SwingSignal = new TradeSignal
+                {
+                    Action = "STRONG BUY", StopLoss = 480m, StopLossPercent = 4.0m, Target1 = 540m, Target2 = 570m, RiskRewardRatio = 2.0m,
+                    QualityScore = new TradeQualityScore { TotalScore = 82 },
+                    EntryZone = new EntryZone { IdealEntry = 500m, BestEntryPrice = 500m, AcceptableRangeMin = 496m, AcceptableRangeMax = 504m, NoChasePrice = 512m, IsExtendedAboveNoChase = false },
+                    MultiTimeframe = new MultiTimeframeConfirmation { AlignedCount = 3, TotalCount = 3 }
+                }
+            };
+            var evo = new StockResearchReport
+            {
+                Symbol = "CLEAN.NS", BacktestedAlgoApproved = true, ApprovalStatus = "APPROVED FOR PAPER TRADING",
+                EntryTriggeredNow = true, CalibratedProbabilityPct = 64, ProbabilitySampleSize = 15, HoldoutReturnPct = 12.0m
+            };
+            return (item, full, evo);
+        }
+
+        // Clean baseline -> TOP BUY TODAY
+        var (baseItem, baseFull, baseEvo) = MakeCleanBase();
+        var cleanRec = StockDataService.BuildUnifiedRecommendation(baseItem, baseFull, null, baseEvo, 500000m, 1.0m, sizing);
+        Assert.Equal("🔥 TOP BUY TODAY", cleanRec.ActionVerdict);
+
+        // 1. Weak/Choppy Trap (ADX < 16) -> blocked from TOP BUY TODAY and STRONG CANDIDATE
+        var (chopItem, chopFull, chopEvo) = MakeCleanBase();
+        chopFull.Indicators!.Adx14 = 12m;
+        chopFull.Indicators.EntryTrap!.IsChoppyTrap = true;
+        chopFull.Indicators.EntryTrap.TrapRisk = "Weak/Choppy Trap";
+        var chopRec = StockDataService.BuildUnifiedRecommendation(chopItem, chopFull, null, chopEvo, 500000m, 1.0m, sizing);
+        Assert.Equal("👀 WAIT PULLBACK", chopRec.ActionVerdict);
+        Assert.True(chopRec.IsTrapFlagged);
+
+        // 2. Bearish MACD on Swing -> blocked from TOP BUY TODAY
+        var (macdItem, macdFull, macdEvo) = MakeCleanBase();
+        macdFull.Indicators!.MacdCrossover = new MacdCrossoverInfo { State = "Bearish", IsLikelyToSustain = false };
+        var macdRec = StockDataService.BuildUnifiedRecommendation(macdItem, macdFull, null, macdEvo, 500000m, 1.0m, sizing);
+        Assert.NotEqual("🔥 TOP BUY TODAY", macdRec.ActionVerdict);
+
+        // 3. OBV Distribution -> blocked from TOP BUY TODAY
+        var (obvItem, obvFull, obvEvo) = MakeCleanBase();
+        obvFull.Indicators!.ObvTrend = "Distribution";
+        var obvRec = StockDataService.BuildUnifiedRecommendation(obvItem, obvFull, null, obvEvo, 500000m, 1.0m, sizing);
+        Assert.NotEqual("🔥 TOP BUY TODAY", obvRec.ActionVerdict);
+
+        // 4. Smart Money Accumulation Weakening -> blocked from TOP BUY TODAY
+        var (smItem, smFull, smEvo) = MakeCleanBase();
+        smFull.Indicators!.SmartMoney!.CurrentPhase = "Accumulation Weakening";
+        var smRec = StockDataService.BuildUnifiedRecommendation(smItem, smFull, null, smEvo, 500000m, 1.0m, sizing);
+        Assert.NotEqual("🔥 TOP BUY TODAY", smRec.ActionVerdict);
+
+        // 5. Bad Financials -> blocked from TOP BUY TODAY
+        var (finItem, finFull, finEvo) = MakeCleanBase();
+        var badFinIntel = new StockIntelligenceReport
+        {
+            Symbol = "CLEAN.NS",
+            RecentFinancials = new StockFinancialHealthInfo { Rating = "Bad", FinancialScore = 38 }
+        };
+        var finRec = StockDataService.BuildUnifiedRecommendation(finItem, finFull, null, finEvo, 500000m, 1.0m, sizing, badFinIntel);
+        Assert.NotEqual("🔥 TOP BUY TODAY", finRec.ActionVerdict);
+    }
+
+    [Fact]
+    public void StockUniverse_PurgesDummyPlaceholderTickers()
+    {
+        string dir = AppContext.BaseDirectory;
+        while (!string.IsNullOrEmpty(dir) && !File.Exists(Path.Combine(dir, "data", "nifty500.csv")))
+        {
+            dir = Directory.GetParent(dir)?.FullName ?? string.Empty;
+        }
+        Assert.True(File.Exists(Path.Combine(dir, "data", "nifty500.csv")), "Could not locate data/nifty500.csv from test output directory");
+
+        var universe = StockDataService.LoadStockUniverse(dir);
+        Assert.True(universe.Count >= 490);
+        Assert.DoesNotContain(universe, s => s.Symbol.StartsWith("DUMMY", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(universe, s => s.Name.StartsWith("Dummy ", StringComparison.OrdinalIgnoreCase));
+    }
 }
