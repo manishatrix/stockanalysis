@@ -489,6 +489,9 @@ public class MarketRegimeInfo
     public List<SectorStrengthItem> TopSectors { get; set; } = new();
     public string Summary { get; set; } = string.Empty;
     public string RecommendedStrategy { get; set; } = string.Empty;
+    public decimal RegimeExposureMultiplier { get; set; } = 1.0m; // Continuous w_reg in [0.0, 1.0]
+    public string RecommendedHorizonMode { get; set; } = "Positional (3–8W)";
+    public string FeedSourceLabel { get; set; } = "Yahoo Delayed/Live";
     public string DataFreshness { get; set; } = "EndOfDay";
 }
 

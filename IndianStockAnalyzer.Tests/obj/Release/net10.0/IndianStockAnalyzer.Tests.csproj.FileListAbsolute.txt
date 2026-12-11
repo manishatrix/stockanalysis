@@ -110,3 +110,4 @@ C:\Users\admin\Desktop\github\stockanalysis\IndianStockAnalyzer.Tests\obj\Releas
 C:\Users\admin\Desktop\github\stockanalysis\IndianStockAnalyzer.Tests\obj\Release\net10.0\IndianStockAnalyzer.Tests.genruntimeconfig.cache
 C:\Users\admin\Desktop\github\stockanalysis\IndianStockAnalyzer.Tests\obj\Release\net10.0\ref\IndianStockAnalyzer.Tests.dll
 C:\Users\admin\Desktop\github\stockanalysis\IndianStockAnalyzer.Tests\bin\Release\net10.0\ILGPU.dll
+C:\Users\admin\Desktop\github\stockanalysis\IndianStockAnalyzer.Tests\bin\Release\net10.0\data\institutional\manifest.json

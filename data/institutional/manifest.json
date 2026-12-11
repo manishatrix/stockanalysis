@@ -1,0 +1,17 @@
+{
+  "LastUpdatedUtc": "2026-12-11T10:40:40.9619351Z",
+  "LastScrapedIstDate": "2026-12-11",
+  "BhavcopyDaysArchived": 1517,
+  "SymbolsWithDelivery": 497,
+  "EarliestDeliveryDate": "2020-10-21",
+  "LatestDeliveryDate": "2026-12-10",
+  "TotalBulkBlockDealsArchived": 1007,
+  "LongHorizonInstitutionalDeals": 86,
+  "LatestDealDate": "2026-12-10",
+  "ShareholdingSymbolsArchived": 497,
+  "ShareholdingQuartersArchived": 14636,
+  "EarliestShareholdingDate": "2017-02-01",
+  "LatestShareholdingDate": "2026-11-26",
+  "IndexMembershipIntervalsArchived": 1170,
+  "StatusMessage": "Synced NSE \u0026 PIT archives in 0.2s (\u002B0 delivery days, \u002B0 deals; 497 delivery symbols, 497 PIT shareholding symbols)."
+}

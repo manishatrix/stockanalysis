@@ -90,17 +90,59 @@ public class YahooFinanceMarketDataProvider : IMarketDataProvider
         bool corporateActionsAdjusted = false;
         var quotes = ParseDailyQuotes(result, warnings, ref corporateActionsAdjusted);
 
+        decimal metaPrevClose = GetDecimal(meta, "previousClose", GetDecimal(meta, "chartPreviousClose", 0m));
+        decimal regularOpen = GetDecimal(meta, "regularMarketOpen", 0m);
+
+        // Module 1 Fix: Synthesize/overlay live intraday bar whenever regularMarketTime (IST) is newer than or equal to last EOD candle
+        if (currentPrice > 0m && quotes.Count > 0)
+        {
+            DateTime marketIstDate = (regularMarketTimeUtc ?? DateTime.UtcNow).AddHours(5.5).Date;
+            var lastQ = quotes[^1];
+            decimal synthHigh = Math.Max(currentPrice, dayHigh > 0m ? dayHigh : currentPrice);
+            decimal synthLow = dayLow > 0m ? Math.Min(currentPrice, dayLow) : currentPrice;
+
+            if (marketIstDate > lastQ.Date.Date && marketIstDate.DayOfWeek != DayOfWeek.Saturday && marketIstDate.DayOfWeek != DayOfWeek.Sunday)
+            {
+                decimal openPx = regularOpen > 0m ? regularOpen : (metaPrevClose > 0m ? metaPrevClose : lastQ.Close);
+                quotes.Add(new StockQuote
+                {
+                    Date = marketIstDate,
+                    Open = Math.Round(openPx, 2),
+                    High = Math.Round(Math.Max(openPx, synthHigh), 2),
+                    Low = Math.Round(Math.Min(openPx, synthLow), 2),
+                    Close = Math.Round(currentPrice, 2),
+                    Volume = volume > 0 ? volume : lastQ.Volume
+                });
+            }
+            else if (marketIstDate == lastQ.Date.Date)
+            {
+                quotes[^1] = new StockQuote
+                {
+                    Date = lastQ.Date,
+                    Open = lastQ.Open > 0m ? lastQ.Open : (regularOpen > 0m ? regularOpen : currentPrice),
+                    High = Math.Round(Math.Max(lastQ.High, synthHigh), 2),
+                    Low = Math.Round(lastQ.Low > 0m ? Math.Min(lastQ.Low, synthLow) : synthLow, 2),
+                    Close = Math.Round(currentPrice, 2),
+                    Volume = volume > lastQ.Volume ? volume : lastQ.Volume
+                };
+            }
+        }
+
         if (currentPrice == 0m && quotes.Count > 0)
         {
             currentPrice = quotes[^1].Close;
         }
 
-        if (change == 0m && quotes.Count >= 2)
+        if (change == 0m && currentPrice > 0m)
         {
-            decimal lastClose = quotes[^1].Close;
-            decimal prevClose = quotes[^2].Close;
-            change = lastClose - prevClose;
-            changePercent = prevClose > 0 ? (change / prevClose) * 100m : 0m;
+            decimal prevClose = metaPrevClose > 0m
+                ? metaPrevClose
+                : (quotes.Count >= 2 ? quotes[^2].Close : 0m);
+            if (prevClose > 0m)
+            {
+                change = currentPrice - prevClose;
+                changePercent = (change / prevClose) * 100m;
+            }
         }
 
         if (fiftyTwoWeekHigh <= 0m && quotes.Count > 0)
@@ -413,7 +455,7 @@ public class YahooFinanceMarketDataProvider : IMarketDataProvider
         }
 
         bool isFreshQuote = regularMarketTimeUtc.HasValue && (DateTime.UtcNow - regularMarketTimeUtc.Value) <= TimeSpan.FromMinutes(5);
-        if (isMarketHours && string.Equals(marketState, "REGULAR", StringComparison.OrdinalIgnoreCase) && isFreshQuote)
+        if (isMarketHours && (string.IsNullOrWhiteSpace(marketState) || string.Equals(marketState, "REGULAR", StringComparison.OrdinalIgnoreCase)) && isFreshQuote)
         {
             return ("Live", true);
         }

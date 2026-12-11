@@ -1200,7 +1200,9 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         decimal vwap20 = (ind.Vwap20.HasValue && ind.Vwap20.Value > 0m) ? ind.Vwap20.Value : ema50;
         var trap = ind.EntryTrap ?? new EntryTrapAnalysis();
 
-        decimal pullbackEntry = Math.Round(Math.Max(multiWeekSupport * 1.015m, Math.Min(ema50 * 1.01m, (ema50 + vwap20) / 2m)), 2);
+        decimal ema20 = (ind.Ema20.HasValue && ind.Ema20.Value > 0m) ? ind.Ema20.Value : vwap20;
+        decimal baseAnchor = Math.Max(ema50, Math.Min(ema20, vwap20));
+        decimal pullbackEntry = Math.Round(Math.Max(multiWeekSupport * 1.015m, Math.Min(baseAnchor * 1.01m, (ema50 + vwap20) / 2m)), 2);
         if (pullbackEntry > currentPrice * 1.005m)
         {
             pullbackEntry = Math.Round(Math.Max(multiWeekSupport * 1.01m, currentPrice - (0.85m * atr)), 2);
@@ -1210,6 +1212,7 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
         decimal idealEntry;
         string bestReason;
         bool isFallingKnifeReclaim = trap.IsFallingKnifeTrap || (currentPrice < ema50 * 0.98m && currentPrice < ema200);
+        bool isStretchedFromEmas = currentPrice > ema50 * 1.095m || (ema20 > 0m && currentPrice > ema20 * 1.05m);
 
         if (isFallingKnifeReclaim)
         {
@@ -1221,21 +1224,21 @@ public class TechnicalAnalysisService : ITechnicalAnalysisService
             idealEntry = pullbackEntry;
             bestReason = $"Accumulate near multi-week support ₹{pullbackEntry:N2}";
         }
-        else if (trap.IsTopBuyingTrap || currentPrice > ema50 * 1.045m)
+        else if (trap.IsTopBuyingTrap || isStretchedFromEmas)
         {
             idealEntry = Math.Round(Math.Min(currentPrice * 0.98m, pullbackEntry), 2);
-            bestReason = $"Wait for pullback toward 50 EMA / 20D VWAP (₹{pullbackEntry:N2})";
+            bestReason = $"Wait for pullback toward 20D VWAP / 50 EMA (₹{pullbackEntry:N2})";
         }
         else
         {
             decimal limitValue = Math.Max(pullbackEntry, currentPrice - (0.35m * atr));
             idealEntry = Math.Round(Math.Min(currentPrice, limitValue), 2);
-            bestReason = $"Positional limit entry near 50 EMA (₹{ema50:N2}) / 20D VWAP (₹{vwap20:N2})";
+            bestReason = $"Positional limit entry near 20D VWAP (₹{vwap20:N2}) / 50 EMA (₹{ema50:N2})";
         }
 
         decimal rangeMin = Math.Round(idealEntry * 0.985m, 2);
         decimal rangeMax = Math.Round(idealEntry * 1.015m, 2);
-        decimal noChase = Math.Round(Math.Max(rangeMax, Math.Min(idealEntry + (1.2m * atr), idealEntry * 1.04m)), 2);
+        decimal noChase = Math.Round(Math.Max(rangeMax, Math.Min(idealEntry + (1.4m * atr), idealEntry * 1.055m)), 2);
 
         bool isExtended = !isFallingKnifeReclaim && currentPrice > noChase;
         decimal distPct = idealEntry > 0m ? Math.Round(((currentPrice - idealEntry) / idealEntry) * 100m, 2) : 0m;

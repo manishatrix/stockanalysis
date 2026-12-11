@@ -15,7 +15,13 @@ public sealed class ReconciliationStatusSnapshot
     public int LastIntraday5mBarsAppended { get; set; }
     public int LastIntraday15mBarsAppended { get; set; }
     public double LastElapsedSeconds { get; set; }
+    public string LastWeeklyHealthCheckDateIst { get; set; } = string.Empty;
+    public string NextWeeklyHealthCheckDateIst { get; set; } = string.Empty;
+    public string LastMonthlyFullEvolutionDateIst { get; set; } = string.Empty;
+    public string NextMonthlyFullEvolutionDateIst { get; set; } = string.Empty;
+    public string AutoPilotSummary { get; set; } = string.Empty;
     public IntradayWarehouseManifest IntradayWarehouse { get; set; } = new();
+    public InstitutionalWarehouseManifest InstitutionalWarehouse { get; set; } = new();
 }
 
 public interface IPostMarketReconciliationService
@@ -34,10 +40,20 @@ public interface IPostMarketReconciliationService
 public class PostMarketReconciliationService : BackgroundService, IPostMarketReconciliationService
 {
     private static readonly TimeSpan PostMarketRunTimeIst = new(16, 10, 0); // 4:10 PM IST
+    private const int WeeklyHealthCheckCadenceDays = 7;     // Weekly off-market walk-forward check
+    private const int MonthlyFullEvolutionCadenceDays = 28; // ~20 NSE trading sessions (industry-standard monthly re-evolution)
 
     private readonly ILocalHistoricalDataStore _dailyStore;
     private readonly IIntradayHistoricalDataStore _intradayStore;
     private readonly IUniverseDataService _universeDataService;
+    private readonly IInstitutionalDataScraperService? _institutionalScraper;
+    private readonly IBreakoutSupportScreenerService? _breakoutScreener;
+    private readonly IDailyMoversPatternService? _dailyMovers;
+    private readonly IAlgoTradeEngineService? _algoTrade;
+    private readonly INifty500RuleGaService? _ruleGaService;
+    private readonly IEvolutionEngineService? _evolutionEngine;
+    private readonly ISmartMoneyGaService? _smartMoneyGa;
+    private readonly IWyckoffScreenerService? _wyckoffScreener;
     private readonly ILogger<PostMarketReconciliationService> _logger;
     private readonly string _statePath;
     private readonly SemaphoreSlim _runLock = new(1, 1);
@@ -50,24 +66,43 @@ public class PostMarketReconciliationService : BackgroundService, IPostMarketRec
         IIntradayHistoricalDataStore intradayStore,
         IUniverseDataService universeDataService,
         IHostEnvironment environment,
-        ILogger<PostMarketReconciliationService> logger)
+        ILogger<PostMarketReconciliationService> logger,
+        IInstitutionalDataScraperService? institutionalScraper = null,
+        IBreakoutSupportScreenerService? breakoutScreener = null,
+        IDailyMoversPatternService? dailyMovers = null,
+        IAlgoTradeEngineService? algoTrade = null,
+        INifty500RuleGaService? ruleGaService = null,
+        IEvolutionEngineService? evolutionEngine = null,
+        ISmartMoneyGaService? smartMoneyGa = null,
+        IWyckoffScreenerService? wyckoffScreener = null)
     {
         _dailyStore = dailyStore;
         _intradayStore = intradayStore;
         _universeDataService = universeDataService;
+        _institutionalScraper = institutionalScraper;
+        _breakoutScreener = breakoutScreener;
+        _dailyMovers = dailyMovers;
+        _algoTrade = algoTrade;
+        _ruleGaService = ruleGaService;
+        _evolutionEngine = evolutionEngine;
+        _smartMoneyGa = smartMoneyGa;
+        _wyckoffScreener = wyckoffScreener;
         _logger = logger;
         var dir = Path.Combine(environment.ContentRootPath, "data", "historical");
         Directory.CreateDirectory(dir);
         _statePath = Path.Combine(dir, "reconciliation_state.json");
         TryLoadState();
+        SeedScheduleDatesFromExistingArtifacts();
         _status.IntradayWarehouse = _intradayStore.GetManifest();
-        _status.NextScheduledRunIst = ComputeNextScheduledRunIst(YahooFinanceMarketDataProvider.GetIstNow());
+        if (_institutionalScraper != null) _status.InstitutionalWarehouse = _institutionalScraper.GetManifest();
+        RefreshAutoPilotScheduleMetadata(YahooFinanceMarketDataProvider.GetIstNow());
     }
 
     public ReconciliationStatusSnapshot GetStatus()
     {
         _status.IntradayWarehouse = _intradayStore.GetManifest();
-        _status.NextScheduledRunIst = ComputeNextScheduledRunIst(YahooFinanceMarketDataProvider.GetIstNow());
+        if (_institutionalScraper != null) _status.InstitutionalWarehouse = _institutionalScraper.GetManifest();
+        RefreshAutoPilotScheduleMetadata(YahooFinanceMarketDataProvider.GetIstNow());
         return _status;
     }
 
@@ -115,6 +150,23 @@ public class PostMarketReconciliationService : BackgroundService, IPostMarketRec
                 _status.LastIntraday15mBarsAppended = intradayManifest.NewBarsAppendedLastRun15m;
             }
 
+            if (_institutionalScraper != null)
+            {
+                _status.StatusMessage = "Scraping NSE Bhavcopy Delivery % & Bulk/Block Deals archives...";
+                try
+                {
+                    _status.InstitutionalWarehouse = await _institutionalScraper.SyncAsync(backfillTradingDays: 20, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception instEx)
+                {
+                    _logger.LogWarning(instEx, "Post-market NSE institutional scrape warning");
+                }
+            }
+
             sw.Stop();
             var latestTradingDate = GetLatestCompletedTradingDateIst(YahooFinanceMarketDataProvider.GetIstNow());
             _status.LastReconciledTradingDateIst = latestTradingDate.ToString("yyyy-MM-dd");
@@ -125,6 +177,14 @@ public class PostMarketReconciliationService : BackgroundService, IPostMarketRec
 
             await PersistStateAsync(ct);
             _logger.LogInformation("Post-market reconciliation finished: {Message}", _status.StatusMessage);
+
+            // Auto-refresh downstream screeners so Breakout/Support, Daily Movers & AlgoTrade
+            // are always up-to-date with finalized EOD bars without manual clicks.
+            await RefreshDownstreamScreenersAsync(ct);
+
+            // Autonomous Weekly (7d) & Monthly (~20 trading sessions / 28d) off-market walk-forward evolution
+            await RunScheduledQuantMaintenanceIfDueAsync(ct);
+
             return GetStatus();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -171,6 +231,14 @@ public class PostMarketReconciliationService : BackgroundService, IPostMarketRec
                     expectedDateStr);
                 await RunReconciliationNowAsync(includeIntraday: true, stoppingToken);
             }
+            else if (IsBreakoutScreenerStale())
+            {
+                _logger.LogInformation("Breakout/Support screener predates latest EOD reconciliation ({Date}). Auto-refreshing now...", expectedDateStr);
+                await RefreshDownstreamScreenersAsync(stoppingToken);
+            }
+
+            // Also run any overdue Weekly / Monthly (20-trading-day) evolution silently if outside market hours
+            await RunScheduledQuantMaintenanceIfDueAsync(stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -203,6 +271,232 @@ public class PostMarketReconciliationService : BackgroundService, IPostMarketRec
             if (stoppingToken.IsCancellationRequested) break;
             await RunReconciliationNowAsync(includeIntraday: true, stoppingToken);
         }
+    }
+
+    private bool IsBreakoutScreenerStale()
+    {
+        if (_breakoutScreener != null)
+        {
+            var report = _breakoutScreener.GetLatestReport();
+            if (report == null) return true;
+            if (_status.LastCompletedUtc.HasValue && report.GeneratedAtUtc < _status.LastCompletedUtc.Value)
+                return true;
+        }
+        if (_ruleGaService != null)
+        {
+            var gaReport = _ruleGaService.GetLatestReport();
+            if (gaReport != null && _status.LastCompletedUtc.HasValue && gaReport.GeneratedAtUtc < _status.LastCompletedUtc.Value)
+                return true;
+        }
+        if (_smartMoneyGa != null)
+        {
+            var smReport = _smartMoneyGa.GetLatestReport();
+            if (smReport == null || (_status.LastCompletedUtc.HasValue && smReport.GeneratedAtUtc < _status.LastCompletedUtc.Value))
+                return true;
+        }
+        return false;
+    }
+
+    private async Task RefreshDownstreamScreenersAsync(CancellationToken ct)
+    {
+        if (_smartMoneyGa != null)
+        {
+            try
+            {
+                _logger.LogInformation("Auto-refreshing Smart Money Early Accumulation Opportunities (Age vs Remaining Life) on reconciled EOD + NSE Delivery data...");
+                await _smartMoneyGa.RefreshLiveOpportunitiesAsync(forceRefresh: true, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto Smart Money Early Accumulation daily refresh failed"); }
+        }
+
+        if (_ruleGaService != null)
+        {
+            try
+            {
+                _logger.LogInformation("Auto-re-scoring frozen 12-Gene Rule GA Top-K picks on reconciled EOD data...");
+                await _ruleGaService.RefreshTodayPicksFromLatestDataAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto 12-Gene Rule GA pick re-score failed"); }
+        }
+
+        if (_breakoutScreener != null)
+        {
+            try
+            {
+                _logger.LogInformation("Auto-running Breakout & Support Scan & Validate on reconciled EOD data...");
+                await _breakoutScreener.RunScanAndValidateAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto Breakout/Support screener refresh failed"); }
+        }
+
+        if (_dailyMovers != null)
+        {
+            try
+            {
+                await _dailyMovers.RecordTodayAndAnalyzeAsync(overlayLiveQuotes: false, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto Daily Movers EOD refresh failed"); }
+        }
+
+        if (_wyckoffScreener != null)
+        {
+            try
+            {
+                _logger.LogInformation("Auto-refreshing Strict Wyckoff Screener on reconciled EOD data...");
+                await _wyckoffScreener.ScanStrictWyckoffAsync(forceRefresh: true, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto Strict Wyckoff screener refresh failed"); }
+        }
+
+        if (_algoTrade != null)
+        {
+            try
+            {
+                await _algoTrade.ScanAndAlertNowAsync(allowAutoDispatch: false, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Auto AlgoTrade post-EOD watchlist refresh failed"); }
+        }
+    }
+
+    private void SeedScheduleDatesFromExistingArtifacts()
+    {
+        var istNow = YahooFinanceMarketDataProvider.GetIstNow();
+        if (string.IsNullOrWhiteSpace(_status.LastWeeklyHealthCheckDateIst))
+        {
+            var smUtc = _smartMoneyGa?.GetLatestReport()?.GeneratedAtUtc;
+            var latestExpUtc = _evolutionEngine?.GetLatestCompletedExperiment()?.CompletedAtUtc;
+            var bestUtc = smUtc ?? latestExpUtc;
+            if (bestUtc.HasValue)
+            {
+                var istDt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(bestUtc.Value, DateTimeKind.Utc), TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"));
+                _status.LastWeeklyHealthCheckDateIst = istDt.ToString("yyyy-MM-dd");
+            }
+        }
+        if (string.IsNullOrWhiteSpace(_status.LastMonthlyFullEvolutionDateIst))
+        {
+            var latestExpUtc = _evolutionEngine?.GetLatestCompletedExperiment()?.CompletedAtUtc;
+            var ruleUtc = _ruleGaService?.GetLatestReport()?.GeneratedAtUtc;
+            var bestUtc = latestExpUtc ?? ruleUtc;
+            if (bestUtc.HasValue)
+            {
+                var istDt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(bestUtc.Value, DateTimeKind.Utc), TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"));
+                _status.LastMonthlyFullEvolutionDateIst = istDt.ToString("yyyy-MM-dd");
+            }
+            else
+            {
+                _status.LastMonthlyFullEvolutionDateIst = istNow.ToString("yyyy-MM-dd");
+            }
+        }
+    }
+
+    private void RefreshAutoPilotScheduleMetadata(DateTime istNow)
+    {
+        _status.NextScheduledRunIst = ComputeNextScheduledRunIst(istNow);
+        _status.NextWeeklyHealthCheckDateIst = ComputeNextCadenceDateIst(istNow, _status.LastWeeklyHealthCheckDateIst, WeeklyHealthCheckCadenceDays);
+        _status.NextMonthlyFullEvolutionDateIst = ComputeNextCadenceDateIst(istNow, _status.LastMonthlyFullEvolutionDateIst, MonthlyFullEvolutionCadenceDays);
+        _status.AutoPilotSummary =
+            $"🤖 Quant Auto-Pilot Active (Hands-Free) · Daily EOD Re-Score: {_status.NextScheduledRunIst:dd MMM HH:mm} IST · " +
+            $"Weekly Walk-Forward Check: {_status.NextWeeklyHealthCheckDateIst} · " +
+            $"Monthly Full Re-Evolution (20 Trading Days): {_status.NextMonthlyFullEvolutionDateIst} (always runs off-market)";
+    }
+
+    private async Task RunScheduledQuantMaintenanceIfDueAsync(CancellationToken ct)
+    {
+        var istNow = YahooFinanceMarketDataProvider.GetIstNow();
+        if (IsNseMarketHoursIst(istNow)) return; // Never steal CPU/feeds during live NSE trading (09:10–15:40 IST)
+
+        bool monthlyDue = IsMonthlyFullEvolutionDue(istNow, _status.LastMonthlyFullEvolutionDateIst);
+        bool weeklyDue = !monthlyDue && IsWeeklyHealthCheckDue(istNow, _status.LastWeeklyHealthCheckDateIst);
+
+        if (!monthlyDue && !weeklyDue) return;
+
+        string todayIstStr = istNow.ToString("yyyy-MM-dd");
+
+        if (monthlyDue)
+        {
+            _logger.LogInformation("Auto-Pilot: Monthly (~20 trading sessions) full walk-forward re-evolution is due. Running silently off-market...");
+            _status.StatusMessage = "🤖 Auto-Pilot: Running scheduled monthly (~20 trading day) full walk-forward re-evolution off-market...";
+            try
+            {
+                if (_ruleGaService != null)
+                    await _ruleGaService.RunWalkForwardRuleGaAsync(null, ct);
+                if (_smartMoneyGa != null)
+                    await _smartMoneyGa.RunSmartMoneyGaAsync(ct);
+                if (_evolutionEngine != null)
+                    await _evolutionEngine.StartExperimentAsync(null, ct, ifNotRunning: true);
+
+                _status.LastMonthlyFullEvolutionDateIst = todayIstStr;
+                _status.LastWeeklyHealthCheckDateIst = todayIstStr;
+                RefreshAutoPilotScheduleMetadata(YahooFinanceMarketDataProvider.GetIstNow());
+                await PersistStateAsync(ct);
+                await RefreshDownstreamScreenersAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Auto-Pilot monthly full re-evolution warning");
+            }
+            return;
+        }
+
+        if (weeklyDue)
+        {
+            _logger.LogInformation("Auto-Pilot: Weekly off-market walk-forward health check is due. Running silently...");
+            _status.StatusMessage = "🤖 Auto-Pilot: Running scheduled weekly walk-forward health check & Smart Money calibration...";
+            try
+            {
+                if (_smartMoneyGa != null)
+                    await _smartMoneyGa.RunSmartMoneyGaAsync(ct);
+                if (_evolutionEngine != null)
+                    await _evolutionEngine.RefreshSavedElitesAsync(null, ct, ifNotRunning: true, maxEliteAgeDays: MonthlyFullEvolutionCadenceDays);
+
+                _status.LastWeeklyHealthCheckDateIst = todayIstStr;
+                RefreshAutoPilotScheduleMetadata(YahooFinanceMarketDataProvider.GetIstNow());
+                await PersistStateAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Auto-Pilot weekly health check warning");
+            }
+        }
+    }
+
+    public static bool IsNseMarketHoursIst(DateTime istNow)
+    {
+        if (istNow.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) return false;
+        return istNow.TimeOfDay >= new TimeSpan(9, 10, 0) && istNow.TimeOfDay <= new TimeSpan(15, 40, 0);
+    }
+
+    public static bool IsWeeklyHealthCheckDue(DateTime istNow, string? lastWeeklyDateIst)
+    {
+        if (IsNseMarketHoursIst(istNow)) return false;
+        if (!DateTime.TryParseExact(lastWeeklyDateIst, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var lastDt))
+            return true;
+        return (istNow.Date - lastDt.Date).TotalDays >= WeeklyHealthCheckCadenceDays;
+    }
+
+    public static bool IsMonthlyFullEvolutionDue(DateTime istNow, string? lastMonthlyDateIst)
+    {
+        if (IsNseMarketHoursIst(istNow)) return false;
+        if (!DateTime.TryParseExact(lastMonthlyDateIst, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var lastDt))
+            return true;
+        return (istNow.Date - lastDt.Date).TotalDays >= MonthlyFullEvolutionCadenceDays;
+    }
+
+    public static string ComputeNextCadenceDateIst(DateTime istNow, string? lastRunDateIst, int cadenceDays)
+    {
+        if (!DateTime.TryParseExact(lastRunDateIst, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var lastDt))
+            return istNow.Date.ToString("yyyy-MM-dd");
+        var next = lastDt.Date.AddDays(cadenceDays);
+        if (next < istNow.Date) next = istNow.Date;
+        return next.ToString("yyyy-MM-dd");
     }
 
     public static DateTime GetLatestCompletedTradingDateIst(DateTime istNow)

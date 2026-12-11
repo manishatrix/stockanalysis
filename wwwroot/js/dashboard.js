@@ -25,6 +25,15 @@ const portfolioStorageKey = 'bharatstock-portfolio-v1';
 let portfolioPositions = [];
 let portfolioQuotes = new Map();
 let portfolioErrors = new Map();
+let portfolioAdviceMap = new Map();
+let portfolioAdviceReport = null;
+let portfolioAdviceFilter = 'ALL'; // ALL, SELL, TRIM, WATCH, HOLD
+let portfolioBucketFilter = 'ALL'; // ALL, trading, core
+let portfolioHideDust = false;
+let portfolioSortByUrgency = true;
+window.currentRegimeWReg = 1.0;
+window.currentRegimeBreadthPct = null;
+let portfolioAdviceInProgress = false;
 let portfolioSymbolSearchTimer = null;
 let portfolioRefreshInProgress = false;
 
@@ -89,8 +98,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadMarketStatus();
   loadAiSettingsStatus();
 
-  // Start fresh evolution in background immediately while showing the opening name screen
-  startupEvolutionPromise = startAndWaitStartupEvolutionBackground();
+  // Hands-free Trader Login: NEVER block login with evolution popups or trigger evolution on every login.
+  // All Daily EOD re-scoring, Weekly walk-forward checks & Monthly (20-trading-day) full re-evolutions
+  // run automatically on the server's off-market Quant Auto-Pilot schedule.
+  startupEvoCompleted = true;
+  const bgStatus = document.getElementById('welcome-evo-bg-status');
+  if (bgStatus) {
+    bgStatus.textContent = '🤖 Quant Auto-Pilot Active (Daily EOD · Weekly Walk-Forward · Monthly 20D Full Re-Evolution) — Instant Trader Login';
+    bgStatus.style.color = '#34d399';
+  }
+  fetch('/api/historical/reconciliation/status', { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(s => { if (s?.autoPilotSummary && bgStatus) bgStatus.textContent = s.autoPilotSummary; })
+    .catch(() => {});
+
+  // Load live dashboard data immediately in parallel with profile picker
+  reloadDashboardFreshAfterEvolution();
   await loadExistingUserProfilesForWelcome();
 });
 
@@ -175,22 +198,14 @@ async function selectActiveUserByName(name) {
 
     const welcomeOverlay = document.getElementById('user-welcome-overlay');
     if (welcomeOverlay) welcomeOverlay.hidden = true;
+    const evoOverlay = document.getElementById('startup-evolution-overlay');
+    if (evoOverlay) evoOverlay.hidden = true;
 
-    // Wait for startup evolution if it's still running; otherwise load/refresh dashboard right away
-    if (!startupEvoCompleted && !startupEvoSkipped) {
-      const evoOverlay = document.getElementById('startup-evolution-overlay');
-      if (evoOverlay) evoOverlay.hidden = false;
-      syncBodyModalLock();
-      if (!startupEvolutionPromise) {
-        startupEvolutionPromise = startAndWaitStartupEvolutionBackground();
-      }
-      await startupEvolutionPromise;
-    } else {
-      syncBodyModalLock();
-      resizeCandlestickChart();
-      if (portfolioPositions.length > 0) {
-        refreshPortfolio();
-      }
+    // Instant Trader Entry — never block the user with developer evolution modals
+    syncBodyModalLock();
+    resizeCandlestickChart();
+    if (portfolioPositions.length > 0) {
+      refreshPortfolio();
     }
   } catch (err) {
     console.error('User selection failed:', err);
@@ -257,16 +272,50 @@ function normalizePortfolioPositionRecord(p) {
     realizedPartialPnl: Number(p.realizedPartialPnl || 0),
     planLocked: Boolean(p.planLocked || (initSl > 0 && t1 > 0)),
     zerodhaGttId: Number(p.zerodhaGttId || 0) > 0 ? Math.round(Number(p.zerodhaGttId)) : null,
+    bucket: String(p.bucket || ''),
+    strategyTag: String(p.strategyTag || ''),
+    structuralFloor: Math.max(0, Number(p.structuralFloor || 0)),
+    entryTimestampUtc: p.entryTimestampUtc || null,
     notes: String(p.notes || '')
   };
+}
+
+function deduplicatePortfolioPositionsByBaseSymbol(list) {
+  if (!Array.isArray(list) || list.length <= 1) return list || [];
+  const baseOf = s => String(s || '').trim().toUpperCase().replace(/\.(NS|BO)$/i, '');
+  const byBase = new Map();
+  list.forEach(p => {
+    const key = baseOf(p.symbol);
+    if (!key) return;
+    const prev = byBase.get(key);
+    if (!prev) {
+      byBase.set(key, p);
+      return;
+    }
+    // Prefer locked plan; otherwise prefer .NS; preserve highestPriceSeen & non-generic sector across merged pair!
+    const pickCur = (!prev.planLocked && p.planLocked)
+      || (prev.planLocked === p.planLocked && /\.NS$/i.test(p.symbol) && !/\.NS$/i.test(prev.symbol));
+    const winner = pickCur ? { ...p } : { ...prev };
+    const loser = pickCur ? prev : p;
+    winner.highestPriceSeen = Math.max(Number(winner.highestPriceSeen || 0), Number(loser.highestPriceSeen || 0));
+    if ((!winner.sector || winner.sector === 'Indian Equity' || winner.sector === 'Other') && loser.sector && loser.sector !== 'Indian Equity' && loser.sector !== 'Other') {
+      winner.sector = loser.sector;
+    }
+    if (!winner.zerodhaGttId && loser.zerodhaGttId) winner.zerodhaGttId = loser.zerodhaGttId;
+    byBase.set(key, winner);
+  });
+  return Array.from(byBase.values());
 }
 
 function applyUserProfileToDashboard(profile) {
   activeUserProfile = profile;
   portfolioQuotes.clear();
   portfolioErrors.clear();
+  portfolioAdviceMap.clear();
+  portfolioAdviceReport = null;
+  portfolioAdviceFilter = 'ALL';
 
-  portfolioPositions = Array.isArray(profile.portfolioPositions)
+  const rawList = Array.isArray(profile.portfolioPositions)
     ? profile.portfolioPositions
         .filter(p =>
           p && typeof p.id === 'string' && typeof p.symbol === 'string' &&
@@ -275,6 +324,11 @@ function applyUserProfileToDashboard(profile) {
         )
         .map(normalizePortfolioPositionRecord)
     : [];
+  const deduped = deduplicatePortfolioPositionsByBaseSymbol(rawList);
+  portfolioPositions = deduped;
+  if (deduped.length < rawList.length) {
+    setTimeout(() => persistActiveUserProfileToServer(), 300);
+  }
 
   if (typeof applyWorkbenchProfileData === 'function') {
     applyWorkbenchProfileData(profile);
@@ -341,6 +395,10 @@ function persistActiveUserProfileToServer() {
         realizedPartialPnl: n.realizedPartialPnl,
         planLocked: n.planLocked,
         zerodhaGttId: n.zerodhaGttId,
+        bucket: n.bucket,
+        strategyTag: n.strategyTag,
+        structuralFloor: n.structuralFloor,
+        entryTimestampUtc: n.entryTimestampUtc,
         notes: n.notes
       };
     }),
@@ -569,7 +627,7 @@ async function startAndWaitStartupEvolutionBackground() {
 }
 
 function switchDashboardTab(tab) {
-  const tabs = ['analysis', 'picks', 'evolution', 'backtest', 'paper', 'portfolio', 'sectors'];
+  const tabs = ['analysis', 'algotrade', 'wyckoff', 'movers', 'picks', 'breakouts', 'support', 'autotrade', 'evolution', 'backtest', 'paper', 'portfolio', 'sectors'];
   tabs.forEach(name => {
     const panel = document.getElementById(`${name}-panel`);
     const btn = document.getElementById(`tab-${name}`);
@@ -585,11 +643,20 @@ function switchDashboardTab(tab) {
   if (quickBar) quickBar.hidden = tab !== 'analysis';
 
   if (tab === 'analysis') setTimeout(resizeCandlestickChart, 40);
-  if (tab === 'portfolio') refreshPortfolio();
+  if (tab === 'algotrade' && typeof loadAlgoTradeDashboard === 'function') loadAlgoTradeDashboard(true);
+  if (tab === 'wyckoff' && typeof loadWyckoffScreener === 'function') loadWyckoffScreener(false);
+  if (tab === 'movers' && typeof loadDailyMoversDashboard === 'function') loadDailyMoversDashboard(false);
+  if (tab === 'portfolio') {
+    runPortfolioHoldSellAudit(false);
+    refreshPortfolio();
+  }
   if (tab === 'picks' && typeof loadUnifiedTopPicks === 'function') loadUnifiedTopPicks();
   if (tab === 'sectors' && typeof loadSectorStrength === 'function') loadSectorStrength();
   if (tab === 'paper' && typeof renderPaperAndJournal === 'function') renderPaperAndJournal();
   if (tab === 'evolution' && typeof refreshEvolutionLab === 'function') refreshEvolutionLab();
+  if ((tab === 'breakouts' || tab === 'support') && typeof ensureBreakoutSupportLoaded === 'function') ensureBreakoutSupportLoaded(true);
+  if (tab === 'autotrade' && typeof loadAutoTradeReport === 'function') loadAutoTradeReport();
+  if (typeof window.syncLiveMarketStream === 'function') window.syncLiveMarketStream();
 }
 
 function loadPortfolioPositions() {
@@ -725,33 +792,34 @@ function computeSuggestedTrailingStop(position, analysis) {
   if (!(currentPrice > 0)) return null;
 
   const buyPrice = Number(position.buyPrice || 0);
-  const activeStop = Math.max(Number(position.initialStopLoss || 0), Number(position.trailingStopLoss || 0));
+  const initSl = Number(position.initialStopLoss || 0);
+  const activeStop = Math.max(initSl, Number(position.trailingStopLoss || 0));
   const highest = Math.max(buyPrice, Number(position.highestPriceSeen || 0), currentPrice, Number(analysis.dayHigh || 0));
   const maxSafeStop = roundPrice2(currentPrice * 0.992);
   if (!(maxSafeStop > activeStop + 0.05)) return null;
 
-  const candidates = [];
+  // Module 9 Fix: NEVER fire "Trail ready" on Day 0 or red P&L! Require P&L >= +0.5R (or >= +4% if 1R undefined)
+  const oneR = initSl > 0 && buyPrice > initSl ? (buyPrice - initSl) : (buyPrice * 0.06);
+  const rMult = oneR > 0 ? (currentPrice - buyPrice) / oneR : 0;
+  if (rMult < 0.5) return null;
 
-  // 1. Break-Even Lock once T1 is reached or booked
-  if ((position.target1Booked || (position.target1 > 0 && highest >= position.target1)) && buyPrice > activeStop + 0.05 && buyPrice <= maxSafeStop) {
-    candidates.push({ price: roundPrice2(buyPrice), reason: 'Break-Even Lock (T1 Reached)' });
+  const candidates = [];
+  const bePlusTax = roundPrice2(buyPrice + 0.15 * oneR);
+
+  // 1. Asymmetric Exit Ladder +1.0R: Lock Stop-Loss to Breakeven (+0.15R to cover Indian STT/slippage)
+  if ((rMult >= 1.0 || position.target1Booked || (position.target1 > 0 && highest >= position.target1))
+      && bePlusTax > activeStop + 0.05 && bePlusTax <= maxSafeStop) {
+    candidates.push({ price: bePlusTax, reason: '+1R Breakeven Lock (+0.15R STT Buffer)' });
   }
 
-  // 2. Chandelier / ATR Ratchet Trail once in profit
+  // 2. Asymmetric Exit Ladder +2.0R: 22D Chandelier Exit (2.5x ATR)
   const atr = Number(analysis.indicators?.atr14 || 0);
-  if (atr > 0 && currentPrice > buyPrice * 1.01) {
-    const mult = position.style === 'positional' ? 2.2 : 1.6;
+  if (atr > 0 && rMult >= 1.5) {
+    const mult = rMult >= 2.0 ? 2.5 : (position.style === 'positional' ? 2.2 : 1.8);
     const chandelier = roundPrice2(highest - atr * mult);
     if (chandelier > activeStop + 0.05 && chandelier <= maxSafeStop) {
-      candidates.push({ price: chandelier, reason: `Chandelier ATR Trail (${mult}x ATR from ₹${highest.toFixed(1)})` });
+      candidates.push({ price: chandelier, reason: `Chandelier Trail (${mult}×ATR from ₹${highest.toFixed(1)})` });
     }
-  }
-
-  // 3. Live Model Structural Stop (ONLY if strictly higher than current active SL!)
-  const liveSig = position.style === 'positional' ? analysis.positionalSignal : analysis.swingSignal;
-  const liveModelSl = roundPrice2(Number(liveSig?.stopLoss || 0));
-  if (liveModelSl > activeStop + 0.05 && liveModelSl <= maxSafeStop) {
-    candidates.push({ price: liveModelSl, reason: 'Live Structural Support Trail' });
   }
 
   if (candidates.length === 0) return null;
@@ -1095,6 +1163,258 @@ async function refreshPortfolio() {
     if (typeof updatePositionSizingForCurrentSignal === 'function') {
       updatePositionSizingForCurrentSignal();
     }
+    // Re-run Hold vs Sell audit with fresh live prices so directives stay 100% synced!
+    runPortfolioHoldSellAudit(true);
+  }
+}
+
+async function runPortfolioHoldSellAudit(force = false) {
+  if (portfolioAdviceInProgress) return;
+  if (portfolioPositions.length === 0) {
+    portfolioAdviceMap.clear();
+    portfolioAdviceReport = null;
+    renderPortfolioAdvisorTriage();
+    return;
+  }
+  if (!force && portfolioAdviceMap.size > 0) {
+    renderPortfolioAdvisorTriage();
+    return;
+  }
+
+  portfolioAdviceInProgress = true;
+  const btn = document.getElementById('portfolio-audit-btn');
+  const sub = document.getElementById('portfolio-advisor-sub');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Auditing...'; }
+  if (sub) sub.textContent = `Auditing ${portfolioPositions.length} holdings (1Y Stage 1–4, 200-DMA, Peak Giveback %, Breakeven Math, NSE Delivery & Smart Money)...`;
+
+  try {
+    const payload = {
+      positions: portfolioPositions.map(p => {
+        const q = portfolioQuotes.get(p.id);
+        return {
+          id: p.id,
+          symbol: p.symbol,
+          name: p.name || '',
+          sector: p.sector || '',
+          buyPrice: Number(p.buyPrice || 0),
+          quantity: Number(p.quantity || 0),
+          style: p.style || 'swing',
+          openedAt: p.openedAt || null,
+          maxHoldDays: Number(p.maxHoldDays || 15),
+          initialStopLoss: Number(p.initialStopLoss || 0),
+          trailingStopLoss: Number(p.trailingStopLoss || 0),
+          target1: Number(p.target1 || 0),
+          target2: Number(p.target2 || 0),
+          highestPriceSeen: Number(p.highestPriceSeen || 0),
+          target1Booked: !!p.target1Booked,
+          planLocked: !!p.planLocked,
+          bucket: p.bucket || '',
+          strategyTag: p.strategyTag || '',
+          structuralFloor: Number(p.structuralFloor || 0),
+          entryTimestampUtc: p.entryTimestampUtc || null,
+          notes: p.notes || '',
+          livePriceOverride: q && Number(q.currentPrice) > 0 ? Number(q.currentPrice) : null,
+          dayHighOverride: q && Number(q.dayHigh) > 0 ? Number(q.dayHigh) : null
+        };
+      })
+    };
+
+    const res = await fetch('/api/portfolio/advise', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(`Audit failed (${res.status})`);
+    const rep = await res.json();
+    portfolioAdviceReport = rep;
+    portfolioAdviceMap.clear();
+    let highUpdated = false;
+    (rep.items || []).forEach(item => {
+      portfolioAdviceMap.set(item.positionId, item);
+      const pos = portfolioPositions.find(p => p.id === item.positionId);
+      if (pos && item.dataAvailable) {
+        if (Number(item.peakPrice) > Number(pos.highestPriceSeen || 0) + 0.01) {
+          pos.highestPriceSeen = roundPrice2(Number(item.peakPrice));
+          highUpdated = true;
+        }
+        // Replace generic "Indian Equity" / "Other" with canonical NSE sector (fixes .BO holdings!)
+        if (item.resolvedSector && (!pos.sector || pos.sector === 'Indian Equity' || pos.sector === 'Other')) {
+          pos.sector = item.resolvedSector;
+          highUpdated = true;
+        }
+      }
+    });
+    if (highUpdated) savePortfolioPositions();
+    if (sub) {
+      const tStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+      sub.textContent = `Audited ${rep.totalEvaluated} holdings at ${tStr} — click any category card below to filter.`;
+    }
+    renderPortfolioAdvisorTriage();
+    renderPortfolio();
+  } catch (err) {
+    console.error('Hold/Sell audit error:', err);
+    if (sub) sub.textContent = `Could not complete Hold/Sell audit: ${err.message}`;
+  } finally {
+    portfolioAdviceInProgress = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🧠 Audit Hold vs Sell'; }
+  }
+}
+
+function setPortfolioAdviceFilter(cat) {
+  portfolioAdviceFilter = (portfolioAdviceFilter === cat && cat !== 'ALL') ? 'ALL' : cat;
+  renderPortfolioAdvisorTriage();
+  renderPortfolio();
+}
+
+function setPortfolioBucketFilter(bucket) {
+  portfolioBucketFilter = bucket || 'ALL';
+  renderPortfolio();
+}
+
+function togglePortfolioHideDust(checkbox) {
+  portfolioHideDust = !!checkbox?.checked;
+  renderPortfolioAdvisorTriage();
+  renderPortfolio();
+}
+
+function lockAllAdvisorStops() {
+  if (portfolioAdviceMap.size === 0) {
+    runPortfolioHoldSellAudit(true);
+    return;
+  }
+  let updated = 0;
+  portfolioPositions.forEach(pos => {
+    const adv = portfolioAdviceMap.get(pos.id);
+    if (!adv || !adv.dataAvailable || !(Number(adv.recommendedStopLoss) > 0)) return;
+    const recSl = roundPrice2(Number(adv.recommendedStopLoss));
+    const curActive = pos.planLocked ? Math.max(Number(pos.initialStopLoss || 0), Number(pos.trailingStopLoss || 0)) : 0;
+    if (!pos.planLocked || recSl > curActive + 0.5) {
+      if (!pos.planLocked || !(Number(pos.initialStopLoss) > 0)) {
+        pos.initialStopLoss = recSl;
+        pos.trailingStopLoss = recSl;
+        pos.openedAt = pos.openedAt || getTodayIsoDate();
+        const curPx = Number(adv.currentPrice || pos.buyPrice);
+        if (!(Number(pos.target1) > 0)) pos.target1 = roundPrice2(Math.max(pos.buyPrice, curPx) * 1.12);
+        if (!(Number(pos.target2) > 0)) pos.target2 = roundPrice2(Math.max(pos.buyPrice, curPx) * 1.25);
+        pos.planLocked = true;
+      } else {
+        pos.trailingStopLoss = recSl;
+      }
+      updated++;
+    }
+  });
+  if (updated > 0) {
+    savePortfolioPositions();
+    renderPortfolio();
+  }
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = updated > 0
+      ? `🛡️ Bulk-locked/trailed Advisor Stop-Loss on ${updated} position${updated === 1 ? '' : 's'} and saved to your profile.`
+      : 'All audited positions already have equal or tighter Stop-Losses locked.';
+  }
+}
+
+function togglePositionBucket(id) {
+  const pos = portfolioPositions.find(p => p.id === id);
+  if (!pos) return;
+  const adv = portfolioAdviceMap.get(id);
+  const currentBucket = pos.bucket || adv?.resolvedBucket || (pos.planLocked ? 'trading' : 'core');
+  pos.bucket = currentBucket === 'core' ? 'trading' : 'core';
+  savePortfolioPositions();
+  runPortfolioHoldSellAudit(true);
+}
+
+function togglePortfolioUrgencySort(checkbox) {
+  portfolioSortByUrgency = !!checkbox?.checked;
+  renderPortfolio();
+}
+
+function applyAdvisorRecommendedStop(id) {
+  const pos = portfolioPositions.find(p => p.id === id);
+  const adv = portfolioAdviceMap.get(id);
+  if (!pos || !adv || !(Number(adv.recommendedStopLoss) > 0)) return;
+
+  const recSl = roundPrice2(Number(adv.recommendedStopLoss));
+  const curPx = Number(adv.currentPrice || pos.buyPrice);
+  const currentActive = pos.planLocked ? Math.max(Number(pos.initialStopLoss || 0), Number(pos.trailingStopLoss || 0)) : 0;
+
+  if (!pos.planLocked || !(Number(pos.initialStopLoss) > 0)) {
+    pos.initialStopLoss = recSl;
+    pos.trailingStopLoss = recSl;
+    pos.openedAt = pos.openedAt || getTodayIsoDate();
+    if (!(Number(pos.target1) > 0)) pos.target1 = roundPrice2(Math.max(pos.buyPrice, curPx) * 1.12);
+    if (!(Number(pos.target2) > 0)) pos.target2 = roundPrice2(Math.max(pos.buyPrice, curPx) * 1.25);
+    pos.planLocked = true;
+  } else if (recSl > currentActive) {
+    pos.trailingStopLoss = recSl;
+  } else {
+    // Allow tightening when user explicitly applies advisor stop
+    pos.trailingStopLoss = recSl;
+    if (pos.initialStopLoss > recSl) pos.initialStopLoss = recSl;
+  }
+
+  savePortfolioPositions();
+  renderPortfolio();
+  const notice = document.getElementById('portfolio-notice');
+  if (notice) {
+    notice.textContent = `🛡️ Locked Advisor Stop-Loss for ${pos.symbol} at ₹${recSl.toFixed(2)} (${adv.recommendedStopReason || 'Advisor Floor'}).`;
+  }
+  if (pos.zerodhaGttId && typeof placeOrUpdateZerodhaGttForPosition === 'function') {
+    placeOrUpdateZerodhaGttForPosition(pos.id);
+  }
+}
+
+function renderPortfolioAdvisorTriage() {
+  const box = document.getElementById('portfolio-advisor-triage');
+  const rotEl = document.getElementById('portfolio-advisor-rotation');
+  if (!box) return;
+  const rep = portfolioAdviceReport;
+  if (!rep || !rep.totalEvaluated) {
+    box.innerHTML = '<div style="font-size:0.78rem; color:#94a3b8;">Click <b>🧠 Audit Hold vs Sell</b> to get clear Sell / Trim / Hold directions for every holding.</div>';
+    if (rotEl) rotEl.hidden = true;
+    return;
+  }
+
+  const fmtLakhs = v => {
+    const n = Number(v || 0);
+    return `${n < 0 ? '-' : ''}₹${Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+  };
+  const items = (rep.items || []).filter(x => !(portfolioHideDust && x.isMicroDust));
+  const sumBucket = cat => {
+    const sub = items.filter(x => x.verdictCategory === cat);
+    return { cnt: sub.length, val: sub.reduce((s, x) => s + Number(x.positionValueInr || 0), 0) };
+  };
+  const sSell = sumBucket('SELL'), sTrim = sumBucket('TRIM'), sWatch = sumBucket('WATCH'), sHold = sumBucket('HOLD');
+  const cards = [
+    { key: 'SELL', title: '🔴 SELL NOW', sub: 'Cut Loss / Lock Profit', cnt: sSell.cnt, val: sSell.val, border: 'rgba(239,68,68,0.65)', bg: 'rgba(239,68,68,0.12)', txt: '#f87171' },
+    { key: 'TRIM', title: '🟠 BOOK 50% / ROTATE', sub: 'Trim Gain / Exit Dead Money', cnt: sTrim.cnt, val: sTrim.val, border: 'rgba(245,158,11,0.65)', bg: 'rgba(245,158,11,0.12)', txt: '#fbbf24' },
+    { key: 'WATCH', title: '🟡 HOLD · TIGHT STOP', sub: 'Respect Line in the Sand', cnt: sWatch.cnt, val: sWatch.val, border: 'rgba(56,189,248,0.55)', bg: 'rgba(56,189,248,0.10)', txt: '#38bdf8' },
+    { key: 'HOLD', title: '🟢 STRONG HOLD', sub: 'Ride Stage-2 Winners', cnt: sHold.cnt, val: sHold.val, border: 'rgba(16,185,129,0.6)', bg: 'rgba(16,185,129,0.12)', txt: '#34d399' }
+  ];
+
+  box.innerHTML = cards.map(c => {
+    const active = portfolioAdviceFilter === c.key;
+    return `
+      <div onclick="setPortfolioAdviceFilter('${c.key}')" style="cursor:pointer; padding:0.6rem 0.75rem; border-radius:8px; background:${active ? c.bg : 'rgba(15,23,42,0.72)'}; border:${active ? '2px' : '1px'} solid ${c.border}; transition:all 0.15s;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:0.75rem; font-weight:800; color:${c.txt};">${c.title}</span>
+          <span style="font-size:1.05rem; font-weight:800; font-family:monospace; color:#f8fafc;">${c.cnt}</span>
+        </div>
+        <div style="font-size:0.72rem; color:#cbd5e1; margin-top:2px; font-family:monospace;">Value: <b>${fmtLakhs(c.val)}</b></div>
+        <div style="font-size:0.68rem; color:#94a3b8; margin-top:1px;">${c.sub}${active ? ' · (Filtered)' : ''}</div>
+      </div>
+    `;
+  }).join('');
+
+  if (rotEl) {
+    const ideas = rep.topRotationCandidates || [];
+    if (ideas.length > 0 && (rep.sellNowCount > 0 || rep.trimOrRotateCount > 0)) {
+      rotEl.hidden = false;
+      rotEl.innerHTML = `🔄 <b>Capital Rotation Ideas (Today's Validated Evo + Early SM Leaders):</b> ${ideas.map(x => `<span style="display:inline-block; margin:2px 4px; padding:1px 6px; border-radius:4px; background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.45); color:#6ee7b7; font-size:0.72rem;">${escapeHtmlAttr(x)}</span>`).join('')}`;
+    } else {
+      rotEl.hidden = true;
+    }
   }
 }
 
@@ -1102,6 +1422,7 @@ function removePortfolioPosition(id) {
   portfolioPositions = portfolioPositions.filter(position => position.id !== id);
   portfolioQuotes.delete(id);
   portfolioErrors.delete(id);
+  portfolioAdviceMap.delete(id);
   savePortfolioPositions();
   renderPortfolio();
   if (typeof updatePositionSizingForCurrentSignal === 'function') {
@@ -1110,7 +1431,9 @@ function removePortfolioPosition(id) {
 }
 
 function formatPortfolioCurrency(value) {
-  return `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const n = Number(value || 0);
+  const absStr = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return n < 0 ? `-₹${absStr}` : `₹${absStr}`;
 }
 
 function lockPortfolioPlanFromModel(id) {
@@ -1376,68 +1699,151 @@ function renderPortfolio() {
     tbody.appendChild(row);
   }
 
+  const displayPositions = [...portfolioPositions].filter(position => {
+    const adv = portfolioAdviceMap.get(position.id);
+    if (portfolioHideDust && adv?.isMicroDust) return false;
+    if (portfolioBucketFilter !== 'ALL') {
+      const b = position.bucket || adv?.resolvedBucket || (position.planLocked ? 'trading' : 'core');
+      if (b !== portfolioBucketFilter) return false;
+    }
+    if (portfolioAdviceFilter === 'ALL') return true;
+    if (!adv) return false;
+    return adv.verdictCategory === portfolioAdviceFilter;
+  });
+
+  if (portfolioSortByUrgency && portfolioAdviceMap.size > 0) {
+    displayPositions.sort((a, b) => {
+      const aa = portfolioAdviceMap.get(a.id);
+      const ab = portfolioAdviceMap.get(b.id);
+      const ua = aa ? Number(aa.urgencyRank ?? 9) : 9;
+      const ub = ab ? Number(ab.urgencyRank ?? 9) : 9;
+      if (ua !== ub) return ua - ub;
+      return (Number(ab?.positionValueInr ?? 0)) - (Number(aa?.positionValueInr ?? 0));
+    });
+  }
+
+  // First accumulate portfolio-wide summary totals across ALL holdings (separating Active Trading vs Core Demat!)
+  let pricedAllCount = 0;
+  let tradingCount = 0;
+  let coreCount = 0;
+  let tradingExpValue = 0;
   portfolioPositions.forEach(position => {
     const analysis = portfolioQuotes.get(position.id);
-    const price = analysis ? Number(analysis.currentPrice || 0) : null;
+    const adv = portfolioAdviceMap.get(position.id);
+    const price = analysis && Number(analysis.currentPrice) > 0
+      ? Number(analysis.currentPrice)
+      : (adv && adv.dataAvailable && Number(adv.currentPrice) > 0 ? Number(adv.currentPrice) : null);
+    const qty = Number(position.quantity);
+    const buyPrice = Number(position.buyPrice);
+    const posValue = (price ?? buyPrice) * qty;
+    const rawSec = analysis?.sector || position.sector || 'Other';
+    const sector = (adv?.resolvedSector && (!rawSec || rawSec === 'Indian Equity' || rawSec === 'Other')) ? adv.resolvedSector : rawSec;
+    const b = position.bucket || adv?.resolvedBucket || (position.planLocked ? 'trading' : 'core');
+    if (b === 'core') coreCount++;
+    else {
+      tradingCount++;
+      tradingExpValue += posValue;
+      sectorTotals.set(sector, (sectorTotals.get(sector) || 0) + posValue);
+    }
+
+    const isLocked = Boolean(position.planLocked && position.initialStopLoss > 0);
+    const activeSl = isLocked
+      ? Math.max(Number(position.initialStopLoss || 0), Number(position.trailingStopLoss || 0))
+      : Number(adv?.recommendedStopLoss ?? 0);
+    if (activeSl > 0 && b !== 'core') {
+      const refPrice = price ?? buyPrice;
+      openStopRisk += Math.max(0, (refPrice - activeSl) * qty);
+    }
+    if (price !== null) {
+      pricedAllCount++;
+      currentValue += posValue;
+      unrealizedPnl += (price - buyPrice) * qty;
+    }
+  });
+
+  if (portfolioPositions.length > 0 && displayPositions.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.className = 'portfolio-empty';
+    cell.textContent = `No holdings currently fall into the "${portfolioAdviceFilter}" bucket. Click Show All above to view all ${portfolioPositions.length} holdings.`;
+    row.appendChild(cell);
+    tbody.appendChild(row);
+  }
+
+  displayPositions.forEach(position => {
+    const analysis = portfolioQuotes.get(position.id);
+    const adv = portfolioAdviceMap.get(position.id);
+    const price = analysis && Number(analysis.currentPrice) > 0
+      ? Number(analysis.currentPrice)
+      : (adv && adv.dataAvailable && Number(adv.currentPrice) > 0 ? Number(adv.currentPrice) : null);
     const posStyle = position.style === 'positional' ? 'positional' : 'swing';
     const liveSignal = analysis
       ? (posStyle === 'positional' ? analysis.positionalSignal : analysis.swingSignal)
       : null;
     const liveAction = liveSignal ? (liveSignal.action || 'Unavailable') : 'Unavailable';
     const dq = analysis?.dataQuality || {};
-    const freshness = dq.freshnessStatus || (analysis?.isLiveSource ? 'Live' : 'EndOfDay');
+    const freshness = analysis ? (dq.freshnessStatus || (analysis?.isLiveSource ? 'Live' : 'EndOfDay')) : (adv?.dataAvailable ? 'Audit 1Y' : 'Pending');
 
     const qty = Number(position.quantity);
     const buyPrice = Number(position.buyPrice);
-    const posValue = (price ?? buyPrice) * qty;
     const sector = analysis?.sector || position.sector || 'Other';
-    sectorTotals.set(sector, (sectorTotals.get(sector) || 0) + posValue);
 
     const isLocked = Boolean(position.planLocked && position.initialStopLoss > 0);
-    const initSl = isLocked ? Number(position.initialStopLoss) : Number(liveSignal?.stopLoss ?? 0);
+    const initSl = isLocked ? Number(position.initialStopLoss) : Number(adv?.recommendedStopLoss || liveSignal?.stopLoss || 0);
     const activeSl = isLocked
       ? Math.max(Number(position.initialStopLoss || 0), Number(position.trailingStopLoss || 0))
-      : Number(liveSignal?.stopLoss ?? 0);
+      : Number(adv?.recommendedStopLoss || liveSignal?.stopLoss || 0);
     const target1 = isLocked ? Number(position.target1 || 0) : Number(liveSignal?.target1 ?? 0);
     const target2 = isLocked ? Number(position.target2 || 0) : Number(liveSignal?.target2 ?? 0);
-    const highest = Math.max(buyPrice, Number(position.highestPriceSeen || 0), price ?? 0);
+    const highest = Math.max(buyPrice, Number(position.highestPriceSeen || 0), Number(adv?.peakPrice || 0), price ?? 0);
     const daysHeld = getDaysHeld(position.openedAt);
     const maxDays = Number(position.maxHoldDays || (posStyle === 'positional' ? 45 : 15));
 
-    // Open stop-loss risk uses YOUR locked active stop (risk-free = ₹0 once trailed to/above entry!)
-    if (activeSl > 0) {
-      const refPrice = price ?? buyPrice;
-      openStopRisk += Math.max(0, (refPrice - activeSl) * qty);
-    }
-
     const pnl = price === null ? null : (price - buyPrice) * qty;
     const pnlPercent = price === null ? null : ((price - buyPrice) / buyPrice) * 100;
-    const oneR = isLocked && initSl > 0 && buyPrice > initSl ? (buyPrice - initSl) : 0;
+    // P0 Fix: Guard tiny 1R denominator (min 1.5% stop width) so tight stops like ABBOTINDIA (0.63%) don't distort to +7.15R!
+    const rawOneR = isLocked && initSl > 0 && buyPrice > initSl ? (buyPrice - initSl) : 0;
+    const oneR = rawOneR > 0 ? Math.max(rawOneR, buyPrice * 0.015) : 0;
     const rMultiple = (price !== null && oneR > 0) ? (price - buyPrice) / oneR : null;
-    if (price !== null) {
-      currentValue += posValue;
-      unrealizedPnl += pnl;
-    }
 
     const suggestedTrail = isLocked ? computeSuggestedTrailingStop(position, analysis) : null;
     const row = document.createElement('tr');
+    if (adv?.verdictCategory === 'SELL') row.style.background = 'rgba(239,68,68,0.06)';
+    else if (adv?.verdictCategory === 'TRIM') row.style.background = 'rgba(245,158,11,0.05)';
+    else if (adv?.verdictCategory === 'HOLD') row.style.background = 'rgba(16,185,129,0.04)';
 
     // Col 1: Stock & Plan
     const tdStock = document.createElement('td');
-    const styleBadge = posStyle === 'positional' ? '🎯 POS' : '⚡ SWING';
+    const resolvedBucket = position.bucket || adv?.resolvedBucket || (isLocked ? 'trading' : 'core');
+    const isCore = resolvedBucket === 'core';
+    const styleBadge = isCore ? '' : (posStyle === 'positional' ? '<span class="badge-mini">🎯 POS</span> ' : '<span class="badge-mini">⚡ SWING</span> ');
     const lockTag = isLocked
       ? `<span class="badge-mini" style="border-color:#10b981; color:#34d399;">🔒 LOCKED</span>`
       : `<span class="badge-mini" style="border-color:#f59e0b; color:#fbbf24;">🔓 UNLOCKED</span>`;
-    const holdTxt = daysHeld !== null
-      ? `Held ${daysHeld}d / ${maxDays}d${position.openedAt ? ` · Since ${position.openedAt}` : ''}`
-      : `Max hold ${maxDays}d · Click Lock Plan to set date`;
+    const holdTxt = isCore
+      ? `Long-Term Demat${position.openedAt ? ` · Synced ${position.openedAt}` : ''}`
+      : (daysHeld !== null
+          ? `Held ${daysHeld}d / ${maxDays}d${position.openedAt ? ` · Since ${position.openedAt}` : ''}`
+          : `Max hold ${maxDays}d · Click Lock Plan to set date`);
     const gttTag = position.zerodhaGttId
       ? `<span class="badge-mini" style="border-color:#f97316; color:#fb923c;">🟠 GTT #${position.zerodhaGttId}</span>`
       : '';
+    const bucketBadge = isCore
+      ? `<span class="badge-mini" style="border-color:#a855f7; color:#c084fc;">🏛️ CORE</span>`
+      : `<span class="badge-mini" style="border-color:#38bdf8; color:#38bdf8;">⚡ TRADING</span>`;
+    const dustBadge = adv?.isMicroDust
+      ? `<span class="badge-mini" style="border-color:#64748b; color:#94a3b8;">🪙 DUST</span>`
+      : '';
+    const corpBadge = adv?.corporateActionWarning
+      ? `<div class="pos-meta-line" style="color:#fbbf24; font-weight:700;">⚠️ ${escapeHtmlAttr(adv.corporateActionWarning)}</div>`
+      : '';
+    const dispSector = (adv?.resolvedSector && (!sector || sector === 'Indian Equity' || sector === 'Other')) ? adv.resolvedSector : sector;
     tdStock.innerHTML = `
-      <strong>${escapeHtmlAttr(position.symbol)} <span class="badge-mini">${styleBadge}</span> ${lockTag} ${gttTag}</strong>
-      <span>${escapeHtmlAttr(position.name || position.symbol)} · ${escapeHtmlAttr(sector)}</span>
+      <strong>${escapeHtmlAttr(position.symbol)} ${bucketBadge} ${styleBadge}${lockTag} ${gttTag} ${dustBadge}</strong>
+      <span>${escapeHtmlAttr(position.name || position.symbol)} · ${escapeHtmlAttr(dispSector)}</span>
       <div class="pos-meta-line">${escapeHtmlAttr(holdTxt)}${position.notes ? ` · ${escapeHtmlAttr(position.notes)}` : ''}</div>
+      ${corpBadge}
     `;
     row.appendChild(tdStock);
 
@@ -1455,8 +1861,8 @@ function renderPortfolio() {
       tdPrice.innerHTML = `<div>${portfolioErrors.has(position.id) ? 'Unavailable' : 'Not refreshed'}</div>`;
     } else {
       tdPrice.innerHTML = `
-        <div><b>${formatPortfolioCurrency(price)}</b>${portfolioErrors.has(position.id) ? ' <span class="portfolio-status-warning">(stale)</span>' : ''}</div>
-        <div class="pos-meta-line">High: ${formatPortfolioCurrency(highest)} · ${escapeHtmlAttr(freshness)}${dq.isCached ? ' (Cached)' : ''}</div>
+        <div><b data-live-port-price="${escapeHtmlAttr(position.id)}">${formatPortfolioCurrency(price)}</b>${portfolioErrors.has(position.id) ? ' <span class="portfolio-status-warning">(stale)</span>' : ''}</div>
+        <div class="pos-meta-line" data-live-port-src="${escapeHtmlAttr(position.id)}">High: ${formatPortfolioCurrency(highest)} · ${escapeHtmlAttr(freshness)}${dq.isCached ? ' (Cached)' : ''}</div>
       `;
     }
     row.appendChild(tdPrice);
@@ -1474,7 +1880,7 @@ function renderPortfolio() {
         ? `<div class="pos-meta-line">Booked T1: <b class="${position.realizedPartialPnl >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${position.realizedPartialPnl >= 0 ? '+' : ''}${formatPortfolioCurrency(position.realizedPartialPnl)}</b></div>`
         : '';
       tdPnl.innerHTML = `
-        <div class="${pnlCls}" style="font-weight:700;">${pnl >= 0 ? '+' : ''}${formatPortfolioCurrency(pnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)</div>
+        <div class="${pnlCls}" style="font-weight:700;" data-live-port-pnl="${escapeHtmlAttr(position.id)}">${pnl >= 0 ? '+' : ''}${formatPortfolioCurrency(pnl)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)</div>
         ${rHtml}${partialHtml}
       `;
     }
@@ -1512,16 +1918,43 @@ function renderPortfolio() {
     `;
     row.appendChild(tdTargets);
 
-    // Col 7: 4-Rule Exit Lifecycle & Separate Live Thesis Check
+    // Col 7: Emotion-Proof Hold / Sell Direction & Bias Guard
     const tdStatus = document.createElement('td');
-    if (portfolioErrors.has(position.id)) {
+    if (adv && adv.dataAvailable) {
+      const badgeCls = adv.verdictCategory === 'SELL' ? 'extreme-bad'
+        : adv.verdictCategory === 'TRIM' ? 'hold'
+        : adv.verdictCategory === 'HOLD' ? 'strong-buy'
+        : 'buy';
+      const fcColor = adv.wouldBuyFreshToday === 'YES' ? '#34d399' : (adv.wouldBuyFreshToday === 'WAIT' ? '#fbbf24' : '#f87171');
+      const mathTag = Number(adv.pnlPct) < 0
+        ? `Needs <b>+${Number(adv.breakevenClimbNeededPct).toFixed(0)}%</b> to break even`
+        : (Number(adv.drawdownFromPeakPct) >= 2 ? `Off peak <b>-${Number(adv.drawdownFromPeakPct).toFixed(1)}%</b> (${Number(adv.profitGivebackPct).toFixed(0)}% gain back)` : `Near peak`);
+      const extraBits = [
+        `<span style="color:${fcColor};">Fresh-Cash: <b>${adv.freshCashScore}/100 (${escapeHtmlAttr(adv.wouldBuyFreshToday)})</b></span>`,
+        `<span>${escapeHtmlAttr(adv.marketStage)}</span>`,
+        `<span>60D RS <b>${Number(adv.rs60dVsNiftyPct) >= 0 ? '+' : ''}${Number(adv.rs60dVsNiftyPct).toFixed(1)}%</b></span>`,
+        adv.deliveryPct != null ? `<span>Deliv <b>${Number(adv.deliveryPct).toFixed(0)}%</b></span>` : null,
+        Number(adv.distributionScore) >= 55 ? `<span style="color:#f87171;">⚠️ Dist ${adv.distributionScore}</span>` : null,
+        adv.isEvoEarlySmartMoney ? `<span style="color:#34d399;">🔥 Evo+EarlySM</span>` : null
+      ].filter(Boolean).join(' · ');
+
+      tdStatus.innerHTML = `
+        <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+          <span class="tbl-badge ${badgeCls}" style="font-weight:800;">${escapeHtmlAttr(adv.verdictLabel)}</span>
+          <span class="badge-mini" style="border-color:rgba(148,163,184,0.45); color:#e2e8f0;">${escapeHtmlAttr(adv.biasGuardTag)}</span>
+        </div>
+        <div style="font-size:0.75rem; color:#f1f5f9; margin-top:3px; line-height:1.35;">${escapeHtmlAttr(adv.headlineAction)}</div>
+        <div class="pos-meta-line" style="margin-top:3px;">${mathTag} · Floor: <b style="color:#38bdf8;">${formatPortfolioCurrency(adv.recommendedStopLoss)}</b> (${escapeHtmlAttr(adv.recommendedStopReason)})</div>
+        <div class="pos-meta-line" style="margin-top:2px;">${extraBits}</div>
+      `;
+    } else if (portfolioErrors.has(position.id)) {
       tdStatus.innerHTML = `<span class="portfolio-status-error">${escapeHtmlAttr(price === null ? 'Quote unavailable' : 'Refresh failed')}: ${escapeHtmlAttr(portfolioErrors.get(position.id))}</span>`;
     } else if (price === null) {
-      tdStatus.innerHTML = `<span class="pos-meta-line">Awaiting quote refresh...</span>`;
+      tdStatus.innerHTML = `<span class="pos-meta-line">Click <b>🧠 Audit Hold vs Sell</b> or wait for refresh...</span>`;
     } else {
       let badgeCls = 'buy';
       let exitHeadline = '✓ ACTIVE IN PLAN';
-      let exitDetail = isLocked ? 'Holding within locked SL & target rails.' : 'Click 🔒 Lock Plan to freeze SL & targets.';
+      let exitDetail = isLocked ? 'Holding within locked SL & target rails.' : 'Click 🧠 Audit Hold vs Sell for direction.';
 
       if (activeSl > 0 && price <= activeSl) {
         badgeCls = 'extreme-bad';
@@ -1571,12 +2004,19 @@ function renderPortfolio() {
       return b;
     };
 
-    if (!isLocked) {
+    if (adv && adv.dataAvailable && Number(adv.recommendedStopLoss) > 0 && (!isLocked || Number(adv.recommendedStopLoss) > activeSl + 0.5)) {
+      wrap.appendChild(makeBtn(
+        `🛡️ Lock Advisor SL ₹${Number(adv.recommendedStopLoss).toFixed(1)}`,
+        'trail',
+        () => applyAdvisorRecommendedStop(position.id),
+        `Lock/trail your Stop-Loss to ₹${Number(adv.recommendedStopLoss).toFixed(2)} (${adv.recommendedStopReason})`
+      ));
+    } else if (!isLocked) {
       wrap.appendChild(makeBtn('🔒 Lock Plan', 'trail', () => lockPortfolioPlanFromModel(position.id), 'Freeze current model SL, Target 1, and Target 2 into your profile'));
     }
 
-    if (isLocked && !position.target1Booked && price !== null && target1 > 0 && price >= target1 * 0.995) {
-      wrap.appendChild(makeBtn('🎯 Book 50% (T1)', 'book', () => bookPartialTarget1(position.id), 'Book 50% profit to Trade Journal and automatically move SL to Break-Even'));
+    if (adv?.verdictCode === 'TRIM_BOOK_PROFIT' || (isLocked && !position.target1Booked && price !== null && target1 > 0 && price >= target1 * 0.995)) {
+      wrap.appendChild(makeBtn('🎯 Book 50%', 'book', () => bookPartialTarget1(position.id), 'Book 50% profit to Trade Journal and lock Stop-Loss at Break-Even'));
     }
 
     if (suggestedTrail) {
@@ -1598,6 +2038,7 @@ function renderPortfolio() {
       wrap.appendChild(makeBtn(position.zerodhaGttId ? '🟠 Sync GTT' : '🟠 Set GTT', '', () => placeOrUpdateZerodhaGttForPosition(position.id), 'Place or update 2-leg OCO GTT (SL + Target) on Zerodha Kite'));
     }
 
+    wrap.appendChild(makeBtn(resolvedBucket === 'core' ? '⚡ Move→Trading' : '🏛️ Move→Core', '', () => togglePositionBucket(position.id), 'Toggle between Active Trading (counted in 10-slot risk cap) and Core Long-Term Demat'));
     wrap.appendChild(makeBtn('✏️ Edit Plan', '', () => openEditPositionModal(position.id), 'Edit frozen Entry, SL, Trailing SL, Target 1, Target 2, and Max Hold Days'));
     wrap.appendChild(makeBtn('✓ Close → Journal', '', () => closePortfolioPositionToJournal(position.id), 'Close remaining shares at current price and log P&L + R-multiple to Trade Journal'));
     wrap.appendChild(makeBtn('Analyze', '', () => {
@@ -1613,28 +2054,29 @@ function renderPortfolio() {
   });
 
   document.getElementById('portfolio-invested').textContent = formatPortfolioCurrency(invested);
-  const pricedCount = portfolioPositions.filter(position => portfolioQuotes.has(position.id)).length;
+  const pricedCount = pricedAllCount;
   document.getElementById('portfolio-current-value').textContent = pricedCount ? formatPortfolioCurrency(currentValue) : '--';
   const pnlElement = document.getElementById('portfolio-pnl');
   pnlElement.textContent = pricedCount ? formatPortfolioCurrency(unrealizedPnl) : '--';
   pnlElement.classList.toggle('portfolio-positive', pricedCount > 0 && unrealizedPnl >= 0);
   pnlElement.classList.toggle('portfolio-negative', pricedCount > 0 && unrealizedPnl < 0);
 
-  // Portfolio Risk Exposure & Sector Exposure summary
-  const totalExpValue = pricedCount > 0 ? currentValue : invested;
-  const expPct = riskCfg.capital > 0 ? (totalExpValue / riskCfg.capital) * 100 : 0;
+  // Portfolio Risk Exposure & Sector Exposure summary (strictly separates Active Trading vs Core Demat!)
+  const expPct = riskCfg.capital > 0 ? (tradingExpValue / riskCfg.capital) * 100 : 0;
   const openRiskPct = riskCfg.capital > 0 ? (openStopRisk / riskCfg.capital) * 100 : 0;
   const expEl = document.getElementById('portfolio-exposure-pct');
   const riskEl = document.getElementById('portfolio-open-risk');
   if (expEl) {
-    expEl.textContent = `${expPct.toFixed(1)}% (${portfolioPositions.length}/${riskCfg.maxConcurrentPositions})`;
-    expEl.className = expPct > riskCfg.maxPortfolioExposurePercent || portfolioPositions.length > riskCfg.maxConcurrentPositions ? 'portfolio-negative' : '';
+    const coreSuffix = coreCount > 0 ? ` · ${coreCount} Core` : '';
+    expEl.textContent = `${expPct.toFixed(1)}% (${tradingCount}/${riskCfg.maxConcurrentPositions} Trading${coreSuffix})`;
+    expEl.className = expPct > riskCfg.maxPortfolioExposurePercent || tradingCount > riskCfg.maxConcurrentPositions ? 'portfolio-negative' : '';
   }
   if (riskEl) {
     riskEl.textContent = `${formatPortfolioCurrency(openStopRisk)} (${openRiskPct.toFixed(2)}%)`;
   }
 
   const sectorBar = document.getElementById('portfolio-sector-exposure');
+  window.overCapPortfolioSectors = new Map();
   if (sectorBar) {
     if (sectorTotals.size === 0) {
       sectorBar.innerHTML = '';
@@ -1642,6 +2084,7 @@ function renderPortfolio() {
       sectorBar.innerHTML = Array.from(sectorTotals.entries()).map(([sector, val]) => {
         const pct = riskCfg.capital > 0 ? (val / riskCfg.capital) * 100 : 0;
         const over = pct > riskCfg.maxSectorExposurePercent;
+        if (over) window.overCapPortfolioSectors.set(String(sector).toLowerCase(), { sector, pct: pct.toFixed(1), cap: riskCfg.maxSectorExposurePercent });
         return `<span class="sector-exp-pill ${over ? 'over-limit' : ''}">${sector}: ${pct.toFixed(1)}%${over ? ` (Exceeds ${riskCfg.maxSectorExposurePercent}% cap)` : ''}</span>`;
       }).join('');
     }
@@ -1840,8 +2283,23 @@ async function loadMarketRegime() {
       const vixTxt = info.indiaVix != null ? `India VIX: ${Number(info.indiaVix).toFixed(2)}` : 'India VIX: --';
       const breadthTxt = info.nifty500BreadthPct != null ? `Nifty 500 Breadth: ${Number(info.nifty500BreadthPct).toFixed(0)}%` : 'Breadth: Scanning...';
       const adTxt = info.advanceDeclineRatio != null ? `A/D: ${Number(info.advanceDeclineRatio).toFixed(2)} (${info.advanceCount}↑/${info.declineCount}↓)` : 'A/D: --';
-      const scoreTxt = `Regime Score: ${info.regimeScore ?? '--'}/100`;
-      metricsEl.textContent = `${vixTxt} · ${breadthTxt} · ${adTxt} · ${scoreTxt}`;
+      const wRegNum = Number(info.regimeExposureMultiplier ?? 1.0);
+      window.currentRegimeWReg = wRegNum;
+      window.currentRegimeBreadthPct = info.nifty500BreadthPct != null ? Number(info.nifty500BreadthPct) : null;
+      const wRegTxt = `Sizing w_reg: ${wRegNum.toFixed(2)} (${Math.round(wRegNum * 100)}%${wRegNum <= 0.5 ? ' Throttled' : ''})`;
+      const horTxt = `Rec: ${info.recommendedHorizonMode || 'Positional (3–8W)'}`;
+      metricsEl.textContent = `${vixTxt} · ${breadthTxt} · ${adTxt} · ${wRegTxt} · ${horTxt}`;
+      if (typeof renderBothScreenerTabs === 'function' && typeof bsLatestReport !== 'undefined' && bsLatestReport) {
+        renderBothScreenerTabs(bsLatestReport);
+      }
+    }
+
+    const feedBadge = document.getElementById('global-feed-badge');
+    if (feedBadge && info.feedSourceLabel) {
+      feedBadge.textContent = `Feed: ${info.feedSourceLabel}`;
+      const isLive = String(info.feedSourceLabel).toLowerCase().includes('live');
+      feedBadge.style.borderColor = isLive ? 'rgba(16,185,129,0.55)' : 'rgba(245,158,11,0.55)';
+      feedBadge.style.color = isLive ? '#34d399' : '#fbbf24';
     }
 
     if (descEl) descEl.textContent = info.summary || '';
@@ -1921,6 +2379,7 @@ async function searchStock() {
 }
 
 function changeRange(range) {
+  if (typeof window.exit1mIntradayMode === 'function') window.exit1mIntradayMode();
   currentRange = range;
   document.querySelectorAll('.tf-btn').forEach(btn => {
     btn.classList.toggle('active', btn.textContent.toLowerCase() === range.replace('mo', 'm').toLowerCase());
@@ -2626,9 +3085,9 @@ function renderSmartMoneyPanel(sm) {
   if (earlyPill) earlyPill.hidden = !sm.isEarlyEntryOpportunity;
 
   if (phaseBadge) {
-    phaseBadge.textContent = phase.toUpperCase();
+    phaseBadge.textContent = (sm.headlineLabel || phase).toUpperCase();
     phaseBadge.className = `tbl-badge ${
-      phase === 'Distribution' ? 'sell'
+      phase === 'Distribution' || phase === 'Speculative / Intraday Churn' ? 'sell'
       : (phase === 'Initial Buying' || phase === 'Breakout After Accumulation') ? 'strong-buy'
       : phase === 'Active Accumulation' ? 'buy'
       : 'hold'
@@ -2636,19 +3095,25 @@ function renderSmartMoneyPanel(sm) {
   }
 
   if (distBadge) {
-    distBadge.textContent = `Dist Risk: ${distRisk} (${sm.distributionScore ?? 0})`;
-    distBadge.style.color = distRisk === 'High' ? '#f87171' : distRisk === 'Moderate' ? '#fbbf24' : '#34d399';
-    distBadge.style.borderColor = distRisk === 'High' ? 'rgba(239,68,68,0.45)' : distRisk === 'Moderate' ? 'rgba(245,158,11,0.4)' : 'rgba(16,185,129,0.4)';
+    distBadge.textContent = sm.isIntradayChurnFlagged
+      ? `⚡ ChurnRatio ${Number(sm.churnRatio ?? 0) >= 0 ? '+' : ''}${Number(sm.churnRatio ?? 0).toFixed(1)} · Low Delivery`
+      : `Dist Risk: ${distRisk} (${sm.distributionScore ?? 0}) · Bayesian Dist ${sm.bayesianDistributingPct ?? 0}%`;
+    distBadge.style.color = (distRisk === 'High' || sm.isIntradayChurnFlagged) ? '#f87171' : distRisk === 'Moderate' ? '#fbbf24' : '#34d399';
+    distBadge.style.borderColor = (distRisk === 'High' || sm.isIntradayChurnFlagged) ? 'rgba(239,68,68,0.45)' : distRisk === 'Moderate' ? 'rgba(245,158,11,0.4)' : 'rgba(16,185,129,0.4)';
   }
 
-  set('sm-proxy-note', sm.deliveryProxyNote || 'OHLCV Absorption Proxy');
+  const delivMeta = sm.deliveryPct != null
+    ? `NSE Delivery: ${Number(sm.deliveryPct).toFixed(1)}%${sm.deliveryPctZScore != null ? ` (z=${Number(sm.deliveryPctZScore) >= 0 ? '+' : ''}${Number(sm.deliveryPctZScore).toFixed(1)})` : ''}${sm.deliveryQtySurgeRatio != null ? ` · DelivQty ${Number(sm.deliveryQtySurgeRatio).toFixed(2)}x` : ''} · EffInstVol ${Number(sm.effectiveInstVol ?? sm.relativeVolume ?? 0).toFixed(2)}x${sm.hasRecentBulkBlockBuy ? ' · Bulk/Block BUY' : ''}`
+    : (sm.deliveryProxyNote || 'OHLCV Absorption Proxy');
+  set('sm-proxy-note', `${delivMeta} · ${sm.liquidityBucket || 'Mid Liquidity'}`);
 
   const scoreEl = document.getElementById('sm-accum-score');
   if (scoreEl) {
-    scoreEl.textContent = `${sm.accumulationScore ?? 0} / 100`;
-    scoreEl.style.color = (sm.accumulationScore ?? 0) >= 65 ? 'var(--bullish)' : (sm.distributionScore ?? 0) >= 62 ? 'var(--bearish)' : '#f8fafc';
+    scoreEl.textContent = `${sm.bayesianAccumulatingPct ?? sm.accumulationScore ?? 0}% Bayes`;
+    scoreEl.title = `Accumulation Score: ${sm.accumulationScore ?? 0}/100 · 3-State Bayesian: Accum ${sm.bayesianAccumulatingPct ?? 0}% / None ${sm.bayesianNonePct ?? 0}% / Dist ${sm.bayesianDistributingPct ?? 0}% (±${sm.bayesianUncertaintyWidthPct ?? 25}% uncertainty)`;
+    scoreEl.style.color = (sm.bayesianAccumulatingPct ?? 0) >= 45 ? 'var(--bullish)' : (sm.distributionScore ?? 0) >= 62 ? 'var(--bearish)' : '#f8fafc';
   }
-  set('sm-next-phase', `Next: ${sm.potentialNextPhase || '--'}`);
+  set('sm-next-phase', `Accum ${sm.accumulationScore ?? 0}/100 · ±${sm.bayesianUncertaintyWidthPct ?? 25}% unc.`);
 
   const hasStart = Boolean(sm.accumulationStartDate);
   set('sm-age-rem', hasStart ? `Day ${sm.accumulationAgeDays ?? 0} · ~${Number(sm.expectedRemainingDays ?? 0).toFixed(1)}d left` : 'No Active Run');
@@ -2658,13 +3123,16 @@ function renderSmartMoneyPanel(sm) {
 
   const sustEl = document.getElementById('sm-sustained-prob');
   if (sustEl) {
-    sustEl.textContent = `${sm.sustainedTrendProbPct ?? 0}%`;
-    sustEl.style.color = (sm.sustainedTrendProbPct ?? 0) >= 62 ? 'var(--bullish)' : (sm.sustainedTrendProbPct ?? 0) < 40 ? 'var(--bearish)' : '#fbbf24';
+    const ciTxt = sm.probCiLowPct && sm.probCiHighPct
+      ? `${sm.continuationProb5dPct ?? 0}% [${sm.probCiLowPct}–${sm.probCiHighPct}%]`
+      : `${sm.sustainedTrendProbPct ?? 0}%`;
+    sustEl.textContent = ciTxt;
+    sustEl.style.color = (sm.continuationProb5dPct ?? 0) >= 58 ? 'var(--bullish)' : (sm.continuationProb5dPct ?? 0) < 42 ? 'var(--bearish)' : '#fbbf24';
   }
-  set('sm-hist-ep', `${sm.historicalEpisodesAnalyzed ?? 0} prior episodes (${Number(sm.historicalPositiveFollowThroughPct ?? 0).toFixed(0)}% follow-thru)`);
+  set('sm-hist-ep', `n=${sm.probSampleSize ?? sm.historicalEpisodesAnalyzed ?? 0} similar setups (${Number(sm.historicalPositiveFollowThroughPct ?? 0).toFixed(0)}% follow-thru)`);
 
-  set('sm-absorption', `${sm.absorptionScore ?? 0} / 100`);
-  set('sm-sessions-10', `${sm.accumulationSessionsLast10 ?? 0} / 10 accum sessions`);
+  set('sm-absorption', `CMF ${Number(sm.cmf20 ?? 0) >= 0 ? '+' : ''}${Number(sm.cmf20 ?? 0).toFixed(2)}`);
+  set('sm-sessions-10', `Amihud z=${Number(sm.amihudImpactZScore ?? 0).toFixed(1)} · Down-RS ${Number(sm.downDayRsPct ?? 0) >= 0 ? '+' : ''}${Number(sm.downDayRsPct ?? 0).toFixed(1)}%`);
 
   const setBar = (barId, valId, pct) => {
     const p = Math.max(0, Math.min(100, Number(pct ?? 0)));
@@ -3060,8 +3528,13 @@ function renderChartData(data) {
     });
 
     try {
+      if (typeof window.exit1mIntradayMode === 'function') window.exit1mIntradayMode();
       candleSeries.setData(candleData);
       volumeSeries.setData(volumeData);
+      window.liveLastCandle = candleData.length > 0
+        ? { ...candleData[candleData.length - 1], volume: volumeData[volumeData.length - 1]?.value || 0 }
+        : null;
+      if (typeof window.syncLiveMarketStream === 'function') window.syncLiveMarketStream();
       if (ema20Series) ema20Series.setData(computeEmaSeries(closes, 20));
       if (ema50Series) ema50Series.setData(computeEmaSeries(closes, 50));
       if (ema200Series) ema200Series.setData(computeEmaSeries(closes, 200));

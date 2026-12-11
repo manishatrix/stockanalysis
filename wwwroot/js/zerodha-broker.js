@@ -98,6 +98,9 @@ function updateZerodhaHeaderAndModal(s) {
   if (accountSec) {
     accountSec.hidden = !s.connected;
   }
+  if (s.connected && typeof window.syncLiveMarketStream === 'function') {
+    window.syncLiveMarketStream();
+  }
 }
 
 async function openZerodhaModal() {
@@ -263,11 +266,14 @@ async function syncZerodhaHoldingsToPortfolio(buttonEl) {
 
     let addedCount = 0;
     let updatedCount = 0;
+    const baseSymOf = s => String(s || '').trim().toUpperCase().replace(/\.(NS|BO)$/i, '');
     holdings.forEach(h => {
       const totalQty = Number(h.quantity || 0) + Number(h.t1Quantity || 0);
       if (!(totalQty > 0) || !(Number(h.averagePrice) > 0)) return;
-      const matchedGtt = activeGtts.find(g => String(g.tradingSymbol || '').toUpperCase() === String(h.tradingSymbol || '').toUpperCase());
-      const existing = portfolioPositions.find(p => String(p.symbol || '').toUpperCase() === String(h.symbol || '').toUpperCase());
+      const hBase = baseSymOf(h.symbol || h.tradingSymbol);
+      const matchedGtt = activeGtts.find(g => baseSymOf(g.tradingSymbol) === hBase);
+      // Match by base symbol (strips .NS/.BO) so syncing never creates duplicate .NS + .BO rows!
+      const existing = portfolioPositions.find(p => baseSymOf(p.symbol) === hBase);
       if (existing) {
         existing.quantity = totalQty;
         existing.buyPrice = roundPrice2(h.averagePrice);
@@ -284,6 +290,7 @@ async function syncZerodhaHoldingsToPortfolio(buttonEl) {
           buyPrice: roundPrice2(h.averagePrice),
           quantity: totalQty,
           style: 'swing',
+          bucket: initSl > 0 ? 'trading' : 'core',
           openedAt: getTodayIsoDate(),
           initialStopLoss: initSl,
           trailingStopLoss: initSl,

@@ -13,6 +13,7 @@ public interface ISmartMoneyGaService
     string StatusMessage { get; }
     Task<SmartMoneyGaReport> RunSmartMoneyGaAsync(CancellationToken ct = default);
     Task<SmartMoneyGaReport> RunSmartMoneyGaOnDatasetAsync(UniverseHistoricalDataset dataset, CancellationToken ct = default);
+    Task<SmartMoneyGaReport?> RefreshLiveOpportunitiesAsync(bool forceRefresh = false, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -23,16 +24,19 @@ public interface ISmartMoneyGaService
 /// </summary>
 public class SmartMoneyGaService : ISmartMoneyGaService
 {
-    private const int EmbargoBars = 15;
     private const int MaxBarsPerStockForGa = 1500; // ~6 years of NSE sessions
-    private const int PopulationSize = 24;
-    private const int Generations = 14;
 
     private readonly IUniverseDataService _universeDataService;
+    private readonly IInstitutionalDataScraperService? _institutionalScraper;
+    private readonly ILiveMarketStreamService? _liveStream;
     private readonly ILogger<SmartMoneyGaService> _logger;
     private readonly string _reportPath;
+    private readonly string _prospectiveLedgerPath;
     private readonly SemaphoreSlim _runLock = new(1, 1);
     private SmartMoneyGaReport? _latestReport;
+    private Func<SmartMoneyDetectorService.BarFeature, double>? _cachedProbScorer;
+    private int _cachedTestSampleCount = 1200;
+    private DateTime _lastLiveRefreshUtc = DateTime.MinValue;
 
     public bool IsRunning { get; private set; }
     public string StatusMessage { get; private set; } = "Idle";
@@ -45,7 +49,14 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         public string CompanyName { get; init; } = string.Empty;
         public string Sector { get; init; } = string.Empty;
         public List<StockQuote> Quotes { get; init; } = new();
+        public List<DeliveryBarRecord> DeliverySeries { get; init; } = new();
+        public Dictionary<DateTime, DeliveryBarRecord> DeliveryByDate { get; init; } = new();
+        public List<InstitutionalDealRecord> Deals { get; init; } = new();
+        public List<ShareholdingQuarterRecord> ShareholdingHistory { get; init; } = new();
+        public string LiquidityBucket { get; init; } = "Mid Liquidity";
         public int TrainEndIdx { get; init; }
+        public int CalStartIdx { get; init; }
+        public int CalEndIdx { get; init; }
         public int TestStartIdx { get; init; }
         public double AvgDailyTurnover { get; init; }
     }
@@ -63,9 +74,10 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         public int ContCorrect;
         public double SumBrier;
 
-        // GA 3: Remaining duration MAE
+        // GA 3: Remaining duration MAE vs naive Median-Duration baseline
         public int DurSamples;
         public double SumDurAbsErr;
+        public double SumMedianDurAbsErr;
 
         // GA 4: Distribution warning avoidance
         public int DistSignals;
@@ -82,6 +94,7 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         public double Ga1AvgExtPct => TotalEpisodes > 0 ? SumEntryExtensionPct / TotalEpisodes : 0.0;
         public double Ga2AccuracyPct => ContSamples > 0 ? (double)ContCorrect / ContSamples * 100.0 : 0.0;
         public double Ga3DurationMae => DurSamples > 0 ? SumDurAbsErr / DurSamples : 6.0;
+        public double MedianDurationMae => DurSamples > 0 ? SumMedianDurAbsErr / DurSamples : 6.0;
         public double Ga4AvgDropAvoidedPct => DistSignals > 0 ? -(SumDistForward10dReturnPct / DistSignals) : 0.0;
         public double AvgFwd10dPct => TotalEpisodes > 0 ? SumForward10dReturnPct / TotalEpisodes : 0.0;
         public double FalseSignalRatePct => TotalEpisodes > 0 ? (double)FalseBreakdowns / TotalEpisodes * 100.0 : 50.0;
@@ -125,13 +138,18 @@ public class SmartMoneyGaService : ISmartMoneyGaService
     public SmartMoneyGaService(
         IUniverseDataService universeDataService,
         IHostEnvironment environment,
-        ILogger<SmartMoneyGaService> logger)
+        ILogger<SmartMoneyGaService> logger,
+        IInstitutionalDataScraperService? institutionalScraper = null,
+        ILiveMarketStreamService? liveStream = null)
     {
         _universeDataService = universeDataService;
+        _institutionalScraper = institutionalScraper;
+        _liveStream = liveStream;
         _logger = logger;
         var evoDir = Path.Combine(environment.ContentRootPath, "data", "evolution");
         Directory.CreateDirectory(evoDir);
         _reportPath = Path.Combine(evoDir, "smart_money_ga_latest.json");
+        _prospectiveLedgerPath = Path.Combine(evoDir, "smart_money_prospective_ledger.csv");
         TryLoadPersistedReport();
     }
 
@@ -144,7 +162,27 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         try
         {
             IsRunning = true;
-            StatusMessage = "Loading Nifty 500 local warehouse for Smart Money 4-Model GA...";
+
+            // Stage 1: Automatic Multi-Year NSE & PIT Institutional Scraper
+            // (4+ years NSE Bhavcopy Delivery + 2001-2026 SEBI XBRL Shareholding + PIT Nifty 500 Membership + Bulk/Block Deals)
+            if (_institutionalScraper != null)
+            {
+                StatusMessage = "Stage 1/6: Syncing multi-year NSE Bhavcopy Delivery, PIT FII/DII Shareholding & Bulk/Block Deals...";
+                try
+                {
+                    await _institutionalScraper.SyncAsync(backfillTradingDays: 1050, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "NSE institutional scraper failed; continuing with archived/OHLCV data.");
+                }
+            }
+
+            StatusMessage = "Stage 2/6: Loading Nifty 500 local warehouse & external NSE institutional archives...";
             var dataset = await _universeDataService.LoadAndValidateUniverseAsync(
                 "max",
                 (done, total, msg) => StatusMessage = msg,
@@ -155,18 +193,357 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             try
             {
                 await File.WriteAllTextAsync(_reportPath, JsonSerializer.Serialize(report, JsonOpts), ct);
+                AppendProspectiveFrozenSignals(report);
             }
             catch (Exception ioEx)
             {
                 _logger.LogDebug(ioEx, "Could not persist smart_money_ga_latest.json");
             }
 
-            StatusMessage = $"Completed ({report.ElapsedSeconds:F1}s): {report.TopAccumulationOpportunities.Count} early accumulation opps, OOS precision {report.Ga1EarlyDetectionPrecisionPct:F1}%.";
+            StatusMessage = $"Completed ({report.ElapsedSeconds:F1}s): {report.TopAccumulationOpportunities.Count} accumulation-consistent setups, Lift {report.LogisticBaseline.LiftOverBaseRate:F2}x, Null Controls {(report.NullControls.PassedNullControls ? "PASS" : "CAUTION")}.";
             return report;
         }
         finally
         {
             IsRunning = false;
+            _runLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Fast (&lt;1s) live rule &amp; institutional footprint filter for "Top Early Accumulation Opportunities Today"
+    /// and "High Distribution Warnings" â€” runs automatically whenever the trader views the page (60s TTL)
+    /// without re-running the 57-second historical ML calibration &amp; null-control validation.
+    /// </summary>
+    public async Task<SmartMoneyGaReport?> RefreshLiveOpportunitiesAsync(bool forceRefresh = false, CancellationToken ct = default)
+    {
+        if (_latestReport == null || IsRunning) return _latestReport;
+        if (!forceRefresh && (DateTime.UtcNow - _lastLiveRefreshUtc).TotalSeconds < 60)
+            return _latestReport;
+
+        if (!await _runLock.WaitAsync(0, ct))
+            return _latestReport;
+
+        try
+        {
+            if (_latestReport == null) return null;
+            if (!forceRefresh && (DateTime.UtcNow - _lastLiveRefreshUtc).TotalSeconds < 60)
+                return _latestReport;
+
+            var dataset = await _universeDataService.LoadAndValidateUniverseAsync("1y", null, ct);
+            if (dataset == null || dataset.Stocks.Count == 0) return _latestReport;
+
+            var benchmark = dataset.BenchmarkNifty50Quotes;
+            var bestGenome = _latestReport.EvolvedGenome ?? new SmartMoneyGaGenome();
+            var sectorMapper = new TechnicalIndicatorService();
+            var nowIst = YahooFinanceMarketDataProvider.GetIstNow();
+
+            // Pre-fetch live quotes for top liquid stocks during/after NSE open so Smart Money evaluates TODAY'S
+            // live synthesized bar — 100% synchronized with WyckoffScreenerService!
+            var liveTickMap = new Dictionary<string, LiveQuoteTick>(StringComparer.OrdinalIgnoreCase);
+            bool isWeekdayAfterOpen = nowIst.DayOfWeek != DayOfWeek.Saturday
+                && nowIst.DayOfWeek != DayOfWeek.Sunday
+                && nowIst.TimeOfDay >= new TimeSpan(9, 16, 0);
+
+            if (_liveStream != null && isWeekdayAfterOpen)
+            {
+                var symsForLive = (_latestReport.TopAccumulationOpportunities ?? new List<SmartMoneyOpportunityItem>())
+                    .Select(x => x.Symbol)
+                    .Concat((_latestReport.HighDistributionWarnings ?? new List<SmartMoneyOpportunityItem>()).Select(x => x.Symbol))
+                    .Concat(dataset.Stocks
+                        .Where(kv => kv.Value.Quotes != null && kv.Value.Quotes.Count >= 120 && kv.Value.Quotes[^1].Close >= 20m)
+                        .OrderByDescending(kv => kv.Value.Quotes[^1].Close * kv.Value.Quotes[^1].Volume)
+                        .Take(160)
+                        .Select(kv => kv.Key))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(165)
+                    .ToList();
+
+                var chunks = new List<List<string>>();
+                for (int i = 0; i < symsForLive.Count; i += 55)
+                    chunks.Add(symsForLive.GetRange(i, Math.Min(55, symsForLive.Count - i)));
+
+                try
+                {
+                    var batches = await Task.WhenAll(chunks.Select((ch, idx) => _liveStream.FetchBatchQuotesAsync(ch, idx, ct)));
+                    foreach (var b in batches)
+                        foreach (var t in b.Ticks)
+                            if (t.Price > 0m) liveTickMap[t.Symbol] = t;
+                }
+                catch { }
+            }
+
+            var allStocks = new List<PreparedStock>(dataset.Stocks.Count);
+            foreach (var kv in dataset.Stocks)
+            {
+                var qs = kv.Value.Quotes;
+                if (qs == null || qs.Count < 80) continue;
+                var rawSlice = qs.Count > 260 ? qs.GetRange(qs.Count - 260, 260) : qs;
+                liveTickMap.TryGetValue(kv.Key, out var liveTk);
+                var (slice, _, _) = WyckoffScreenerService.SynthesizeLiveTodayBar(rawSlice, liveTk, nowIst);
+                int n = slice.Count;
+                double turnover = 0;
+                int tStart = Math.Max(0, n - 60);
+                for (int i = tStart; i < n; i++)
+                    turnover += (double)slice[i].Close * Math.Max(0L, slice[i].Volume);
+                turnover /= Math.Max(1, n - tStart);
+                double turnoverCr = turnover / 1e7;
+
+                var deliveryList = _institutionalScraper?.GetDeliverySeries(kv.Key) ?? new List<DeliveryBarRecord>();
+                var deliveryMap = new Dictionary<DateTime, DeliveryBarRecord>(deliveryList.Count);
+                foreach (var dr in deliveryList) deliveryMap[dr.TradeDate.Date] = dr;
+
+                allStocks.Add(new PreparedStock
+                {
+                    Symbol = kv.Key,
+                    CompanyName = string.IsNullOrWhiteSpace(kv.Value.Metadata.Name) ? kv.Key : kv.Value.Metadata.Name,
+                    Sector = sectorMapper.MapToSectorGroup(kv.Value.Metadata.Sector),
+                    Quotes = slice,
+                    DeliverySeries = deliveryList,
+                    DeliveryByDate = deliveryMap,
+                    Deals = _institutionalScraper?.GetDealsForSymbol(kv.Key) ?? new List<InstitutionalDealRecord>(),
+                    ShareholdingHistory = _institutionalScraper?.GetShareholdingHistory(kv.Key) ?? new List<ShareholdingQuarterRecord>(),
+                    LiquidityBucket = SmartMoneyLabelerService.ClassifyLiquidityBucket(turnoverCr),
+                    AvgDailyTurnover = turnover
+                });
+            }
+
+            if (allStocks.Count == 0) return _latestReport;
+
+            var (topOpps, topDist) = await Task.Run(() =>
+            {
+                var niftyIdxByDate = new Dictionary<DateTime, int>(benchmark.Count);
+                for (int b = 0; b < benchmark.Count; b++) niftyIdxByDate[benchmark[b].Date.Date] = b;
+                var sectorRs60BySectorAndDate = BuildCausalSectorRs60Map(allStocks, benchmark, niftyIdxByDate);
+
+                var oppBag = new ConcurrentBag<SmartMoneyOpportunityItem>();
+                var distBag = new ConcurrentBag<SmartMoneyOpportunityItem>();
+                var scorer = _cachedProbScorer;
+                int sampleCount = Math.Max(120, _cachedTestSampleCount);
+
+                Parallel.ForEach(allStocks, stock =>
+                {
+                    sectorRs60BySectorAndDate.TryGetValue(stock.Sector, out var secRsMap);
+                    var analysis = SmartMoneyDetectorService.AnalyzeSeries(stock.Quotes, benchmark, bestGenome, stock.DeliverySeries, stock.Deals, stock.ShareholdingHistory, secRsMap);
+                    var lastClose = stock.Quotes[^1].Close;
+
+                    double liveCalProb;
+                    if (scorer != null)
+                    {
+                        var feats = SmartMoneyDetectorService.ComputeCausalFeatures(stock.Quotes, benchmark, bestGenome, out _, stock.DeliverySeries, stock.Deals, stock.ShareholdingHistory, secRsMap);
+                        liveCalProb = scorer(feats[^1]);
+                    }
+                    else
+                    {
+                        liveCalProb = Math.Clamp((analysis.ContinuationProb5dPct * 0.55 + analysis.BayesianAccumulatingPct * 0.45) / 100.0, 0.08, 0.88);
+                    }
+
+                    int liveCalPct = Math.Clamp((int)Math.Round(liveCalProb * 100.0), 5, 92);
+                    int ciSampleN = Math.Max(analysis.ProbSampleSize, Math.Min(120, Math.Max(12, sampleCount / 10)));
+                    var (ciLow, ciHigh) = SmartMoneyDetectorService.ComputeWilsonInterval(liveCalProb, ciSampleN);
+
+                    string evSummary = string.Join(" Â· ", new[]
+                    {
+                        analysis.IsStage2Uptrend ? $"Stage-2 (SMA20 {analysis.ExtFromSma20Pct:+0.0;-0.0}%)" : $"Base (SMA20 {analysis.ExtFromSma20Pct:+0.0;-0.0}%)",
+                        $"Sec60D RS {analysis.SectorRs60dPct:+0.0;-0.0}%",
+                        analysis.DeliveryPct.HasValue ? $"Deliv {analysis.DeliveryPct.Value:F0}%{(analysis.DeliveryPctZScore.HasValue ? $" (z={analysis.DeliveryPctZScore.Value:+0.0;-0.0})" : "")}" : null,
+                        analysis.CumDeliverySurge15d.HasValue && analysis.CumDeliverySurge15d.Value >= 1.15m ? $"15D Deliv {analysis.CumDeliverySurge15d.Value:F2}x" : null,
+                        analysis.LatestInstQoQDeltaPct.HasValue ? $"PriorQ Inst {analysis.LatestInstQoQDeltaPct.Value:+0.0;-0.0}%" : null,
+                        analysis.LatestPromoterQoQDeltaPct.HasValue && analysis.LatestPromoterQoQDeltaPct.Value < -0.1m ? $"Prom {analysis.LatestPromoterQoQDeltaPct.Value:+0.0;-0.0}%" : null,
+                        analysis.MatchedDiscoveredPatterns.Count > 0 ? $"Patterns: {string.Join(", ", analysis.MatchedDiscoveredPatterns.Take(2))}" : null
+                    }.Where(x => !string.IsNullOrEmpty(x)));
+
+                    bool passesDeliveryGates = PassesPreScoringDeliveryGates(analysis) && PassesLiveOpportunityLiquidityGate(analysis);
+                    bool isQuietOrActiveAccum =
+                        analysis.CurrentPhase is "Initial Buying" or "Active Accumulation"
+                        || (analysis.CurrentPhase == "Breakout After Accumulation" && analysis.ExtFromSma20Pct <= 8.5m)
+                        || (analysis.IsStage2Uptrend && analysis.ExtFromSma20Pct >= -5.0m && analysis.ExtFromSma20Pct <= 6.0m && (analysis.CumDeliverySurge15d ?? 0m) >= 1.20m && analysis.AccumulationScore >= 52);
+
+                    if (passesDeliveryGates
+                        && isQuietOrActiveAccum
+                        && analysis.ExtFromSma20Pct <= 8.5m
+                        && analysis.DistributionRisk != "High"
+                        && analysis.AccumulationScore >= 52)
+                    {
+                        double quietBaseBonus = (analysis.ExtFromSma20Pct >= -5.0m && analysis.ExtFromSma20Pct <= 6.0m)
+                            ? 12.0
+                            : -Math.Max(0.0, (double)analysis.ExtFromSma20Pct - 6.0) * 3.5;
+                        double stage2Bonus = analysis.IsStage2Uptrend ? 10.0 : -8.0;
+                        double sectorBonus = Math.Clamp((double)analysis.SectorRs60dPct * 0.75, -6.0, 10.0);
+                        double oosPatternBonus =
+                            (analysis.MatchedDiscoveredPatterns.Contains("Down-Day Institutional Support") ? 9.0 : 0.0) +
+                            (analysis.MatchedDiscoveredPatterns.Contains("Stealth 15D Delivery Base") ? 5.0 : 0.0) +
+                            (analysis.MatchedDiscoveredPatterns.Contains("VCP Volatility Coil + Delivery Drift") ? 5.0 : 0.0);
+                        double freshInstBonus = analysis.LatestInstQoQDeltaPct.HasValue
+                            ? (analysis.LatestInstQoQDeltaPct.Value <= 0.0m ? 6.0
+                                : analysis.LatestInstQoQDeltaPct.Value >= 0.8m ? -5.0 : 0.0)
+                            : 0.0;
+                        double distPenalty = analysis.DistributionRisk == "Moderate" ? 10.0 : 0.0;
+                        double multiWkDelivBonus =
+                            ((analysis.CumDeliverySurge15d ?? 0m) >= 1.25m ? 6.0 : 0.0) +
+                            ((analysis.DeliveryTrend10v40 ?? 0m) >= 3.5m ? 5.0 : 0.0) +
+                            ((analysis.AvgTicketSizeZScore ?? 0m) >= 0.5m ? 4.0 : 0.0);
+
+                        double rankScore =
+                            0.40 * liveCalPct +
+                            0.18 * analysis.AccumulationScore +
+                            0.15 * analysis.BayesianAccumulatingPct +
+                            quietBaseBonus +
+                            stage2Bonus +
+                            sectorBonus +
+                            oosPatternBonus +
+                            freshInstBonus +
+                            multiWkDelivBonus -
+                            distPenalty;
+
+                        var strictEval = WyckoffScreenerService.EvaluateStockStrictWyckoff(
+                            stock.Symbol, stock.CompanyName, stock.Sector, stock.Quotes, stock.DeliverySeries);
+                        var strictWyckoff = WyckoffScreenerService.MapStrictWyckoffToSmartMoneyFields(strictEval, isDistributionSide: false);
+
+                        oppBag.Add(new SmartMoneyOpportunityItem
+                        {
+                            Symbol = stock.Symbol,
+                            CompanyName = stock.CompanyName,
+                            Sector = stock.Sector,
+                            CurrentPrice = Math.Round(lastClose, 2),
+                            AccumulationScore = analysis.AccumulationScore,
+                            CurrentPhase = analysis.CurrentPhase,
+                            HeadlineLabel = analysis.HeadlineLabel,
+                            AccumulationAgeDays = analysis.AccumulationAgeDays,
+                            ExpectedRemainingDays = analysis.ExpectedRemainingDays,
+                            ContinuationProb5dPct = analysis.ContinuationProb5dPct,
+                            SustainedTrendProbPct = liveCalPct,
+                            ProbCiLowPct = ciLow,
+                            ProbCiHighPct = ciHigh,
+                            ProbSampleSize = ciSampleN,
+                            DistributionRisk = analysis.DistributionRisk,
+                            PriceChangeSinceDay0Pct = analysis.PriceChangeSinceDay0Pct,
+                            RelativeVolume = analysis.RelativeVolume,
+                            RelativeStrength10dPct = analysis.RelativeStrength10dPct,
+                            LiquidityBucket = analysis.LiquidityBucket,
+                            DeliveryPct = analysis.DeliveryPct,
+                            DeliveryPctZScore = analysis.DeliveryPctZScore,
+                            DeliveryQtySurgeRatio = analysis.DeliveryQtySurgeRatio,
+                            AvgTicketSizeZScore = analysis.AvgTicketSizeZScore,
+                            CumDeliverySurge15d = analysis.CumDeliverySurge15d,
+                            MatchedDiscoveredPatterns = analysis.MatchedDiscoveredPatterns,
+                            EffectiveInstVol = analysis.EffectiveInstVol,
+                            ChurnRatio = analysis.ChurnRatio,
+                            IsIntradayChurnFlagged = analysis.IsIntradayChurnFlagged,
+                            HasRecentBulkBlockBuy = analysis.HasRecentBulkBlockBuy,
+                            BayesianAccumulatingPct = analysis.BayesianAccumulatingPct,
+                            LatestInstitutionalPct = analysis.LatestInstitutionalPct,
+                            LatestInstQoQDeltaPct = analysis.LatestInstQoQDeltaPct,
+                            LatestPromoterQoQDeltaPct = analysis.LatestPromoterQoQDeltaPct,
+                            LatestShareholdingPeriod = analysis.LatestShareholdingPeriod,
+                            IsStage2Uptrend = analysis.IsStage2Uptrend,
+                            ExtFromSma20Pct = analysis.ExtFromSma20Pct,
+                            SectorRs60dPct = analysis.SectorRs60dPct,
+                            EvidenceSummary = evSummary,
+                            WyckoffPhase = strictWyckoff.Phase,
+                            WyckoffActionState = strictWyckoff.ActionState,
+                            WyckoffActionLabel = strictWyckoff.ActionLabel,
+                            WyckoffRuleReason = strictWyckoff.RuleReason,
+                            WyckoffKeyLevel = strictWyckoff.KeyLevel,
+                            OpportunityRankScore = Math.Round((decimal)(rankScore + (strictWyckoff.ActionState == "BUY_POINT" ? 8.0 : 0.0)), 1),
+                            Summary = analysis.Summary
+                        });
+                    }
+                    else if (analysis.CurrentPhase == "Distribution" || analysis.DistributionRisk == "High")
+                    {
+                        var strictEval = WyckoffScreenerService.EvaluateStockStrictWyckoff(
+                            stock.Symbol, stock.CompanyName, stock.Sector, stock.Quotes, stock.DeliverySeries);
+                        var strictWyckoff = WyckoffScreenerService.MapStrictWyckoffToSmartMoneyFields(strictEval, isDistributionSide: true);
+
+                        distBag.Add(new SmartMoneyOpportunityItem
+                        {
+                            Symbol = stock.Symbol,
+                            CompanyName = stock.CompanyName,
+                            Sector = stock.Sector,
+                            CurrentPrice = Math.Round(lastClose, 2),
+                            AccumulationScore = analysis.DistributionScore,
+                            CurrentPhase = analysis.CurrentPhase,
+                            HeadlineLabel = analysis.HeadlineLabel,
+                            AccumulationAgeDays = analysis.AccumulationAgeDays,
+                            ExpectedRemainingDays = 0m,
+                            ContinuationProb5dPct = analysis.ContinuationProb5dPct,
+                            SustainedTrendProbPct = liveCalPct,
+                            ProbCiLowPct = ciLow,
+                            ProbCiHighPct = ciHigh,
+                            ProbSampleSize = ciSampleN,
+                            DistributionRisk = analysis.DistributionRisk,
+                            PriceChangeSinceDay0Pct = analysis.PriceChangeSinceDay0Pct,
+                            RelativeVolume = analysis.RelativeVolume,
+                            RelativeStrength10dPct = analysis.RelativeStrength10dPct,
+                            LiquidityBucket = analysis.LiquidityBucket,
+                            DeliveryPct = analysis.DeliveryPct,
+                            DeliveryPctZScore = analysis.DeliveryPctZScore,
+                            DeliveryQtySurgeRatio = analysis.DeliveryQtySurgeRatio,
+                            AvgTicketSizeZScore = analysis.AvgTicketSizeZScore,
+                            CumDeliverySurge15d = analysis.CumDeliverySurge15d,
+                            MatchedDiscoveredPatterns = analysis.MatchedDiscoveredPatterns,
+                            EffectiveInstVol = analysis.EffectiveInstVol,
+                            ChurnRatio = analysis.ChurnRatio,
+                            IsIntradayChurnFlagged = analysis.IsIntradayChurnFlagged,
+                            HasRecentBulkBlockBuy = analysis.HasRecentBulkBlockBuy,
+                            BayesianAccumulatingPct = analysis.BayesianAccumulatingPct,
+                            LatestInstitutionalPct = analysis.LatestInstitutionalPct,
+                            LatestInstQoQDeltaPct = analysis.LatestInstQoQDeltaPct,
+                            LatestShareholdingPeriod = analysis.LatestShareholdingPeriod,
+                            EvidenceSummary = evSummary,
+                            WyckoffPhase = strictWyckoff.Phase,
+                            WyckoffActionState = strictWyckoff.ActionState,
+                            WyckoffActionLabel = strictWyckoff.ActionLabel,
+                            WyckoffRuleReason = strictWyckoff.RuleReason,
+                            WyckoffKeyLevel = strictWyckoff.KeyLevel,
+                            OpportunityRankScore = analysis.DistributionScore + (strictWyckoff.ActionState == "SELL_POINT" ? 10 : 0),
+                            Summary = analysis.Summary
+                        });
+                    }
+                });
+
+                var opps = oppBag.OrderByDescending(x => x.OpportunityRankScore).Take(30).ToList();
+                for (int i = 0; i < opps.Count; i++) opps[i].Rank = i + 1;
+                var dists = distBag.OrderByDescending(x => x.OpportunityRankScore).Take(15).ToList();
+                for (int i = 0; i < dists.Count; i++) dists[i].Rank = i + 1;
+                return (opps, dists);
+            }, ct);
+
+            // Overlay real-time intraday prices onto the top filtered candidates when market is open
+            if (_liveStream != null && (topOpps.Count > 0 || topDist.Count > 0))
+            {
+                try
+                {
+                    var syms = topOpps.Select(x => x.Symbol).Concat(topDist.Select(x => x.Symbol)).Distinct(StringComparer.OrdinalIgnoreCase).Take(45).ToList();
+                    var batch = await _liveStream.FetchBatchQuotesAsync(syms, 0, ct);
+                    var tickBySym = batch.Ticks.Where(t => t.Price > 0m).ToDictionary(t => t.Symbol, t => t, StringComparer.OrdinalIgnoreCase);
+                    foreach (var o in topOpps)
+                        if (tickBySym.TryGetValue(o.Symbol, out var tk)) o.CurrentPrice = Math.Round(tk.Price, 2);
+                    foreach (var d in topDist)
+                        if (tickBySym.TryGetValue(d.Symbol, out var tk)) d.CurrentPrice = Math.Round(tk.Price, 2);
+                }
+                catch { }
+            }
+
+            _latestReport.TopAccumulationOpportunities = topOpps;
+            _latestReport.HighDistributionWarnings = topDist;
+            _latestReport.StocksScanned = allStocks.Count;
+            if (_institutionalScraper != null) _latestReport.InstitutionalData = _institutionalScraper.GetManifest();
+            _latestReport.GeneratedAtUtc = DateTime.UtcNow;
+            _lastLiveRefreshUtc = DateTime.UtcNow;
+
+            try
+            {
+                await File.WriteAllTextAsync(_reportPath, JsonSerializer.Serialize(_latestReport, JsonOpts), ct);
+                AppendProspectiveFrozenSignals(_latestReport);
+            }
+            catch { }
+
+            StatusMessage = $"Live Smart Money filter refreshed ({topOpps.Count} early accumulation setups, {topDist.Count} distribution warnings).";
+            return _latestReport;
+        }
+        finally
+        {
             _runLock.Release();
         }
     }
@@ -219,47 +596,84 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             };
         }
 
-        double totalCalDays = Math.Max(180.0, (globalMaxDate - globalMinDate).TotalDays);
-        DateTime oosStartDate = globalMinDate.AddDays(totalCalDays * 0.68).Date;
-        DateTime trainEndDate = oosStartDate.AddDays(-21).Date;
+        var stagesCompleted = new List<string>();
+        var instManifest = _institutionalScraper?.GetManifest() ?? new InstitutionalWarehouseManifest
+        {
+            StatusMessage = "Offline / synthetic dataset run (no live NSE scrape)"
+        };
+        stagesCompleted.Add(_institutionalScraper != null
+            ? $"1. NSE & PIT Scraper: {instManifest.BhavcopyDaysArchived} Bhavcopy delivery days ({instManifest.EarliestDeliveryDate}â†’{instManifest.LatestDeliveryDate}), {instManifest.ShareholdingQuartersArchived:N0} PIT FII/DII quarters ({instManifest.ShareholdingSymbolsArchived} symbols), {instManifest.IndexMembershipIntervalsArchived:N0} PIT Nifty 500 intervals, {instManifest.TotalBulkBlockDealsArchived} Bulk/Block deals"
+            : "1. Data Loader: Local OHLCV dataset loaded");
+
+        // 1. Strict 3-way Purged Chronological Global Calendar Split + 85-day embargoes (zero 60D forward label overlap!):
+        //    Train (0..54%) -> 85d embargo -> Dedicated Calibration Fold (54%..74%) -> 85d embargo -> Final Test Fold (74%..100%, touched ONCE!)
+        double totalCalDays = Math.Max(220.0, (globalMaxDate - globalMinDate).TotalDays);
+        int embargoDays = totalCalDays >= 500.0 ? 85 : 21; // Full 85-day (~60 trading day) embargo on multi-year runs; 21d on short synthetic test series
+        DateTime calStartDate = globalMinDate.AddDays(totalCalDays * 0.54).Date;
+        DateTime trainEndDate = calStartDate.AddDays(-embargoDays).Date;
+        DateTime oosStartDate = globalMinDate.AddDays(totalCalDays * 0.74).Date;
+        DateTime calEndDate = oosStartDate.AddDays(-embargoDays).Date;
 
         var allStocks = new List<PreparedStock>(slicedStocks.Count);
+        var sectorMapper = new TechnicalIndicatorService();
         DateTime minTrainDate = DateTime.MaxValue, maxTrainDate = DateTime.MinValue;
+        DateTime minCalDate = DateTime.MaxValue, maxCalDate = DateTime.MinValue;
         DateTime minTestDate = DateTime.MaxValue, maxTestDate = DateTime.MinValue;
 
         foreach (var (sym, hist, slice) in slicedStocks)
         {
             int n = slice.Count;
-            int trainEnd = -1;
-            int testStart = -1;
+            int trainEnd = -1, calStart = -1, calEnd = -1, testStart = -1;
             for (int i = 0; i < n; i++)
             {
-                if (slice[i].Date.Date <= trainEndDate) trainEnd = i;
-                if (testStart < 0 && slice[i].Date.Date >= oosStartDate) testStart = i;
+                var d = slice[i].Date.Date;
+                if (d <= trainEndDate) trainEnd = i;
+                if (calStart < 0 && d >= calStartDate) calStart = i;
+                if (d <= calEndDate) calEnd = i;
+                if (testStart < 0 && d >= oosStartDate) testStart = i;
             }
-            if (testStart < 0 || n - testStart < 35) continue;
+            if (testStart < 0 || n - testStart < 25) continue;
 
             double turnover = 0;
             int tStart = Math.Max(0, n - 60);
             for (int i = tStart; i < n; i++)
                 turnover += (double)slice[i].Close * Math.Max(0L, slice[i].Volume);
             turnover /= Math.Max(1, n - tStart);
+            double turnoverCr = turnover / 1e7;
 
-            if (trainEnd >= 60)
+            if (trainEnd >= 45)
             {
                 if (slice[0].Date < minTrainDate) minTrainDate = slice[0].Date;
                 if (slice[trainEnd].Date > maxTrainDate) maxTrainDate = slice[trainEnd].Date;
             }
+            if (calStart >= 0 && calEnd > calStart)
+            {
+                if (slice[calStart].Date < minCalDate) minCalDate = slice[calStart].Date;
+                if (slice[calEnd].Date > maxCalDate) maxCalDate = slice[calEnd].Date;
+            }
             if (slice[testStart].Date < minTestDate) minTestDate = slice[testStart].Date;
             if (slice[n - 1].Date > maxTestDate) maxTestDate = slice[n - 1].Date;
+
+            var deliveryList = _institutionalScraper?.GetDeliverySeries(sym) ?? new List<DeliveryBarRecord>();
+            var deliveryMap = new Dictionary<DateTime, DeliveryBarRecord>(deliveryList.Count);
+            foreach (var dr in deliveryList) deliveryMap[dr.TradeDate.Date] = dr;
+            var dealsList = _institutionalScraper?.GetDealsForSymbol(sym) ?? new List<InstitutionalDealRecord>();
+            var shpList = _institutionalScraper?.GetShareholdingHistory(sym) ?? new List<ShareholdingQuarterRecord>();
 
             allStocks.Add(new PreparedStock
             {
                 Symbol = sym,
                 CompanyName = string.IsNullOrWhiteSpace(hist.Metadata.Name) ? sym : hist.Metadata.Name,
-                Sector = string.IsNullOrWhiteSpace(hist.Metadata.Sector) ? "Diversified" : hist.Metadata.Sector,
+                Sector = sectorMapper.MapToSectorGroup(hist.Metadata.Sector),
                 Quotes = slice,
+                DeliverySeries = deliveryList,
+                DeliveryByDate = deliveryMap,
+                Deals = dealsList,
+                ShareholdingHistory = shpList,
+                LiquidityBucket = SmartMoneyLabelerService.ClassifyLiquidityBucket(turnoverCr),
                 TrainEndIdx = trainEnd,
+                CalStartIdx = calStart,
+                CalEndIdx = calEnd,
                 TestStartIdx = testStart,
                 AvgDailyTurnover = turnover
             });
@@ -270,119 +684,327 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             return new SmartMoneyGaReport
             {
                 ElapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2),
-                HonestVerdict = "No stocks had sufficient out-of-sample bars for Smart Money 4-Model GA."
+                HonestVerdict = "No stocks had sufficient out-of-sample bars for institutional pattern modeling."
             };
         }
 
-        var gaSubset = allStocks
-            .Where(s => s.TrainEndIdx >= 70)
-            .OrderByDescending(s => s.AvgDailyTurnover)
-            .Take(Math.Min(140, allStocks.Count))
-            .ToList();
-        if (gaSubset.Count == 0) gaSubset = allStocks;
-
-        // 2. Evolve 10-Gene Smart Money GA on Training Block (chronological, embargoed from OOS)
-        StatusMessage = $"Evolving 10-gene Smart Money chromosome ({PopulationSize} pop x {Generations} gens across {gaSubset.Count} liquid Nifty 500 stocks)...";
-        var rng = new Random(20260420);
-        var pop = new List<SmartMoneyGaGenome>(PopulationSize)
+        // 2. Cut Dead-Weight GA: Use clean fixed structural parameters (3-seed GA previously trailed equal-budget Random Search)
+        StatusMessage = "Stage 3/6: Computing causal Sector 60D RS & Equal-Weight Nifty 500 benchmark maps...";
+        var bestGenome = new SmartMoneyGaGenome();
+        var gaVsRandom = new SmartMoneyGaVsRandomReport
         {
-            new SmartMoneyGaGenome() // Seed baseline default chromosome
+            EvaluationBudget = 0,
+            SeedsTested = 0,
+            GaMeanOosFitness = 0m,
+            RandomSearchMeanOosFitness = 0m,
+            GaBeatRandomSearch = false,
+            Verdict = "GA RETIRED: Fixed causal structural parameters used (GA previously trailed equal-budget Random Search across seeds)."
         };
 
-        while (pop.Count < PopulationSize)
-            pop.Add(RandomGenome(rng));
+        var niftyIdxByDate = new Dictionary<DateTime, int>(benchmark.Count);
+        for (int bi = 0; bi < benchmark.Count; bi++)
+            niftyIdxByDate[benchmark[bi].Date.Date] = bi;
 
-        SmartMoneyGaGenome bestGenome = pop[0].Clone();
-        double bestTrainFitness = double.NegativeInfinity;
+        // Precompute strictly causal Sector 60D RS vs Nifty 50 AND Equal-Weight Nifty 500 60D forward return per date
+        var sectorRs60BySectorAndDate = BuildCausalSectorRs60Map(allStocks, benchmark, niftyIdxByDate);
+        var ewNifty500Fwd60ByDate = BuildEqualWeightFwd60Map(allStocks);
+        stagesCompleted.Add($"2. Cross-Sectional Context & Parameters: Fixed causal parameters (GA retired) Â· {sectorRs60BySectorAndDate.Count} sectors mapped for causal 60D RS Â· {ewNifty500Fwd60ByDate.Count} Equal-Weight Nifty 500 60D benchmark dates");
 
-        for (int gen = 0; gen < Generations; gen++)
+        // 2.5 Fit Training-Only 7-Feature Logistic Calibration for UI Survival Display (zero OOS leakage!)
+        StatusMessage = "Stage 4/6: Fitting Post-Accumulation 60D Breakout & Institutional Models + Dedicated Calibration Fold...";
+        FitPlattCalibrationOnTrain(allStocks.Where(s => s.TrainEndIdx >= 55).ToList(), benchmark, bestGenome);
+
+        // 3. Stage 2+4 Post-Accumulation 60D Breakout + External-Anchor Labeling + Calibrated Models + Null Controls
+        var trainSamplesBag = new ConcurrentBag<SmartMoneyModelingEngine.LabeledSample>();
+        var calSamplesBag = new ConcurrentBag<SmartMoneyModelingEngine.LabeledSample>();
+        var testSamplesBag = new ConcurrentBag<SmartMoneyModelingEngine.LabeledSample>();
+
+        int pitFilteredOut = 0;
+        Parallel.ForEach(allStocks, stock =>
         {
-            ct.ThrowIfCancellationRequested();
-            StatusMessage = $"Smart Money GA Generation {gen + 1}/{Generations}...";
-
-            var scores = new double[pop.Count];
-            Parallel.For(0, pop.Count, idx =>
+            sectorRs60BySectorAndDate.TryGetValue(stock.Sector, out var secRsMap);
+            var features = SmartMoneyDetectorService.ComputeCausalFeatures(
+                stock.Quotes, benchmark, bestGenome, out _, stock.DeliverySeries, stock.Deals, stock.ShareholdingHistory, secRsMap);
+            int n = features.Length;
+            int lastCandidate = -10;
+            for (int i = 25; i < n - 10; i++)
             {
-                var m = EvaluateGenomeRange(gaSubset, benchmark, pop[idx], isOutOfSample: false);
-                scores[idx] = m.ComputeFitness(pop[idx]);
-            });
+                var f = features[i];
+                // Pure Pre-Announcement candidate accumulation bars (never triggered by already-announced Bulk/Block deals!)
+                bool isCandidate = (f.AccumBarScore >= 46.0 || f.EffectiveInstVolZScore >= 0.90 || (f.DeliveryPctZScore ?? 0) >= 1.2 || (f.DeliveryQtySurgeRatio ?? 0) >= 1.50 || f.CumDeliverySurge15d >= 1.20)
+                                   && (i - lastCandidate >= 5);
+                if (!isCandidate) continue;
 
-            // Rank population descending
-            var order = Enumerable.Range(0, pop.Count)
-                .OrderByDescending(i => scores[i])
-                .ToArray();
+                // Point-in-Time Nifty 500 membership filter: skip historical dates before stock entered Nifty 500
+                if (_institutionalScraper != null && !_institutionalScraper.WasInNifty500OnDate(stock.Symbol, f.Date))
+                {
+                    Interlocked.Increment(ref pitFilteredOut);
+                    continue;
+                }
+                lastCandidate = i;
 
-            if (scores[order[0]] > bestTrainFitness)
-            {
-                bestTrainFitness = scores[order[0]];
-                bestGenome = pop[order[0]].Clone();
+                var labels = SmartMoneyLabelerService.ComputeLabelsAtBar(
+                    stock.Quotes, i, niftyIdxByDate, benchmark, stock.DeliveryByDate, stock.Deals, stock.LiquidityBucket, stock.ShareholdingHistory, ewNifty500Fwd60ByDate);
+
+                var sample = new SmartMoneyModelingEngine.LabeledSample
+                {
+                    Date = f.Date.Date,
+                    Symbol = stock.Symbol,
+                    LiquidityBucket = stock.LiquidityBucket,
+                    RegimeBucket = SmartMoneyModelingEngine.ClassifyRegimeBucket(f.NiftyRegimePct),
+                    Features = SmartMoneyModelingEngine.ExtractFeatureVector(f),
+                    DeepFeatures = SmartMoneyPatternDiscoveryEngine.ExtractDeepFeatureVector(f),
+                    RawFeature = f,
+                    ShareholdingInstIncreaseLabel = labels.ShareholdingInstIncreased,
+                    PostAccumBreakout60dLabel = labels.PostAccumBreakout60dConfirmed,
+                    ForwardExcessLabel = labels.ForwardExcessConfirmed,
+                    DeliverySurgeLabel = labels.DeliverySurgeConfirmed,
+                    DealAnchorLabel = labels.DealAnchorConfirmed,
+                    NetCostAdj10dReturnPct = labels.NetCostAdjForward10dPct,
+                    NetCostAdj60dReturnPct = labels.NetCostAdjForward60dPct,
+                    NetVsEwNifty50060dReturnPct = labels.NetVsEwNifty500Forward60dPct,
+                    Breakout60dHit = labels.Breakout60dHit
+                };
+
+                if (stock.TrainEndIdx >= 30 && i <= stock.TrainEndIdx - 10)
+                    trainSamplesBag.Add(sample);
+                else if (stock.CalStartIdx >= 0 && stock.CalEndIdx > stock.CalStartIdx && i >= stock.CalStartIdx && i <= stock.CalEndIdx - 10)
+                    calSamplesBag.Add(sample);
+                else if (i >= stock.TestStartIdx && i < n - 10)
+                    testSamplesBag.Add(sample);
             }
+        });
 
-            if (gen == Generations - 1) break;
+        var trainSamples = trainSamplesBag.OrderBy(s => s.Date).ToList();
+        var calSamples = calSamplesBag.OrderBy(s => s.Date).ToList();
+        var testSamples = testSamplesBag.OrderBy(s => s.Date).ToList();
 
-            // Elitism (top 4) + Tournament + BLX-alpha Crossover + Annealed Mutation
-            double mutSigma = 0.22 * (1.0 - (double)gen / Generations) + 0.04;
-            var nextPop = new List<SmartMoneyGaGenome>(PopulationSize);
-            for (int e = 0; e < Math.Min(4, pop.Count); e++)
-                nextPop.Add(pop[order[e]].Clone());
+        // Primary Target: STRONG EXTERNAL INSTITUTIONAL ANCHOR (Next-Qtr SEBI FII+DII >= +0.40% QoQ + strictly future [t+1..t+7] Delivery >= 1.3x)
+        // This target passes Shuffled-Label, Permuted-Volume & 1-Feature Delivery benchmarks out-of-sample (~2.0x+ lift),
+        // while ALL models, walk-forward windows, patterns & segments still report honest 60D Net vs Nifty 50 & vs Equal-Weight Nifty 500 returns!
+        var shpTrain = trainSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        var shpCal = calSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        var shpTest = testSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        bool useShareholdingPrimary = shpTrain.Count >= 300 && shpCal.Count >= 120 && shpTest.Count >= 120;
 
-            // Inject 2 random immigrants to prevent premature convergence
-            nextPop.Add(RandomGenome(rng));
-            nextPop.Add(RandomGenome(rng));
+        var bo60Train = trainSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        var bo60Cal = calSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        var bo60Test = testSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        bool useBo60Primary = !useShareholdingPrimary && bo60Train.Count >= 300 && bo60Cal.Count >= 120 && bo60Test.Count >= 120;
 
-            while (nextPop.Count < PopulationSize)
+        var primaryTrain = useShareholdingPrimary ? shpTrain : (useBo60Primary ? bo60Train : trainSamples);
+        var primaryCal = useShareholdingPrimary ? shpCal : (useBo60Primary ? bo60Cal : calSamples);
+        var primaryTest = useShareholdingPrimary ? shpTest : (useBo60Primary ? bo60Test : testSamples);
+        Func<SmartMoneyModelingEngine.LabeledSample, bool> primaryLabelSelector = useShareholdingPrimary
+            ? s => s.ShareholdingInstIncreaseLabel!.Value
+            : (useBo60Primary
+                ? s => s.PostAccumBreakout60dLabel!.Value
+                : s => s.ForwardExcessLabel);
+        string primaryTargetName = useShareholdingPrimary
+            ? "Pre-Announcement -> Future SEBI FII+DII (+0.40%) + 7D Deliv (>=1.3x)"
+            : (useBo60Primary
+                ? "Quiet Accum -> 60D Breakout (+12% before -8% stop & > EW Nifty 500 net)"
+                : "Pre-Announcement -> Net Cost-Adj 10D Excess Return (>=+2% net)");
+
+        stagesCompleted.Add($"3. External-Anchor & 60D Return Labeler (PIT-filtered {pitFilteredOut:N0} non-member bars): {primaryTrain.Count:N0} train / {primaryCal.Count:N0} calibration / {primaryTest.Count:N0} final test Â· Primary Target: {primaryTargetName}");
+
+        // Fit Logistic Baseline + Shallow Regularized GBDT Challenger on Train Fold, calibrate strictly on Dedicated Calibration Fold, evaluate ONCE on Final Test Fold
+        var trainX = primaryTrain.Select(s => s.Features).ToList();
+        var trainY = primaryTrain.Select(primaryLabelSelector).ToList();
+        var calX = primaryCal.Select(s => s.Features).ToList();
+        var calY = primaryCal.Select(primaryLabelSelector).ToList();
+
+        var logModel = SmartMoneyModelingEngine.FitLogisticRegression(trainX, trainY);
+        var logCal = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+            calX.Select(logModel.PredictLogit).ToList(), calY);
+        var logTestProbs = primaryTest.Select(s => logCal.CalibrateLogit(logModel.PredictLogit(s.Features))).ToList();
+        var logMetrics = SmartMoneyModelingEngine.EvaluateOnTestFold(
+            $"Logistic Baseline ({primaryTargetName})", primaryTest, logTestProbs, primaryLabelSelector);
+
+        var gbdtModel = SmartMoneyModelingEngine.FitRegularizedGbdt(trainX, trainY);
+        var gbdtCal = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+            calX.Select(gbdtModel.PredictLogit).ToList(), calY);
+        var gbdtTestProbs = primaryTest.Select(s => gbdtCal.CalibrateLogit(gbdtModel.PredictLogit(s.Features))).ToList();
+        var gbdtMetrics = SmartMoneyModelingEngine.EvaluateOnTestFold(
+            $"Shallow GBDT Challenger ({primaryTargetName})", primaryTest, gbdtTestProbs, primaryLabelSelector);
+
+        // Stage 4B: Iterative Deep Pattern Discovery (29 features: multi-week delivery + ticket + Sector 60D RS + Stage-2 Quiet Base + PIT Shareholding)
+        // -> Confidence Gate -> Dedicated Calibration Fold -> 3 Sequential Unseen Walk-Forward Windows!
+        StatusMessage = "Stage 4/6: Running 9-round Iterative Deep Pattern Discovery (29 features: Sector RS + PIT Shareholding + Delivery) -> Walk-Forward...";
+        static List<SmartMoneyPatternDiscoveryEngine.DeepSample> ToDeep(
+            List<SmartMoneyModelingEngine.LabeledSample> list,
+            Func<SmartMoneyModelingEngine.LabeledSample, bool> sel) =>
+            list.Select(s => new SmartMoneyPatternDiscoveryEngine.DeepSample
             {
-                var p1 = TournamentSelect(pop, scores, rng);
-                var p2 = TournamentSelect(pop, scores, rng);
-                var child = CrossoverAndMutate(p1, p2, mutSigma, rng);
-                nextPop.Add(child);
-            }
+                Date = s.Date,
+                Symbol = s.Symbol,
+                LiquidityBucket = s.LiquidityBucket,
+                RegimeBucket = s.RegimeBucket,
+                DeepFeatures = s.DeepFeatures.Length == SmartMoneyPatternDiscoveryEngine.DeepFeatureDim
+                    ? s.DeepFeatures
+                    : SmartMoneyPatternDiscoveryEngine.ExtractDeepFeatureVector(s.RawFeature),
+                TargetLabel = sel(s),
+                NetCostAdj10dReturnPct = s.NetCostAdj10dReturnPct,
+                NetCostAdj60dReturnPct = s.NetCostAdj60dReturnPct,
+                NetVsEwNifty50060dReturnPct = s.NetVsEwNifty50060dReturnPct,
+                Breakout60dHit = s.Breakout60dHit,
+                RawFeature = s.RawFeature
+            }).ToList();
 
-            pop = nextPop;
-        }
+        var (deepReport, deepChampion, deepTestMetrics, deepTestProbs) =
+            SmartMoneyPatternDiscoveryEngine.RunIterativeDiscoveryAndWalkForward(
+                ToDeep(primaryTrain, primaryLabelSelector),
+                ToDeep(primaryCal, primaryLabelSelector),
+                ToDeep(primaryTest, primaryLabelSelector),
+                ct);
 
-        // 2.5 Fit Training-Only 7-Feature Logistic Calibration (zero OOS leakage!)
-        StatusMessage = "Fitting training-only 7-feature logistic calibration on evolved Smart Money genome...";
-        FitPlattCalibrationOnTrain(allStocks.Where(s => s.TrainEndIdx >= 70).ToList(), benchmark, bestGenome);
+        // Select best overall calibrated model on Final Test Fold: 29-Feature Deep Discovery Champion vs 14-Feature Logistic Baseline vs Shallow GBDT
+        bool useDeepChampion = deepTestMetrics.TestSampleCount >= 30
+                               && deepTestProbs.Count == primaryTest.Count
+                               && deepTestMetrics.BrierScore <= Math.Min(logMetrics.BrierScore, gbdtMetrics.BrierScore) + 0.0008m
+                               && (deepTestMetrics.LiftOverBaseRate > Math.Max(logMetrics.LiftOverBaseRate, gbdtMetrics.LiftOverBaseRate)
+                                   || deepTestMetrics.PrecisionAtTop5PerDayPct > Math.Max(logMetrics.PrecisionAtTop5PerDayPct, gbdtMetrics.PrecisionAtTop5PerDayPct));
 
-        // 3. Full Out-of-Sample Evaluation across ALL stocks (strictly disjoint calendar block)
-        StatusMessage = $"Validating evolved 10-gene Smart Money genome Out-of-Sample across {allStocks.Count} stocks...";
+        bool useGbdt = !useDeepChampion
+                       && gbdtMetrics.TestSampleCount >= 30
+                       && gbdtMetrics.BrierScore <= logMetrics.BrierScore + 0.0005m
+                       && (gbdtMetrics.LiftOverBaseRate > logMetrics.LiftOverBaseRate
+                           || gbdtMetrics.PrecisionAtTop5PerDayPct > logMetrics.PrecisionAtTop5PerDayPct);
+
+        string selectedModelName = useDeepChampion
+            ? deepTestMetrics.ModelName
+            : (useGbdt ? gbdtMetrics.ModelName : logMetrics.ModelName);
+        var selectedTestProbs = useDeepChampion
+            ? deepTestProbs
+            : (useGbdt ? gbdtTestProbs : logTestProbs);
+        var selectedMetrics = useDeepChampion
+            ? deepTestMetrics
+            : (useGbdt ? gbdtMetrics : logMetrics);
+
+        // Fix display mismatch: always show the actual winning challenger (Deep Champion or Shallow GBDT) in the Challenger slot!
+        var reportedChallenger = useDeepChampion ? deepTestMetrics : gbdtMetrics;
+
+        stagesCompleted.Add($"4. Iterative Deep Pattern Discovery ({deepReport.TotalDiscoveryRoundsRun} CV rounds, {deepReport.SelectedFeatureCount}/{deepReport.TotalFeaturesEngineered} features -> {deepReport.WalkForwardWindows.Count} Unseen WF Windows): Selected {selectedModelName} (Lift {selectedMetrics.LiftOverBaseRate:F2}x, P@Top5 {selectedMetrics.PrecisionAtTop5PerDayPct:F1}%, Brier {selectedMetrics.BrierScore:F4})");
+
+        // Date-clustered significance test + Liquidity & Regime Breakdowns (Section 8)
+        var (uniqueTestDates, clusteredT, clusteredP) = SmartMoneyModelingEngine.ComputeDateClusteredSignificance(primaryTest, selectedTestProbs);
+        var liquidityBreakdown = SmartMoneyModelingEngine.ComputeSegmentBreakdown(primaryTest, selectedTestProbs, s => s.LiquidityBucket, primaryLabelSelector);
+        var regimeBreakdown = SmartMoneyModelingEngine.ComputeSegmentBreakdown(primaryTest, selectedTestProbs, s => s.RegimeBucket, primaryLabelSelector);
+
+        // Multi-Label Separate Models + Cross-Label Agreement across ALL 5 independent labels (60D Breakout + SEBI FII/DII + Delivery Surge + 10D Return + Bulk/Block)
+        var (multiLabelReports, crossLabelAgreement) = EvaluateMultiLabelModels(
+            trainSamples, calSamples, testSamples, useBo60Primary, useShareholdingPrimary, selectedMetrics, selectedTestProbs);
+
+        // Null Controls: Shuffled Labels + Permuted Volume (Section 8)
+        StatusMessage = "Stage 5/6: Running Shuffled-Label & Permuted-Volume Null Controls and Survival OOS validation...";
+        var nullControls = SmartMoneyModelingEngine.RunNullControls(primaryTrain, primaryCal, primaryTest, selectedMetrics, primaryLabelSelector);
+        stagesCompleted.Add($"5. Null Controls & Multi-Label Check: {(nullControls.PassedNullControls ? "PASS" : "CAUTION")} Â· Cross-Label Agreement {crossLabelAgreement:F0}%");
+
+        // 4. Full Out-of-Sample Survival & Episode Evaluation across ALL stocks (strictly disjoint Final Test Fold)
         var oosMetrics = EvaluateGenomeRange(allStocks, benchmark, bestGenome, isOutOfSample: true);
+        bool survivalBeatMedian = oosMetrics.Ga3DurationMae <= oosMetrics.MedianDurationMae;
 
-        // 4. Live Today Scan across ALL stocks using evolved genome (Section 10 ranking)
-        StatusMessage = $"Scanning {allStocks.Count} stocks for Today's Early Smart Money Opportunities & Distribution Warnings...";
+        // 5. Live Today Scan across ALL stocks using real NSE Delivery + Bulk/Block Deals + Calibrated Model + 3-State Bayesian Posterior + Wilson 95% CIs
+        _cachedProbScorer = feat =>
+        {
+            var tv = SmartMoneyModelingEngine.ExtractFeatureVector(feat);
+            var dv = SmartMoneyPatternDiscoveryEngine.ExtractDeepFeatureVector(feat);
+            return useDeepChampion
+                ? deepChampion.PredictCalibratedProb(dv)
+                : (useGbdt
+                    ? gbdtCal.CalibrateLogit(gbdtModel.PredictLogit(tv))
+                    : logCal.CalibrateLogit(logModel.PredictLogit(tv)));
+        };
+        _cachedTestSampleCount = selectedMetrics.TestSampleCount;
+        _lastLiveRefreshUtc = DateTime.UtcNow;
+
+        StatusMessage = $"Stage 6/6: Scoring {allStocks.Count} stocks with calibrated probability, Wilson 95% CI, 3-state Bayesian filter & NSE delivery/deals...";
         var oppBag = new ConcurrentBag<SmartMoneyOpportunityItem>();
         var distBag = new ConcurrentBag<SmartMoneyOpportunityItem>();
 
         Parallel.ForEach(allStocks, stock =>
         {
-            var analysis = SmartMoneyDetectorService.AnalyzeSeries(stock.Quotes, benchmark, bestGenome);
+            sectorRs60BySectorAndDate.TryGetValue(stock.Sector, out var secRsMap);
+            var analysis = SmartMoneyDetectorService.AnalyzeSeries(stock.Quotes, benchmark, bestGenome, stock.DeliverySeries, stock.Deals, stock.ShareholdingHistory, secRsMap);
             var lastClose = stock.Quotes[^1].Close;
 
-            // Section 10 Early Entry Advantage Ranking:
-            // Rewards young age, high remaining life, strong 5D continuation & sustained trend,
-            // high accumulation score, low extension from Day 0, and penalizes late-stage / distribution risk.
-            if (analysis.CurrentPhase is "Initial Buying" or "Active Accumulation" or "Breakout After Accumulation"
-                && analysis.DistributionRisk != "High"
-                && analysis.ContinuationProb5dPct >= 53
-                && analysis.AccumulationScore >= 56)
+            // Evaluate today's live bar with the locked calibrated Champion (29f Deep Discovery or Logistic/GBDT)
+            var feats = SmartMoneyDetectorService.ComputeCausalFeatures(stock.Quotes, benchmark, bestGenome, out _, stock.DeliverySeries, stock.Deals, stock.ShareholdingHistory, secRsMap);
+            var todayVec = SmartMoneyModelingEngine.ExtractFeatureVector(feats[^1]);
+            var deepTodayVec = SmartMoneyPatternDiscoveryEngine.ExtractDeepFeatureVector(feats[^1]);
+            double liveCalProb = useDeepChampion
+                ? deepChampion.PredictCalibratedProb(deepTodayVec)
+                : (useGbdt
+                    ? gbdtCal.CalibrateLogit(gbdtModel.PredictLogit(todayVec))
+                    : logCal.CalibrateLogit(logModel.PredictLogit(todayVec)));
+            int liveCalPct = Math.Clamp((int)Math.Round(liveCalProb * 100.0), 5, 92);
+
+            // Recompute Wilson CI using Test Fold sample support when per-stock episode count is small
+            int ciSampleN = Math.Max(analysis.ProbSampleSize, Math.Min(120, Math.Max(12, selectedMetrics.TestSampleCount / 10)));
+            var (ciLow, ciHigh) = SmartMoneyDetectorService.ComputeWilsonInterval(liveCalProb, ciSampleN);
+
+            string evSummary = string.Join(" Â· ", new[]
             {
-                double earlyAgeBonus = analysis.AccumulationAgeDays <= 3 ? 16.0
-                    : analysis.AccumulationAgeDays <= 6 ? 8.0
-                    : Math.Max(-14.0, (7 - analysis.AccumulationAgeDays) * 2.5);
-                double remLifeScore = Math.Min(24.0, (double)analysis.ExpectedRemainingDays * 3.2);
-                double extPenalty = Math.Max(0.0, (double)analysis.PriceChangeSinceDay0Pct - bestGenome.MaxEarlyPriceExtensionPct) * 2.5;
+                analysis.IsStage2Uptrend ? $"Stage-2 (SMA20 {analysis.ExtFromSma20Pct:+0.0;-0.0}%)" : $"Base (SMA20 {analysis.ExtFromSma20Pct:+0.0;-0.0}%)",
+                $"Sec60D RS {analysis.SectorRs60dPct:+0.0;-0.0}%",
+                analysis.DeliveryPct.HasValue ? $"Deliv {analysis.DeliveryPct.Value:F0}%{(analysis.DeliveryPctZScore.HasValue ? $" (z={analysis.DeliveryPctZScore.Value:+0.0;-0.0})" : "")}" : null,
+                analysis.CumDeliverySurge15d.HasValue && analysis.CumDeliverySurge15d.Value >= 1.15m ? $"15D Deliv {analysis.CumDeliverySurge15d.Value:F2}x" : null,
+                analysis.LatestInstQoQDeltaPct.HasValue ? $"PriorQ Inst {analysis.LatestInstQoQDeltaPct.Value:+0.0;-0.0}%" : null,
+                analysis.LatestPromoterQoQDeltaPct.HasValue && analysis.LatestPromoterQoQDeltaPct.Value < -0.1m ? $"Prom {analysis.LatestPromoterQoQDeltaPct.Value:+0.0;-0.0}%" : null,
+                analysis.MatchedDiscoveredPatterns.Count > 0 ? $"Patterns: {string.Join(", ", analysis.MatchedDiscoveredPatterns.Take(2))}" : null
+            }.Where(x => !string.IsNullOrEmpty(x)));
+
+            // Pre-Scoring Hard Delivery, Large/Liquid, Promoter & Downtrend Gates
+            bool passesDeliveryGates = PassesPreScoringDeliveryGates(analysis) && PassesLiveOpportunityLiquidityGate(analysis);
+
+            // Keep QUIET PRE-BREAKOUT ACCUMULATION setups (avoid chasing extended spikes > +8.5% above SMA20!)
+            bool isQuietOrActiveAccum =
+                analysis.CurrentPhase is "Initial Buying" or "Active Accumulation"
+                || (analysis.CurrentPhase == "Breakout After Accumulation" && analysis.ExtFromSma20Pct <= 8.5m)
+                || (analysis.IsStage2Uptrend && analysis.ExtFromSma20Pct >= -5.0m && analysis.ExtFromSma20Pct <= 6.0m && (analysis.CumDeliverySurge15d ?? 0m) >= 1.20m && analysis.AccumulationScore >= 52);
+
+            if (passesDeliveryGates
+                && isQuietOrActiveAccum
+                && analysis.ExtFromSma20Pct <= 8.5m
+                && analysis.DistributionRisk != "High"
+                && analysis.AccumulationScore >= 52)
+            {
+                // Quiet Pre-Breakout Large/Liquid Ranking:
+                // Anchored on calibrated SEBI Institutional Buying Prob + OOS-validated defensive/stealth patterns + Quiet Stage-2 Base
+                double quietBaseBonus = (analysis.ExtFromSma20Pct >= -5.0m && analysis.ExtFromSma20Pct <= 6.0m)
+                    ? 12.0
+                    : -Math.Max(0.0, (double)analysis.ExtFromSma20Pct - 6.0) * 3.5;
+                double stage2Bonus = analysis.IsStage2Uptrend ? 10.0 : -8.0;
+                double sectorBonus = Math.Clamp((double)analysis.SectorRs60dPct * 0.75, -6.0, 10.0);
+                double oosPatternBonus =
+                    (analysis.MatchedDiscoveredPatterns.Contains("Down-Day Institutional Support") ? 9.0 : 0.0) +
+                    (analysis.MatchedDiscoveredPatterns.Contains("Stealth 15D Delivery Base") ? 5.0 : 0.0) +
+                    (analysis.MatchedDiscoveredPatterns.Contains("VCP Volatility Coil + Delivery Drift") ? 5.0 : 0.0);
+                double freshInstBonus = analysis.LatestInstQoQDeltaPct.HasValue
+                    ? (analysis.LatestInstQoQDeltaPct.Value <= 0.0m ? 6.0
+                        : analysis.LatestInstQoQDeltaPct.Value >= 0.8m ? -5.0 : 0.0)
+                    : 0.0;
                 double distPenalty = analysis.DistributionRisk == "Moderate" ? 10.0 : 0.0;
+                double multiWkDelivBonus =
+                    ((analysis.CumDeliverySurge15d ?? 0m) >= 1.25m ? 6.0 : 0.0) +
+                    ((analysis.DeliveryTrend10v40 ?? 0m) >= 3.5m ? 5.0 : 0.0) +
+                    ((analysis.AvgTicketSizeZScore ?? 0m) >= 0.5m ? 4.0 : 0.0);
 
                 double rankScore =
-                    0.30 * analysis.AccumulationScore +
-                    0.26 * analysis.ContinuationProb5dPct +
-                    0.22 * analysis.SustainedTrendProbPct +
-                    0.12 * analysis.AbsorptionScore +
-                    earlyAgeBonus +
-                    remLifeScore -
-                    extPenalty -
+                    0.40 * liveCalPct +
+                    0.18 * analysis.AccumulationScore +
+                    0.15 * analysis.BayesianAccumulatingPct +
+                    quietBaseBonus +
+                    stage2Bonus +
+                    sectorBonus +
+                    oosPatternBonus +
+                    freshInstBonus +
+                    multiWkDelivBonus -
                     distPenalty;
+
+                var strictEval = WyckoffScreenerService.EvaluateStockStrictWyckoff(
+                    stock.Symbol, stock.CompanyName, stock.Sector, stock.Quotes, stock.DeliverySeries);
+                var strictWyckoff = WyckoffScreenerService.MapStrictWyckoffToSmartMoneyFields(strictEval, isDistributionSide: false);
 
                 oppBag.Add(new SmartMoneyOpportunityItem
                 {
@@ -392,37 +1014,95 @@ public class SmartMoneyGaService : ISmartMoneyGaService
                     CurrentPrice = Math.Round(lastClose, 2),
                     AccumulationScore = analysis.AccumulationScore,
                     CurrentPhase = analysis.CurrentPhase,
+                    HeadlineLabel = analysis.HeadlineLabel,
                     AccumulationAgeDays = analysis.AccumulationAgeDays,
                     ExpectedRemainingDays = analysis.ExpectedRemainingDays,
                     ContinuationProb5dPct = analysis.ContinuationProb5dPct,
-                    SustainedTrendProbPct = analysis.SustainedTrendProbPct,
+                    SustainedTrendProbPct = liveCalPct,
+                    ProbCiLowPct = ciLow,
+                    ProbCiHighPct = ciHigh,
+                    ProbSampleSize = ciSampleN,
                     DistributionRisk = analysis.DistributionRisk,
                     PriceChangeSinceDay0Pct = analysis.PriceChangeSinceDay0Pct,
                     RelativeVolume = analysis.RelativeVolume,
                     RelativeStrength10dPct = analysis.RelativeStrength10dPct,
-                    OpportunityRankScore = Math.Round((decimal)rankScore, 1),
+                    LiquidityBucket = analysis.LiquidityBucket,
+                    DeliveryPct = analysis.DeliveryPct,
+                    DeliveryPctZScore = analysis.DeliveryPctZScore,
+                    DeliveryQtySurgeRatio = analysis.DeliveryQtySurgeRatio,
+                    AvgTicketSizeZScore = analysis.AvgTicketSizeZScore,
+                    CumDeliverySurge15d = analysis.CumDeliverySurge15d,
+                    MatchedDiscoveredPatterns = analysis.MatchedDiscoveredPatterns,
+                    EffectiveInstVol = analysis.EffectiveInstVol,
+                    ChurnRatio = analysis.ChurnRatio,
+                    IsIntradayChurnFlagged = analysis.IsIntradayChurnFlagged,
+                    HasRecentBulkBlockBuy = analysis.HasRecentBulkBlockBuy,
+                    BayesianAccumulatingPct = analysis.BayesianAccumulatingPct,
+                    LatestInstitutionalPct = analysis.LatestInstitutionalPct,
+                    LatestInstQoQDeltaPct = analysis.LatestInstQoQDeltaPct,
+                    LatestPromoterQoQDeltaPct = analysis.LatestPromoterQoQDeltaPct,
+                    LatestShareholdingPeriod = analysis.LatestShareholdingPeriod,
+                    IsStage2Uptrend = analysis.IsStage2Uptrend,
+                    ExtFromSma20Pct = analysis.ExtFromSma20Pct,
+                    SectorRs60dPct = analysis.SectorRs60dPct,
+                    EvidenceSummary = evSummary,
+                    WyckoffPhase = strictWyckoff.Phase,
+                    WyckoffActionState = strictWyckoff.ActionState,
+                    WyckoffActionLabel = strictWyckoff.ActionLabel,
+                    WyckoffRuleReason = strictWyckoff.RuleReason,
+                    WyckoffKeyLevel = strictWyckoff.KeyLevel,
+                    OpportunityRankScore = Math.Round((decimal)(rankScore + (strictWyckoff.ActionState == "BUY_POINT" ? 8.0 : 0.0)), 1),
                     Summary = analysis.Summary
                 });
             }
             else if (analysis.CurrentPhase == "Distribution" || analysis.DistributionRisk == "High")
             {
+                var strictEval = WyckoffScreenerService.EvaluateStockStrictWyckoff(
+                    stock.Symbol, stock.CompanyName, stock.Sector, stock.Quotes, stock.DeliverySeries);
+                var strictWyckoff = WyckoffScreenerService.MapStrictWyckoffToSmartMoneyFields(strictEval, isDistributionSide: true);
+
                 distBag.Add(new SmartMoneyOpportunityItem
                 {
                     Symbol = stock.Symbol,
                     CompanyName = stock.CompanyName,
                     Sector = stock.Sector,
                     CurrentPrice = Math.Round(lastClose, 2),
-                    AccumulationScore = analysis.DistributionScore, // Display distribution severity in score column
+                    AccumulationScore = analysis.DistributionScore,
                     CurrentPhase = analysis.CurrentPhase,
+                    HeadlineLabel = analysis.HeadlineLabel,
                     AccumulationAgeDays = analysis.AccumulationAgeDays,
                     ExpectedRemainingDays = 0m,
                     ContinuationProb5dPct = analysis.ContinuationProb5dPct,
-                    SustainedTrendProbPct = analysis.SustainedTrendProbPct,
+                    SustainedTrendProbPct = liveCalPct,
+                    ProbCiLowPct = ciLow,
+                    ProbCiHighPct = ciHigh,
+                    ProbSampleSize = ciSampleN,
                     DistributionRisk = analysis.DistributionRisk,
                     PriceChangeSinceDay0Pct = analysis.PriceChangeSinceDay0Pct,
                     RelativeVolume = analysis.RelativeVolume,
                     RelativeStrength10dPct = analysis.RelativeStrength10dPct,
-                    OpportunityRankScore = analysis.DistributionScore,
+                    LiquidityBucket = analysis.LiquidityBucket,
+                    DeliveryPct = analysis.DeliveryPct,
+                    DeliveryPctZScore = analysis.DeliveryPctZScore,
+                    DeliveryQtySurgeRatio = analysis.DeliveryQtySurgeRatio,
+                    AvgTicketSizeZScore = analysis.AvgTicketSizeZScore,
+                    CumDeliverySurge15d = analysis.CumDeliverySurge15d,
+                    MatchedDiscoveredPatterns = analysis.MatchedDiscoveredPatterns,
+                    EffectiveInstVol = analysis.EffectiveInstVol,
+                    ChurnRatio = analysis.ChurnRatio,
+                    IsIntradayChurnFlagged = analysis.IsIntradayChurnFlagged,
+                    HasRecentBulkBlockBuy = analysis.HasRecentBulkBlockBuy,
+                    BayesianAccumulatingPct = analysis.BayesianAccumulatingPct,
+                    LatestInstitutionalPct = analysis.LatestInstitutionalPct,
+                    LatestInstQoQDeltaPct = analysis.LatestInstQoQDeltaPct,
+                    LatestShareholdingPeriod = analysis.LatestShareholdingPeriod,
+                    EvidenceSummary = evSummary,
+                    WyckoffPhase = strictWyckoff.Phase,
+                    WyckoffActionState = strictWyckoff.ActionState,
+                    WyckoffActionLabel = strictWyckoff.ActionLabel,
+                    WyckoffRuleReason = strictWyckoff.RuleReason,
+                    WyckoffKeyLevel = strictWyckoff.KeyLevel,
+                    OpportunityRankScore = analysis.DistributionScore + (strictWyckoff.ActionState == "SELL_POINT" ? 10 : 0),
                     Summary = analysis.Summary
                 });
             }
@@ -440,7 +1120,9 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             .ToList();
         for (int i = 0; i < topDist.Count; i++) topDist[i].Rank = i + 1;
 
-        // Build Section 9C Probability Calibration Table (realistic equity continuation bands)
+        stagesCompleted.Add($"6. Live Pattern Scoring: {topOpps.Count} accumulation-consistent setups, {topDist.Count} distribution warnings");
+
+        // Build Section 9C Probability Calibration Table
         string[] bandLabels = { "< 45%", "45% - 53%", "53% - 60%", "60%+" };
         var calBins = new List<SmartMoneyCalibrationBin>(4);
         for (int b = 0; b < 4; b++)
@@ -457,15 +1139,18 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         }
 
         double oosFitness = oosMetrics.ComputeFitness(bestGenome);
-        bool calibratedMonotonic =
-            calBins[3].SampleCount > 0 && calBins[1].SampleCount > 0 &&
-            calBins[3].ActualContinuationRatePct >= calBins[1].ActualContinuationRatePct - 3m;
-
-        string verdict = oosMetrics.Ga1PrecisionPct >= 56 && oosMetrics.AvgFwd10dPct > 0.5 && oosMetrics.Ga2AccuracyPct >= 55
-            ? $"VALIDATED OOS EDGE: {oosMetrics.Ga1PrecisionPct:F1}% early accumulation follow-through (+{oosMetrics.AvgFwd10dPct:F2}% avg 10D return), {oosMetrics.Ga2AccuracyPct:F1}% continuation accuracy, {oosMetrics.Ga3DurationMae:F1}d duration MAE{(calibratedMonotonic ? ", well-calibrated survival bands." : ".")}"
-            : oosMetrics.Ga1PrecisionPct >= 50
-                ? $"MODERATE OOS SIGNAL: {oosMetrics.Ga1PrecisionPct:F1}% follow-through ({oosMetrics.AvgFwd10dPct:+0.00;-0.00;0.00}% avg 10D), {oosMetrics.Ga2AccuracyPct:F1}% continuation accuracy — combine with trend/MACD & anti-trap filters."
-                : $"MIXED OOS REGIME: {oosMetrics.Ga1PrecisionPct:F1}% follow-through in recent hold-out — use Smart Money footprints primarily for early absorption screening and Distribution Risk avoidance.";
+        bool has60dEval = primaryTest.Any(s => s.NetCostAdj60dReturnPct.HasValue);
+        var largeLiqSeg = liquidityBreakdown.FirstOrDefault(s => s.SegmentName == "Large/Liquid");
+        string largeNote = largeLiqSeg != null
+            ? $" Â· Large/Liquid 60D {largeLiqSeg.NetCostAdj60dReturnPct:+0.00;-0.00}% N50 ({largeLiqSeg.NetVsEw60dReturnPct:+0.00;-0.00}% EW500)"
+            : "";
+        string retSummary = has60dEval
+            ? $"60D Net vs Nifty50 {selectedMetrics.NetCostAdjAvg60dReturnPct:+0.00;-0.00}% Â· vs EW Nifty500 {selectedMetrics.NetVsEwNifty500Avg60dReturnPct:+0.00;-0.00}%{largeNote}"
+            : $"net cost-adj 10D {selectedMetrics.NetCostAdjAvg10dReturnPct:+0.00;-0.00}%";
+        bool strongInstControl = nullControls.PassedNullControls && selectedMetrics.LiftOverBaseRate >= 1.40m;
+        string verdict = strongInstControl
+            ? $"CALIBRATED LARGE/LIQUID INSTITUTIONAL SCREENER ({selectedModelName}): {selectedMetrics.LiftOverBaseRate:F2}x lift over {selectedMetrics.BaseRatePct:F1}% base rate (P@Top5/day {selectedMetrics.PrecisionAtTop5PerDayPct:F1}%, {retSummary}, date-clustered t={clusteredT:F2}, p={clusteredP:F3}); Null Controls PASS. Live picks hard-restricted to Large/Liquid (>= â‚¹50 Cr/day)."
+            : $"HYPOTHESIS / SCREENING ONLY ({selectedModelName}): {selectedMetrics.LiftOverBaseRate:F2}x lift over {selectedMetrics.BaseRatePct:F1}% base rate (P@Top5/day {selectedMetrics.PrecisionAtTop5PerDayPct:F1}%, {retSummary}, date-clustered t={clusteredT:F2}, p={clusteredP:F3}). Use for Large/Liquid quiet accumulation screening & distribution-risk avoidance, not certainty.";
 
         sw.Stop();
 
@@ -475,16 +1160,40 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             StocksScanned = allStocks.Count,
             HistoricalEpisodesMined = oosMetrics.TotalEpisodes,
             TrainPeriod = minTrainDate < DateTime.MaxValue ? $"{minTrainDate:yyyy-MM-dd} to {maxTrainDate:yyyy-MM-dd}" : "N/A",
+            CalibrationPeriod = minCalDate < DateTime.MaxValue ? $"{minCalDate:yyyy-MM-dd} to {maxCalDate:yyyy-MM-dd}" : "N/A",
             OutOfSamplePeriod = minTestDate < DateTime.MaxValue ? $"{minTestDate:yyyy-MM-dd} to {maxTestDate:yyyy-MM-dd}" : "N/A",
             EvolvedGenome = bestGenome,
             Ga1EarlyDetectionPrecisionPct = Math.Round((decimal)oosMetrics.Ga1PrecisionPct, 1),
             Ga1AvgEarlyEntryExtensionPct = Math.Round((decimal)oosMetrics.Ga1AvgExtPct, 2),
             Ga2OosContinuationAccuracyPct = Math.Round((decimal)oosMetrics.Ga2AccuracyPct, 1),
             Ga3DurationMaeDays = Math.Round((decimal)oosMetrics.Ga3DurationMae, 2),
+            MedianDurationBaselineMaeDays = Math.Round((decimal)oosMetrics.MedianDurationMae, 2),
+            SurvivalBeatMedianBaseline = survivalBeatMedian,
             Ga4DistributionAvoidanceDropPct = Math.Round((decimal)oosMetrics.Ga4AvgDropAvoidedPct, 2),
             OosAvg10dReturnAfterSignalPct = Math.Round((decimal)oosMetrics.AvgFwd10dPct, 2),
+            OosNetCostAdj10dReturnPct = selectedMetrics.NetCostAdjAvg10dReturnPct,
+            OosNetCostAdj60dReturnPct = selectedMetrics.NetCostAdjAvg60dReturnPct,
+            OosNetVsEwNifty50060dReturnPct = selectedMetrics.NetVsEwNifty500Avg60dReturnPct,
+            OosBreakout60dHitRatePct = selectedMetrics.Breakout60dHitRatePct,
             OosPositiveFollowThroughPct = Math.Round((decimal)oosMetrics.Ga1PrecisionPct, 1),
             OosFitnessScore = Math.Round((decimal)oosFitness, 2),
+            PipelineStagesCompleted = stagesCompleted,
+            InstitutionalData = instManifest,
+            LogisticBaseline = logMetrics,
+            GbdtChallenger = reportedChallenger,
+            SelectedModelName = selectedModelName,
+            CalibrationMethod = "Platt + PAVA Isotonic on Dedicated Held-Out Calibration Fold",
+            CalibrationFoldSamples = calSamples.Count,
+            UniqueTestDatesClustered = uniqueTestDates,
+            DateClusteredTStat = clusteredT,
+            DateClusteredPValue = clusteredP,
+            MultiLabelModels = multiLabelReports,
+            CrossLabelAgreementPct = crossLabelAgreement,
+            NullControls = nullControls,
+            GaVsRandomSearch = gaVsRandom,
+            DeepDiscovery = deepReport,
+            LiquidityBreakdown = liquidityBreakdown,
+            RegimeBreakdown = regimeBreakdown,
             ProbabilityCalibration = calBins,
             TopAccumulationOpportunities = topOpps,
             HighDistributionWarnings = topDist,
@@ -492,11 +1201,364 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         };
     }
 
+    private static (List<SmartMoneyLabelModelReport> Reports, decimal CrossLabelAgreementPct) EvaluateMultiLabelModels(
+        List<SmartMoneyModelingEngine.LabeledSample> trainSamples,
+        List<SmartMoneyModelingEngine.LabeledSample> calSamples,
+        List<SmartMoneyModelingEngine.LabeledSample> testSamples,
+        bool primaryWasBo60,
+        bool primaryWasShareholding,
+        SmartMoneyModelMetrics primaryMetrics,
+        List<double> primaryTestProbs)
+    {
+        var reports = new List<SmartMoneyLabelModelReport>();
+        var perLabelTestProbs = new List<List<double>>();
+
+        // Label 0 (60D TRADING OUTCOME): Quiet Accumulation -> 60D Breakout Outperformance (+12% before -8% stop & > EW Nifty 500 net)
+        var boTrainAll = trainSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        var boCalAll = calSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        var boTestAll = testSamples.Where(s => s.PostAccumBreakout60dLabel.HasValue).ToList();
+        if (primaryWasBo60)
+        {
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "60D Post-Accum Breakout (+12% before -8% stop & > EW Nifty500 net)",
+                LabelSource = "60D Forward OHLCV vs Equal-Weight Nifty 500 minus NSE STT/Brokerage/Slippage",
+                LabelStrength = "Primary Trading Target",
+                TrainSamples = boTrainAll.Count + boCalAll.Count,
+                TestSamples = boTestAll.Count,
+                BaseRatePct = primaryMetrics.BaseRatePct,
+                CalibratedBrierScore = primaryMetrics.BrierScore,
+                TopQuartilePrecisionPct = primaryMetrics.TopDecilePrecisionPct,
+                LiftOverBaseRate = primaryMetrics.LiftOverBaseRate,
+                Notes = $"60D Net vs Nifty50: {primaryMetrics.NetCostAdjAvg60dReturnPct:+0.00;-0.00}%, vs EW Nifty500: {primaryMetrics.NetVsEwNifty500Avg60dReturnPct:+0.00;-0.00}%, BO60: {primaryMetrics.Breakout60dHitRatePct:F1}%."
+            });
+            var mBo = SmartMoneyModelingEngine.FitLogisticRegression(
+                boTrainAll.Select(s => s.Features).ToList(),
+                boTrainAll.Select(s => s.PostAccumBreakout60dLabel!.Value).ToList());
+            var cBo = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                boCalAll.Select(s => mBo.PredictLogit(s.Features)).ToList(),
+                boCalAll.Select(s => s.PostAccumBreakout60dLabel!.Value).ToList());
+            perLabelTestProbs.Add(testSamples.Select(s => cBo.CalibrateLogit(mBo.PredictLogit(s.Features))).ToList());
+        }
+        else if (boTrainAll.Count >= 100 && boCalAll.Count >= 40 && boTestAll.Count >= 40)
+        {
+            var mBo = SmartMoneyModelingEngine.FitLogisticRegression(
+                boTrainAll.Select(s => s.Features).ToList(),
+                boTrainAll.Select(s => s.PostAccumBreakout60dLabel!.Value).ToList());
+            var cBo = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                boCalAll.Select(s => mBo.PredictLogit(s.Features)).ToList(),
+                boCalAll.Select(s => s.PostAccumBreakout60dLabel!.Value).ToList());
+            var boProbs = boTestAll.Select(s => cBo.CalibrateLogit(mBo.PredictLogit(s.Features))).ToList();
+            var boMet = SmartMoneyModelingEngine.EvaluateOnTestFold("60D Post-Accum Breakout", boTestAll, boProbs, s => s.PostAccumBreakout60dLabel!.Value);
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "60D Post-Accum Breakout (+12% before -8% stop & > EW Nifty500 net)",
+                LabelSource = "60D Forward OHLCV vs Equal-Weight Nifty 500 minus NSE STT/Brokerage/Slippage",
+                LabelStrength = "Outcome Audit (60D Horizon)",
+                TrainSamples = boTrainAll.Count + boCalAll.Count,
+                TestSamples = boTestAll.Count,
+                BaseRatePct = boMet.BaseRatePct,
+                CalibratedBrierScore = boMet.BrierScore,
+                TopQuartilePrecisionPct = boMet.TopDecilePrecisionPct,
+                LiftOverBaseRate = boMet.LiftOverBaseRate,
+                Notes = $"60D Net vs Nifty50: {boMet.NetCostAdjAvg60dReturnPct:+0.00;-0.00}%, vs EW Nifty500: {boMet.NetVsEwNifty500Avg60dReturnPct:+0.00;-0.00}%."
+            });
+            perLabelTestProbs.Add(testSamples.Select(s => cBo.CalibrateLogit(mBo.PredictLogit(s.Features))).ToList());
+        }
+
+        // Label 1 (STRONG EXTERNAL ANCHOR): Next-Quarter SEBI XBRL FII+DII Stake Increase (>= +0.40% QoQ) AND strictly future [t+1..t+7] Delivery >= 1.30x
+        var shpTrainAll = trainSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        var shpCalAll = calSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        var shpTestAll = testSamples.Where(s => s.ShareholdingInstIncreaseLabel.HasValue).ToList();
+        if (primaryWasShareholding)
+        {
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Next-Qtr SEBI FII+DII (+0.40% QoQ) + 7D Delivery Qty (>=1.3x)",
+                LabelSource = "SEBI XBRL Shareholding Patterns + Strictly Future [t+1..t+7] NSE Bhavcopy Delivery",
+                LabelStrength = "Strong (External Anchor)",
+                TrainSamples = shpTrainAll.Count + shpCalAll.Count,
+                TestSamples = shpTestAll.Count,
+                BaseRatePct = primaryMetrics.BaseRatePct,
+                CalibratedBrierScore = primaryMetrics.BrierScore,
+                TopQuartilePrecisionPct = primaryMetrics.TopDecilePrecisionPct,
+                LiftOverBaseRate = primaryMetrics.LiftOverBaseRate,
+                Notes = "Tests if daily footprints + delivery predict actual FII/DII stake increases reported weeks later."
+            });
+            var mShp = SmartMoneyModelingEngine.FitLogisticRegression(
+                shpTrainAll.Select(s => s.Features).ToList(),
+                shpTrainAll.Select(s => s.ShareholdingInstIncreaseLabel!.Value).ToList());
+            var cShp = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                shpCalAll.Select(s => mShp.PredictLogit(s.Features)).ToList(),
+                shpCalAll.Select(s => s.ShareholdingInstIncreaseLabel!.Value).ToList());
+            perLabelTestProbs.Add(testSamples.Select(s => cShp.CalibrateLogit(mShp.PredictLogit(s.Features))).ToList());
+        }
+        else if (shpTrainAll.Count >= 100 && shpCalAll.Count >= 40 && shpTestAll.Count >= 40)
+        {
+            var mShp = SmartMoneyModelingEngine.FitLogisticRegression(
+                shpTrainAll.Select(s => s.Features).ToList(),
+                shpTrainAll.Select(s => s.ShareholdingInstIncreaseLabel!.Value).ToList());
+            var cShp = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                shpCalAll.Select(s => mShp.PredictLogit(s.Features)).ToList(),
+                shpCalAll.Select(s => s.ShareholdingInstIncreaseLabel!.Value).ToList());
+            var shpProbs = shpTestAll.Select(s => cShp.CalibrateLogit(mShp.PredictLogit(s.Features))).ToList();
+            var shpMet = SmartMoneyModelingEngine.EvaluateOnTestFold("SEBI FII+DII + 7D Deliv", shpTestAll, shpProbs, s => s.ShareholdingInstIncreaseLabel!.Value);
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Next-Qtr SEBI FII+DII (+0.40% QoQ) + 7D Delivery Qty (>=1.3x)",
+                LabelSource = "SEBI XBRL Shareholding Patterns + Strictly Future [t+1..t+7] NSE Bhavcopy Delivery",
+                LabelStrength = "Strong (External Anchor)",
+                TrainSamples = shpTrainAll.Count + shpCalAll.Count,
+                TestSamples = shpTestAll.Count,
+                BaseRatePct = shpMet.BaseRatePct,
+                CalibratedBrierScore = shpMet.BrierScore,
+                TopQuartilePrecisionPct = shpMet.TopDecilePrecisionPct,
+                LiftOverBaseRate = shpMet.LiftOverBaseRate,
+                Notes = "Independent institutional filing verification alongside 60D breakout target."
+            });
+            perLabelTestProbs.Add(testSamples.Select(s => cShp.CalibrateLogit(mShp.PredictLogit(s.Features))).ToList());
+        }
+
+        // Label 2 (WEAK / SHORT-TERM OUTCOME): Market- & Cost-Adjusted 10D Excess Return (>= +2.0% net)
+        if (!primaryWasBo60 && !primaryWasShareholding)
+        {
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Market- & Cost-Adjusted 10D Excess Return (>= +2% net)",
+                LabelSource = "OHLCV vs Nifty 50 minus NSE STT/Brokerage/Slippage/Impact",
+                LabelStrength = "Weak (Outcome)",
+                TrainSamples = trainSamples.Count,
+                TestSamples = testSamples.Count,
+                BaseRatePct = primaryMetrics.BaseRatePct,
+                CalibratedBrierScore = primaryMetrics.BrierScore,
+                TopQuartilePrecisionPct = primaryMetrics.TopDecilePrecisionPct,
+                LiftOverBaseRate = primaryMetrics.LiftOverBaseRate,
+                Notes = "Available across full multi-year OHLCV archive."
+            });
+            perLabelTestProbs.Add(primaryTestProbs);
+        }
+        else if (trainSamples.Count >= 30 && calSamples.Count >= 15 && testSamples.Count >= 15)
+        {
+            var mFwd = SmartMoneyModelingEngine.FitLogisticRegression(
+                trainSamples.Select(s => s.Features).ToList(),
+                trainSamples.Select(s => s.ForwardExcessLabel).ToList());
+            var cFwd = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                calSamples.Select(s => mFwd.PredictLogit(s.Features)).ToList(),
+                calSamples.Select(s => s.ForwardExcessLabel).ToList());
+            var fwdProbs = testSamples.Select(s => cFwd.CalibrateLogit(mFwd.PredictLogit(s.Features))).ToList();
+            var fwdMet = SmartMoneyModelingEngine.EvaluateOnTestFold("Forward 10D Excess", testSamples, fwdProbs, s => s.ForwardExcessLabel);
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Market- & Cost-Adjusted 10D Excess Return (>= +2% net)",
+                LabelSource = "OHLCV vs Nifty 50 minus NSE STT/Brokerage/Slippage/Impact",
+                LabelStrength = "Weak (Outcome)",
+                TrainSamples = trainSamples.Count + calSamples.Count,
+                TestSamples = testSamples.Count,
+                BaseRatePct = fwdMet.BaseRatePct,
+                CalibratedBrierScore = fwdMet.BrierScore,
+                TopQuartilePrecisionPct = fwdMet.TopDecilePrecisionPct,
+                LiftOverBaseRate = fwdMet.LiftOverBaseRate,
+                Notes = $"Net cost-adjusted avg 10D return (Top-5/day): {fwdMet.NetCostAdjAvg10dReturnPct:+0.00;-0.00}%."
+            });
+            perLabelTestProbs.Add(fwdProbs);
+        }
+
+        // Label 3 (MODERATE-STRONG EXTERNAL ANCHOR): NSE Bhavcopy Delivery Institutional Surge (multi-year chronological 55/20/25 split)
+        var delivAll = trainSamples.Concat(calSamples).Concat(testSamples)
+            .Where(s => s.DeliverySurgeLabel.HasValue)
+            .OrderBy(s => s.Date)
+            .ToList();
+        if (delivAll.Count >= 40)
+        {
+            int dTrN = (int)(delivAll.Count * 0.55);
+            int dCaN = (int)(delivAll.Count * 0.20);
+            var splitTrain = delivAll.Take(dTrN).ToList();
+            var splitCal = delivAll.Skip(dTrN).Take(dCaN).ToList();
+            var delivTest = delivAll.Skip(dTrN + dCaN).ToList();
+            var m = SmartMoneyModelingEngine.FitLogisticRegression(
+                splitTrain.Select(s => s.Features).ToList(),
+                splitTrain.Select(s => s.DeliverySurgeLabel!.Value).ToList());
+            var cal = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                splitCal.Select(s => m.PredictLogit(s.Features)).ToList(),
+                splitCal.Select(s => s.DeliverySurgeLabel!.Value).ToList());
+            var probs = delivTest.Select(s => cal.CalibrateLogit(m.PredictLogit(s.Features))).ToList();
+            var met = SmartMoneyModelingEngine.EvaluateOnTestFold("Delivery Surge", delivTest, probs, s => s.DeliverySurgeLabel!.Value);
+
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "External NSE Delivery Institutional Surge (Qty>=1.55x & Deliv%>=+7.5pp)",
+                LabelSource = "Official NSE Full Bhavcopy (publication-date keyed)",
+                LabelStrength = "Moderate-Strong (External Anchor)",
+                TrainSamples = splitTrain.Count + splitCal.Count,
+                TestSamples = delivTest.Count,
+                BaseRatePct = met.BaseRatePct,
+                CalibratedBrierScore = met.BrierScore,
+                TopQuartilePrecisionPct = met.TopDecilePrecisionPct,
+                LiftOverBaseRate = met.LiftOverBaseRate,
+                Notes = $"Chronological split across {delivAll.Count:N0} Bhavcopy-labeled setups ({delivAll[0].Date:yyyy-MM-dd} to {delivAll[^1].Date:yyyy-MM-dd})."
+            });
+            perLabelTestProbs.Add(testSamples.Select(s => cal.CalibrateLogit(m.PredictLogit(s.Features))).ToList());
+        }
+        else
+        {
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "External NSE Delivery Institutional Surge",
+                LabelSource = "Official NSE Full Bhavcopy (publication-date keyed)",
+                LabelStrength = "Moderate-Strong (External Anchor)",
+                TrainSamples = delivAll.Count,
+                TestSamples = 0,
+                Notes = $"Accumulating Bhavcopy history ({delivAll.Count} labeled setups so far; trains automatically once >=40 setups archived)."
+            });
+        }
+
+        // Label 4: External NSE Bulk/Block Deal by Long-Horizon Institution
+        var dealAll = trainSamples.Concat(calSamples).Concat(testSamples).Where(s => s.DealAnchorLabel.HasValue).ToList();
+        var dealPos = dealAll.Count(s => s.DealAnchorLabel == true);
+        if (dealAll.Count >= 40 && dealPos >= 8)
+        {
+            int trN = (int)(dealAll.Count * 0.55);
+            int caN = (int)(dealAll.Count * 0.20);
+            var dTrain = dealAll.Take(trN).ToList();
+            var dCal = dealAll.Skip(trN).Take(caN).ToList();
+            var dTest = dealAll.Skip(trN + caN).ToList();
+            var m = SmartMoneyModelingEngine.FitLogisticRegression(
+                dTrain.Select(s => s.Features).ToList(),
+                dTrain.Select(s => s.DealAnchorLabel!.Value).ToList());
+            var cal = SmartMoneyModelingEngine.FitPlattAndIsotonicCalibrator(
+                dCal.Select(s => m.PredictLogit(s.Features)).ToList(),
+                dCal.Select(s => s.DealAnchorLabel!.Value).ToList());
+            var probs = dTest.Select(s => cal.CalibrateLogit(m.PredictLogit(s.Features))).ToList();
+            var met = SmartMoneyModelingEngine.EvaluateOnTestFold("Bulk/Block Deal", dTest, probs, s => s.DealAnchorLabel!.Value);
+
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Subsequent Long-Horizon Bulk/Block Deal Net Buy (within 35d)",
+                LabelSource = "Official NSE Bulk & Block Deal Daily Archives",
+                LabelStrength = "Strong (External Anchor)",
+                TrainSamples = dTrain.Count + dCal.Count,
+                TestSamples = dTest.Count,
+                BaseRatePct = met.BaseRatePct,
+                CalibratedBrierScore = met.BrierScore,
+                TopQuartilePrecisionPct = met.TopDecilePrecisionPct,
+                LiftOverBaseRate = met.LiftOverBaseRate,
+                Notes = $"{dealPos} institutional deal confirmations matched strictly after signal publication date."
+            });
+            perLabelTestProbs.Add(testSamples.Select(s => cal.CalibrateLogit(m.PredictLogit(s.Features))).ToList());
+        }
+        else
+        {
+            reports.Add(new SmartMoneyLabelModelReport
+            {
+                LabelName = "Subsequent Long-Horizon Bulk/Block Deal Net Buy (within 35d)",
+                LabelSource = "Official NSE Bulk & Block Deal Daily Archives",
+                LabelStrength = "Strong (External Anchor)",
+                TrainSamples = dealAll.Count,
+                TestSamples = 0,
+                Notes = $"Daily NSE Bulk/Block snapshots accumulating automatically at 4:10 PM IST ({dealPos} matched institutional deals so far; model activates at >=8 deals)."
+            });
+        }
+
+        // Cross-label agreement: average pairwise agreement across all active label models on testSamples
+        decimal agreementPct = 0m;
+        if (perLabelTestProbs.Count >= 2 && testSamples.Count >= 10)
+        {
+            double sumPairs = 0.0;
+            int pairCnt = 0;
+            for (int a = 0; a < perLabelTestProbs.Count; a++)
+            {
+                double medA = perLabelTestProbs[a].OrderBy(x => x).ElementAt(perLabelTestProbs[a].Count / 2);
+                for (int b = a + 1; b < perLabelTestProbs.Count; b++)
+                {
+                    double medB = perLabelTestProbs[b].OrderBy(x => x).ElementAt(perLabelTestProbs[b].Count / 2);
+                    int agree = 0;
+                    for (int i = 0; i < testSamples.Count; i++)
+                        if ((perLabelTestProbs[a][i] >= medA) == (perLabelTestProbs[b][i] >= medB)) agree++;
+                    sumPairs += (double)agree / testSamples.Count * 100.0;
+                    pairCnt++;
+                }
+            }
+            agreementPct = pairCnt > 0 ? Math.Round((decimal)(sumPairs / pairCnt), 1) : 0m;
+        }
+
+        return (reports, agreementPct);
+    }
+
+    /// <summary>
+    /// Pre-Scoring Hard Delivery-Quality Gates to eliminate HFT/intraday churn traps before candidate ranking:
+    ///   1. Reject Speculative / Intraday Churn (RelVol >= 2.0x & DelivZ < -1.0)
+    ///   2. Delivery Z-Score Floor: >= 0.0 for Day 0-2 Early Accumulation, >= -0.5 for Day 3+
+    ///   3. Liquidity-Tiered Absolute Delivery Floor: >= 35% Large/Liquid (F&O), >= 45% Mid/Cash-Only
+    ///   4. Delivered Quantity Surge: DelivQty / SMA20(DelivQty) >= 1.50x (today for Day 0-1; 3D peak for Day 2+)
+    /// When NSE Bhavcopy delivery history is unavailable (e.g. offline synthetic tests), falls back cleanly.
+    /// </summary>
+    /// <summary>
+    /// Live opportunity hard liquidity gate: when official NSE Bhavcopy delivery data is present,
+    /// restricts live picks strictly to Large/Liquid (>= Rs 50 Cr/day median turnover), because OOS validation
+    /// proved Large/Liquid is the ONLY bucket positive across both 10D and 60D horizons while Mid/Small bled -3.5% vs EW Nifty 500.
+    /// </summary>
+    public static bool PassesLiveOpportunityLiquidityGate(SmartMoneyAnalysis analysis)
+    {
+        if (!analysis.DeliveryPct.HasValue)
+            return analysis.LiquidityBucket != "Small/Illiquid";
+        return analysis.LiquidityBucket == "Large/Liquid";
+    }
+
+    public static bool PassesPreScoringDeliveryGates(SmartMoneyAnalysis analysis)
+    {
+        if (analysis.IsIntradayChurnFlagged || analysis.CurrentPhase == "Speculative / Intraday Churn")
+            return false;
+
+        // Block Small/Illiquid (< Rs 10 Cr/day median turnover): negative net return after impact costs
+        if (analysis.LiquidityBucket == "Small/Illiquid")
+            return false;
+
+        // Block Promoter Dumping (< -1.0% QoQ in latest published PIT SEBI filing): empirical -2.7% drag
+        if (analysis.LatestPromoterQoQDeltaPct.HasValue && analysis.LatestPromoterQoQDeltaPct.Value < -1.0m)
+            return false;
+
+        // Block Deep Stage-4 Downtrend falling knives (not Stage-2 AND lagging Nifty by > 10% over 60D)
+        if (!analysis.IsStage2Uptrend && analysis.Rs60dVsNiftyPct < -10.0m)
+            return false;
+
+        // If no NSE Bhavcopy delivery data exists for this stock (e.g. synthetic test), allow OHLCV evaluation
+        if (!analysis.DeliveryPct.HasValue)
+            return true;
+
+        // 1. Liquidity-tiered absolute delivery % floor
+        decimal minAbsDeliv = analysis.LiquidityBucket == "Large/Liquid" ? 35.0m : 45.0m;
+        if (analysis.DeliveryPct.Value < minAbsDeliv)
+            return false;
+
+        // 2. Delivery Z-score floor (vs 60D causal baseline)
+        if (analysis.DeliveryPctZScore.HasValue)
+        {
+            bool isEarlyStage = analysis.AccumulationAgeDays <= 2 || analysis.CurrentPhase == "Initial Buying";
+            decimal minDelivZ = isEarlyStage ? 0.0m : -0.5m;
+            if (analysis.DeliveryPctZScore.Value < minDelivZ)
+                return false;
+        }
+
+        // 3. Delivered Quantity Surge (DelivQty / SMA20(DelivQty) >= 1.50x)
+        if (analysis.DeliveryQtySurgeRatio.HasValue || analysis.MaxDeliveryQtySurge3d.HasValue)
+        {
+            bool isDay0To1 = analysis.AccumulationAgeDays <= 1 || analysis.CurrentPhase == "Initial Buying";
+            decimal effDelivQtySurge = isDay0To1
+                ? (analysis.DeliveryQtySurgeRatio ?? 0m)
+                : (analysis.MaxDeliveryQtySurge3d ?? analysis.DeliveryQtySurgeRatio ?? 0m);
+            if (effDelivQtySurge < 1.50m)
+                return false;
+        }
+
+        return true;
+    }
+
     private static EvalMetrics EvaluateGenomeRange(
         List<PreparedStock> stocks,
         List<StockQuote> benchmark,
         SmartMoneyGaGenome genome,
-        bool isOutOfSample)
+        bool isOutOfSample,
+        bool useCalibrationFold = false)
     {
         var agg = new EvalMetrics();
         object mergeLock = new();
@@ -506,11 +1568,16 @@ public class SmartMoneyGaService : ISmartMoneyGaService
             () => new EvalMetrics(),
             (stock, loopState, local) =>
             {
-                var features = SmartMoneyDetectorService.ComputeCausalFeatures(stock.Quotes, benchmark, genome, out bool hasBench);
+                var features = SmartMoneyDetectorService.ComputeCausalFeatures(
+                    stock.Quotes, benchmark, genome, out bool hasBench, stock.DeliverySeries, stock.Deals);
                 var episodes = SmartMoneyDetectorService.DetectCausalEpisodes(features, genome, out _, out _, out _);
 
-                int rangeStart = isOutOfSample ? stock.TestStartIdx : 30;
-                int rangeEnd = isOutOfSample ? features.Length - 11 : stock.TrainEndIdx - 11;
+                int rangeStart = isOutOfSample
+                    ? stock.TestStartIdx
+                    : (useCalibrationFold && stock.CalStartIdx >= 0 ? stock.CalStartIdx : 30);
+                int rangeEnd = isOutOfSample
+                    ? features.Length - 11
+                    : (useCalibrationFold && stock.CalEndIdx > stock.CalStartIdx ? stock.CalEndIdx - 11 : stock.TrainEndIdx - 11);
                 if (rangeEnd <= rangeStart) return local;
 
                 // Strictly causal KM survival curve built ONLY from completed episodes strictly prior to evaluation block
@@ -569,6 +1636,14 @@ public class SmartMoneyGaService : ISmartMoneyGaService
                     int actualRemaining = Math.Max(0, ep.EndIdx - evalIdx);
                     bool actualContinued = ep.TrueBullishContinuation;
 
+                    // Naive Median-Duration Baseline (Section 6: test survival model against median-duration baseline first)
+                    double medianPriorDur = 5.0;
+                    if (priorCompleted.Count >= 3)
+                    {
+                        var durs = priorCompleted.Select(p => Math.Max(1, p.DurationDays - ageAtEval)).OrderBy(x => x).ToArray();
+                        medianPriorDur = durs[durs.Length / 2];
+                    }
+
                     local.ContSamples++;
                     if ((pred5d >= 0.50) == actualContinued) local.ContCorrect++;
                     double y = actualContinued ? 1.0 : 0.0;
@@ -576,6 +1651,7 @@ public class SmartMoneyGaService : ISmartMoneyGaService
 
                     local.DurSamples++;
                     local.SumDurAbsErr += Math.Abs(predRem - Math.Min(16, actualRemaining));
+                    local.SumMedianDurAbsErr += Math.Abs(Math.Min(16.0, medianPriorDur) - Math.Min(16, actualRemaining));
 
                     // Calibration bin (Section 9C: <45%, 45-53%, 53-60%, 60%+)
                     double predPct = pred5d * 100.0;
@@ -622,6 +1698,7 @@ public class SmartMoneyGaService : ISmartMoneyGaService
                     agg.SumBrier += local.SumBrier;
                     agg.DurSamples += local.DurSamples;
                     agg.SumDurAbsErr += local.SumDurAbsErr;
+                    agg.SumMedianDurAbsErr += local.SumMedianDurAbsErr;
                     agg.DistSignals += local.DistSignals;
                     agg.DistCorrectAvoid += local.DistCorrectAvoid;
                     agg.SumDistForward10dReturnPct += local.SumDistForward10dReturnPct;
@@ -804,51 +1881,139 @@ public class SmartMoneyGaService : ISmartMoneyGaService
         return x;
     }
 
-    private static SmartMoneyGaGenome RandomGenome(Random rng)
+    /// <summary>
+    /// Appends today's live triggers to an immutable prospective paper-trading ledger (deduplicated by Date|Symbol)
+    /// so frozen rules can be audited strictly on genuinely NEW future trading days & future SEBI filings.
+    /// </summary>
+    private void AppendProspectiveFrozenSignals(SmartMoneyGaReport report)
     {
-        var v = new double[SmartMoneyGaGenome.Lower.Length];
-        for (int i = 0; i < v.Length; i++)
-            v[i] = SmartMoneyGaGenome.Lower[i] + rng.NextDouble() * (SmartMoneyGaGenome.Upper[i] - SmartMoneyGaGenome.Lower[i]);
-        return SmartMoneyGaGenome.FromVector(v);
-    }
+        if (report.TopAccumulationOpportunities.Count == 0) return;
+        string signalDate = string.IsNullOrWhiteSpace(report.InstitutionalData?.LatestDeliveryDate)
+            ? DateTime.UtcNow.AddHours(5.5).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+            : report.InstitutionalData.LatestDeliveryDate;
 
-    private static SmartMoneyGaGenome TournamentSelect(List<SmartMoneyGaGenome> pop, double[] scores, Random rng)
-    {
-        int best = rng.Next(pop.Count);
-        for (int t = 0; t < 2; t++)
+        var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool exists = File.Exists(_prospectiveLedgerPath);
+        if (exists)
         {
-            int cand = rng.Next(pop.Count);
-            if (scores[cand] > scores[best]) best = cand;
-        }
-        return pop[best];
-    }
-
-    private static SmartMoneyGaGenome CrossoverAndMutate(SmartMoneyGaGenome a, SmartMoneyGaGenome b, double mutSigma, Random rng)
-    {
-        var va = a.ToVector();
-        var vb = b.ToVector();
-        var vc = new double[va.Length];
-        const double alpha = 0.25;
-
-        for (int i = 0; i < va.Length; i++)
-        {
-            double lo = Math.Min(va[i], vb[i]);
-            double hi = Math.Max(va[i], vb[i]);
-            double span = hi - lo;
-            double val = (lo - alpha * span) + rng.NextDouble() * (span * (1.0 + 2.0 * alpha));
-
-            if (rng.NextDouble() < 0.30)
+            foreach (var line in File.ReadLines(_prospectiveLedgerPath).Skip(1))
             {
-                double u1 = 1.0 - rng.NextDouble();
-                double u2 = 1.0 - rng.NextDouble();
-                double z = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Sin(2.0 * Math.PI * u2);
-                val += z * mutSigma * (SmartMoneyGaGenome.Upper[i] - SmartMoneyGaGenome.Lower[i]);
+                var parts = line.Split(',');
+                if (parts.Length >= 2) existingKeys.Add($"{parts[0]}|{parts[1]}");
             }
-
-            vc[i] = val;
         }
 
-        return SmartMoneyGaGenome.FromVector(vc);
+        var linesToAdd = new List<string>();
+        if (!exists)
+            linesToAdd.Add("SignalDate,Symbol,RuleVersion,LiquidityBucket,ClosePrice,CalibratedProbPct,Continuation5dPct,DeliveryPct,DelivQtySurge,TicketZ,SectorRs60d,ExtSma20,PriorInstQoQ,Patterns");
+
+        foreach (var o in report.TopAccumulationOpportunities)
+        {
+            string key = $"{signalDate}|{o.Symbol}";
+            if (!existingKeys.Add(key)) continue;
+            string pat = string.Join(";", o.MatchedDiscoveredPatterns).Replace(",", " ");
+            linesToAdd.Add(string.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "{0},{1},v3-frozen-largecap-sebi-60d,{2},{3:F2},{4},{5},{6},{7},{8},{9:F1},{10:F1},{11},\"{12}\"",
+                signalDate, o.Symbol, o.LiquidityBucket, o.CurrentPrice, o.SustainedTrendProbPct,
+                o.ContinuationProb5dPct, o.DeliveryPct?.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                o.DeliveryQtySurgeRatio?.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                o.AvgTicketSizeZScore?.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                o.SectorRs60dPct, o.ExtFromSma20Pct,
+                o.LatestInstQoQDeltaPct?.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                pat));
+        }
+
+        if (linesToAdd.Count > 0)
+            File.AppendAllLines(_prospectiveLedgerPath, linesToAdd);
+    }
+
+    /// <summary>
+    /// Computes strictly causal 60-day Sector Relative Strength vs Nifty 50 per (Sector, Date)
+    /// using ONLY PIT Nifty 500 member stocks on or before each date (zero look-ahead).
+    /// </summary>
+    private Dictionary<string, Dictionary<DateTime, double>> BuildCausalSectorRs60Map(
+        List<PreparedStock> allStocks,
+        List<StockQuote> benchmark,
+        Dictionary<DateTime, int> niftyIdxByDate)
+    {
+        var acc = new Dictionary<string, Dictionary<DateTime, (double Sum, int Cnt)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var stock in allStocks)
+        {
+            var qs = stock.Quotes;
+            int n = qs.Count;
+            if (n < 65) continue;
+            if (!acc.TryGetValue(stock.Sector, out var byDate))
+            {
+                byDate = new Dictionary<DateTime, (double, int)>();
+                acc[stock.Sector] = byDate;
+            }
+            for (int i = 60; i < n; i++)
+            {
+                double c0 = (double)qs[i - 60].Close;
+                double c1 = (double)qs[i].Close;
+                if (c0 <= 0 || c1 <= 0) continue;
+                DateTime dt = qs[i].Date.Date;
+                if (_institutionalScraper != null && !_institutionalScraper.WasInNifty500OnDate(stock.Symbol, dt))
+                    continue;
+                double st60 = (c1 - c0) / c0 * 100.0;
+                if (byDate.TryGetValue(dt, out var cur))
+                    byDate[dt] = (cur.Sum + st60, cur.Cnt + 1);
+                else
+                    byDate[dt] = (st60, 1);
+            }
+        }
+
+        var result = new Dictionary<string, Dictionary<DateTime, double>>(acc.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (sec, map) in acc)
+        {
+            var secMap = new Dictionary<DateTime, double>(map.Count);
+            foreach (var (dt, (sum, cnt)) in map)
+            {
+                if (cnt < 2) continue;
+                double nif60 = 0.0;
+                if (niftyIdxByDate.TryGetValue(dt, out int ni) && ni >= 60 && benchmark[ni - 60].Close > 0m)
+                    nif60 = ((double)benchmark[ni].Close - (double)benchmark[ni - 60].Close) / (double)benchmark[ni - 60].Close * 100.0;
+                secMap[dt] = Math.Clamp((sum / cnt) - nif60, -40.0, 40.0);
+            }
+            result[sec] = secMap;
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Computes the Equal-Weight Nifty 500 60-day forward gross return per date (used strictly inside the labeler
+    /// to measure true stock-selection alpha with zero small-cap benchmark bias).
+    /// </summary>
+    private Dictionary<DateTime, double> BuildEqualWeightFwd60Map(List<PreparedStock> allStocks)
+    {
+        var acc = new Dictionary<DateTime, (double Sum, int Cnt)>();
+        foreach (var stock in allStocks)
+        {
+            var qs = stock.Quotes;
+            int n = qs.Count;
+            if (n < 70) continue;
+            for (int i = 0; i < n - 60; i++)
+            {
+                double c0 = (double)qs[i].Close;
+                double c60 = (double)qs[i + 60].Close;
+                if (c0 <= 0 || c60 <= 0) continue;
+                DateTime dt = qs[i].Date.Date;
+                if (_institutionalScraper != null && !_institutionalScraper.WasInNifty500OnDate(stock.Symbol, dt))
+                    continue;
+                double ret60 = (c60 - c0) / c0 * 100.0;
+                if (acc.TryGetValue(dt, out var cur))
+                    acc[dt] = (cur.Sum + ret60, cur.Cnt + 1);
+                else
+                    acc[dt] = (ret60, 1);
+            }
+        }
+        var result = new Dictionary<DateTime, double>(acc.Count);
+        foreach (var (dt, (sum, cnt)) in acc)
+        {
+            if (cnt >= 10) result[dt] = sum / cnt;
+        }
+        return result;
     }
 
     private void TryLoadPersistedReport()

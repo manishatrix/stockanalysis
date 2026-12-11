@@ -15,6 +15,7 @@ public class StockDataService : IStockDataService
     private readonly IEvolutionEngineService _evolutionEngine;
     private readonly ILocalHistoricalDataStore? _localStore;
     private readonly ISmartMoneyGaService? _smartMoneyGa;
+    private readonly IInstitutionalDataScraperService? _institutionalScraper;
     private readonly ILogger<StockDataService> _logger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly List<StockMetadata> _stockUniverse;
@@ -93,7 +94,8 @@ public class StockDataService : IStockDataService
         IHostEnvironment environment,
         IHostApplicationLifetime applicationLifetime,
         ILocalHistoricalDataStore? localStore = null,
-        ISmartMoneyGaService? smartMoneyGa = null)
+        ISmartMoneyGaService? smartMoneyGa = null,
+        IInstitutionalDataScraperService? institutionalScraper = null)
     {
         _marketDataProvider = marketDataProvider;
         _intelligenceService = intelligenceService;
@@ -103,6 +105,7 @@ public class StockDataService : IStockDataService
         _evolutionEngine = evolutionEngine;
         _localStore = localStore;
         _smartMoneyGa = smartMoneyGa;
+        _institutionalScraper = institutionalScraper;
         _logger = logger;
         _applicationLifetime = applicationLifetime;
         _stockUniverse = LoadStockUniverse(environment.ContentRootPath);
@@ -352,6 +355,18 @@ public class StockDataService : IStockDataService
                 recStrategy = "Support & Lower Bollinger Band Mean Reversion";
             }
 
+            // Module 2: Continuous Regime Exposure Multiplier w_reg in [0.0, 1.0]
+            double bEff = breadthPct.HasValue ? (double)breadthPct.Value : (weakBreadthDivergence ? 45.0 : 60.0);
+            double wBreadth = Math.Clamp((bEff - 25.0) / 45.0, 0.0, 1.0);
+            double dist50Pct = ema50 > 0m ? (double)((price - ema50) / ema50 * 100m) : 0.0;
+            double dist200Pct = ema200 > 0m ? (double)((price - ema200) / ema200 * 100m) : 0.0;
+            double wTrend = Math.Clamp(0.50 + dist50Pct * 0.06 + dist200Pct * 0.03, 0.15, 1.0);
+            double vixEff = vixVal.HasValue ? (double)vixVal.Value : 15.0;
+            double wVol = Math.Clamp(1.0 - Math.Max(0.0, vixEff - 16.0) * 0.045, 0.20, 1.0);
+            double wReg = Math.Clamp(0.50 * wBreadth + 0.30 * wTrend + 0.20 * wVol, 0.15, 1.0);
+            if (bEff < 50.0 || weakBreadthDivergence) wReg = Math.Min(wReg, 0.50); // 50% throttle when breadth < 50%
+            string recHorizon = bEff < 55.0 ? "Positional (3–8W)" : "Swing / Positional";
+
             var info = new MarketRegimeInfo
             {
                 DetectedRegime = regime,
@@ -375,6 +390,9 @@ public class StockDataService : IStockDataService
                 TopSectors = topSectors,
                 Summary = summary,
                 RecommendedStrategy = recStrategy,
+                RegimeExposureMultiplier = Math.Round((decimal)wReg, 2),
+                RecommendedHorizonMode = recHorizon,
+                FeedSourceLabel = niftyChart.DataQuality.IsLiveQuote ? "YF Live Tick" : $"YF {niftyChart.DataQuality.FreshnessStatus}",
                 DataFreshness = niftyChart.DataQuality.FreshnessStatus
             };
 
@@ -624,12 +642,18 @@ public class StockDataService : IStockDataService
         {
             var niftyBench = GetCachedNiftyBenchmarkQuotes();
             var evolvedSmGenome = _smartMoneyGa?.GetLatestEvolvedGenome();
-            if (niftyBench != null || evolvedSmGenome != null)
+            var deliverySeries = _institutionalScraper?.GetDeliverySeries(chart.Symbol);
+            var deals = _institutionalScraper?.GetDealsForSymbol(chart.Symbol);
+            var shpHistory = _institutionalScraper?.GetShareholdingHistory(chart.Symbol);
+            if (niftyBench != null || evolvedSmGenome != null || (deliverySeries?.Count ?? 0) > 0 || (deals?.Count ?? 0) > 0 || (shpHistory?.Count ?? 0) > 0)
             {
                 indicators.SmartMoney = SmartMoneyDetectorService.AnalyzeSeries(
                     chart.DailyQuotes,
                     niftyBench,
-                    evolvedSmGenome);
+                    evolvedSmGenome,
+                    deliverySeries,
+                    deals,
+                    shpHistory);
             }
         }
 
@@ -1023,7 +1047,7 @@ public class StockDataService : IStockDataService
                 sectorInfo,
                 evoReport,
                 capital,
-                riskPerTradePct,
+                Math.Round(riskPerTradePct * Math.Clamp(regimeInfo.RegimeExposureMultiplier, 0.25m, 1.0m), 2),
                 _positionSizingService,
                 cachedIntel);
             preliminary.Add((item, fullAnalysis, sectorInfo, evoReport, rec));
@@ -1071,7 +1095,7 @@ public class StockDataService : IStockDataService
                     entry.Sector,
                     entry.EvoReport,
                     capital,
-                    riskPerTradePct,
+                    Math.Round(riskPerTradePct * Math.Clamp(regimeInfo.RegimeExposureMultiplier, 0.25m, 1.0m), 2),
                     _positionSizingService,
                     freshIntel)
                 : entry.BaseRec;
@@ -1322,8 +1346,10 @@ public class StockDataService : IStockDataService
         bool isEarlySm = sm?.IsEarlyEntryOpportunity ?? false;
         bool isSmHighDist = smDistRisk == "High" || smPhase == "Distribution";
         bool isSmWeakening = smPhase == "Accumulation Weakening";
+        bool isSmIntradayChurn = smPhase == "Speculative / Intraday Churn" || (sm?.IsIntradayChurnFlagged ?? false);
 
-        if (isEarlySm) score += 6.5m;
+        if (isSmIntradayChurn) score -= 6.0m;
+        else if (isEarlySm) score += 6.5m;
         else if (smPhase is "Initial Buying" or "Active Accumulation" or "Breakout After Accumulation" && smDistRisk == "Low" && smSustained >= 56)
             score += 3.5m;
         else if (isSmHighDist) score -= 12m;
@@ -1364,9 +1390,22 @@ public class StockDataService : IStockDataService
         bool severeNewsOrFinRedFlag = newsRating == "Extremely Bad News" || finRating == "Pathetic";
         bool hasBadFinancials = finRating is "Bad" or "Pathetic";
         bool isLaggingThinSample = secRating == "Lagging" && unseenN > 0 && unseenN < 10;
-        bool topBuyDisqualified = isTrapFlagged || isSmHighDist || isSmWeakening || isObvDistribution
-                                  || isBearishMacdSwing || hasNegativeEv || hasBadFinancials
-                                  || isLaggingThinSample || severeNewsOrFinRedFlag || evoStatus == "REJECTED";
+
+        // Round 1 Institutional Gates (Gemini Audit): eliminate weak Evo%, OBV Bearish Div, SM Weakening, ADX < 20, cramped RRR < 1.8, E[R] < +0.15R, and >2% chases!
+        bool failsEvoProbFloor = unseenN >= 5 && unseenProb < 50;
+        bool failsAdxTrendFloor = adx14.HasValue && adx14.Value < 20m;
+        bool failsRrrFloor = rrr < 1.8m;
+        decimal estWinP = Math.Clamp((unseenProb > 0 ? unseenProb : 52m) / 100m, 0.30m, 0.75m);
+        decimal estEvR = estWinP * Math.Clamp(rrr, 1.0m, 3.0m) - (1m - estWinP) - 0.08m;
+        bool failsEvFloor = estEvR < 0.15m;
+        bool failsBestEntryChase = distToBestEntryPct > 2.0m;
+        bool failsCautionWideStop = trapRisk.Contains("Caution", StringComparison.OrdinalIgnoreCase) && slPct > 6.0m && rrr < 2.0m;
+
+        bool topBuyDisqualified = isTrapFlagged || isSmHighDist || isSmWeakening || isSmIntradayChurn || isObvDistribution
+                                  || isBearishMacdSwing || macdState == "Bearish Crossover" || hasNegativeEv || hasBadFinancials
+                                  || isLaggingThinSample || severeNewsOrFinRedFlag || evoStatus == "REJECTED"
+                                  || failsEvoProbFloor || failsAdxTrendFloor || failsRrrFloor || failsEvFloor
+                                  || failsBestEntryChase || failsCautionWideStop;
 
         decimal finalScore = Math.Round(Math.Clamp(score, 1m, 99m), 1);
 
@@ -1375,7 +1414,7 @@ public class StockDataService : IStockDataService
         {
             verdict = "⛔ AVOID";
         }
-        else if (isExtended || isTopTrap || isChoppyTrap || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
+        else if (isExtended || failsBestEntryChase || isTopTrap || isChoppyTrap || (!isBuy && !isAccum && (evoApproved || techQuality >= 65)))
         {
             verdict = "👀 WAIT PULLBACK";
         }
@@ -1383,7 +1422,7 @@ public class StockDataService : IStockDataService
         {
             verdict = "🔥 TOP BUY TODAY";
         }
-        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !isTrapFlagged && !isSmHighDist && !severeNewsOrFinRedFlag)
+        else if (finalScore >= 56m && (isBuy || isAccum || evoApproved) && !topBuyDisqualified)
         {
             verdict = "✅ STRONG CANDIDATE";
         }
@@ -1439,6 +1478,8 @@ public class StockDataService : IStockDataService
             reasons.Add($"🏦 Smart Money {smPhase} ({smSustained}% sustained)");
         else if (isSmHighDist)
             reasons.Add($"⚠️ Smart Money {smPhase} ({smDistRisk} Dist Risk)");
+        else if (isSmIntradayChurn)
+            reasons.Add($"⚡ Speculative / Intraday Churn (Deliv {sm?.DeliveryPct ?? 0:F0}%, z={sm?.DeliveryPctZScore ?? 0:F1})");
         else if (isSmWeakening)
             reasons.Add($"⚠️ Smart Money Weakening (Day {smAge})");
         if (isVcpSqueeze)
@@ -1523,8 +1564,9 @@ public class StockDataService : IStockDataService
 
     private static List<SectorStrengthItem> ComputeSectorStrength(IEnumerable<WatchlistItem> items)
     {
+        var mapper = new TechnicalIndicatorService();
         return items
-            .GroupBy(i => string.IsNullOrWhiteSpace(i.Sector) ? "Other" : i.Sector)
+            .GroupBy(i => mapper.MapToSectorGroup(string.IsNullOrWhiteSpace(i.Sector) ? "Other" : i.Sector))
             .Select(g =>
             {
                 var analyzed = g.Where(x => x.IsAnalyzed).ToList();
@@ -1543,9 +1585,13 @@ public class StockDataService : IStockDataService
                 decimal avgChg = Math.Round(analyzed.Average(x => x.ChangePercent), 2);
                 decimal avgQual = Math.Round((decimal)analyzed.Average(x => x.TradeQualityScore), 1);
                 decimal bullishBreadth = Math.Round((decimal)analyzed.Count(x => x.SwingAction.Contains("BUY") || x.PositionalAction.Contains("BUY") || x.TradeQualityScore >= 68) / analyzed.Count * 100m, 1);
-                decimal strengthScore = Math.Round(Math.Clamp((avgQual * 0.65m) + (bullishBreadth * 0.25m) + (avgChg * 3m), 0m, 100m), 1);
+                // Empirical Bayesian shrinkage toward 50 when constituent count < 5 so 1-stock sectors never hijack Top 10!
+                decimal rawScore = Math.Clamp((avgQual * 0.65m) + (bullishBreadth * 0.25m) + (avgChg * 3m), 0m, 100m);
+                decimal shrinkWeight = Math.Min(1.0m, analyzed.Count / 5.0m);
+                decimal strengthScore = Math.Round(50m * (1m - shrinkWeight) + rawScore * shrinkWeight, 1);
 
-                string rating = strengthScore >= 65m ? "Leading"
+                string rating = analyzed.Count < 5 ? (strengthScore >= 55m ? "Thin Sample" : "Neutral")
+                    : strengthScore >= 65m ? "Leading"
                     : strengthScore >= 52m ? "Improving"
                     : strengthScore >= 40m ? "Neutral"
                     : "Lagging";

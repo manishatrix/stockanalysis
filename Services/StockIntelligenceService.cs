@@ -50,6 +50,7 @@ public sealed class FinancialMetricsInput
     public decimal? RoePct { get; set; }
     public int RecentLossQuartersCount { get; set; }
     public int RecentQuartersChecked { get; set; }
+    public bool IsFinancialInstitution { get; set; }
 }
 
 /// <summary>
@@ -68,7 +69,7 @@ public class StockIntelligenceService : IStockIntelligenceService
     private readonly ILogger<StockIntelligenceService> _logger;
     private readonly string? _cacheDir;
     private readonly SemaphoreSlim _fetchGate = new(6);
-    private readonly SemaphoreSlim _screenerGate = new(3);
+    private readonly SemaphoreSlim _screenerGate = new(2);
     private readonly SemaphoreSlim _geminiGate = new(4);
     private readonly ConcurrentDictionary<string, CachedIntelligenceEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedVerdictEntry> _verdictCache = new(StringComparer.OrdinalIgnoreCase);
@@ -714,6 +715,17 @@ public class StockIntelligenceService : IStockIntelligenceService
             entry.Report.NewsSentiment != null &&
             !entry.Report.NewsSentiment.AnalyzedByAi &&
             entry.Report.NewsSentiment.Headlines.Count > 0)
+        {
+            return true;
+        }
+
+        // Self-heal partial Yahoo fallback caches (e.g. NBFC had Net Income from Yahoo but missed Revenue after a brief Screener 429)
+        var fin = entry.Report.RecentFinancials;
+        if (fin != null &&
+            !string.Equals(fin.Rating, "Unavailable", StringComparison.OrdinalIgnoreCase) &&
+            fin.DataSource.Contains("Yahoo", StringComparison.OrdinalIgnoreCase) &&
+            !fin.LatestQuarterlyRevenueCr.HasValue &&
+            fin.LatestQuarterlyNetIncomeCr.HasValue)
         {
             return true;
         }
@@ -1435,25 +1447,35 @@ public class StockIntelligenceService : IStockIntelligenceService
 
             for (int u = 0; u < urls.Length; u++)
             {
-                try
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Get, urls[u]);
-                    req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-                    req.Headers.Add("Accept", "text/html,application/xhtml+xml");
-
-                    using var resp = await _httpClientAccessor().SendAsync(req, ct);
-                    if (!resp.IsSuccessStatusCode) continue;
-
-                    string html = await resp.Content.ReadAsStringAsync(ct);
-                    var parsed = ParseScreenerHtml(html, u == 0 ? "Screener.in (Consolidated)" : "Screener.in (Standalone)");
-                    if (parsed != null && HasCoreFinancialData(parsed))
+                    try
                     {
-                        return parsed;
+                        using var req = new HttpRequestMessage(HttpMethod.Get, urls[u]);
+                        req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+                        req.Headers.Add("Accept", "text/html,application/xhtml+xml");
+
+                        using var resp = await _httpClientAccessor().SendAsync(req, ct);
+                        if ((int)resp.StatusCode == 429 || (int)resp.StatusCode >= 500)
+                        {
+                            if (attempt == 0) { await Task.Delay(800, ct); continue; }
+                            break;
+                        }
+                        if (!resp.IsSuccessStatusCode) break;
+
+                        string html = await resp.Content.ReadAsStringAsync(ct);
+                        var parsed = ParseScreenerHtml(html, u == 0 ? "Screener.in (Consolidated)" : "Screener.in (Standalone)");
+                        if (parsed != null && HasCoreFinancialData(parsed))
+                        {
+                            return parsed;
+                        }
+                        break;
                     }
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    _logger.LogDebug(ex, "Screener.in fetch attempt {Attempt} failed for {Symbol}", u + 1, symbol);
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        _logger.LogDebug(ex, "Screener.in fetch attempt {Attempt} failed for {Symbol}", attempt + 1, symbol);
+                        if (attempt == 0) await Task.Delay(500, ct);
+                    }
                 }
             }
         }
@@ -1505,6 +1527,12 @@ public class StockIntelligenceService : IStockIntelligenceService
             if (opRow != null && opRow.Count > 0)
             {
                 input.LatestQuarterlyOperatingIncome = opRow[^1] * 10_000_000m;
+            }
+
+            // Banks & NBFCs use Financing Profit / Interest Earned / Gross NPA rows on Screener.in
+            if (FindScreenerRow(qRows, "Financing Profit", "Financing Margin", "Interest Earned", "Gross NPA", "Net NPA") != null)
+            {
+                input.IsFinancialInstitution = true;
             }
 
             var netRow = FindScreenerRow(qRows, "Net Profit");
@@ -1866,6 +1894,14 @@ public class StockIntelligenceService : IStockIntelligenceService
             else score -= 6;
         }
 
+        bool isLender = input.IsFinancialInstitution || LooksLikeFinancialInstitution(symbol);
+
+        if (isLender && opMarginPct.HasValue && opMarginPct.Value >= 15m)
+        {
+            score += 5;
+            highlights.Add($"Strong financing margin ({opMarginPct.Value:N1}%)");
+        }
+
         if (input.StockholdersEquity.HasValue && input.StockholdersEquity.Value <= 0m)
         {
             score -= 18;
@@ -1873,15 +1909,28 @@ public class StockIntelligenceService : IStockIntelligenceService
         }
         else if (debtToEquity.HasValue)
         {
-            if (debtToEquity.Value <= 0.35m) { score += 7; highlights.Add($"Low leverage (D/E {debtToEquity.Value:N2})"); }
-            else if (debtToEquity.Value <= 1.0m) { score += 2; }
-            else if (debtToEquity.Value >= 2.5m) { score -= 14; highlights.Add($"Heavy debt load (D/E {debtToEquity.Value:N2})"); }
-            else if (debtToEquity.Value >= 1.5m) { score -= 5; highlights.Add($"Elevated leverage (D/E {debtToEquity.Value:N2})"); }
+            if (isLender)
+            {
+                // For Banks & NBFCs, borrowed funds are lending inventory (D/E 3x–9x is normal); only flag extreme distress
+                if (debtToEquity.Value > 12.0m) { score -= 10; highlights.Add($"Very high lending leverage (D/E {debtToEquity.Value:N2})"); }
+                else if (debtToEquity.Value <= 6.0m) { score += 3; highlights.Add($"Healthy NBFC/Bank leverage (D/E {debtToEquity.Value:N2})"); }
+            }
+            else
+            {
+                if (debtToEquity.Value <= 0.35m) { score += 7; highlights.Add($"Low leverage (D/E {debtToEquity.Value:N2})"); }
+                else if (debtToEquity.Value <= 1.0m) { score += 2; }
+                else if (debtToEquity.Value >= 2.5m) { score -= 14; highlights.Add($"Heavy debt load (D/E {debtToEquity.Value:N2})"); }
+                else if (debtToEquity.Value >= 1.5m) { score -= 5; highlights.Add($"Elevated leverage (D/E {debtToEquity.Value:N2})"); }
+            }
         }
 
         if (input.OperatingCashFlow.HasValue)
         {
-            if (input.OperatingCashFlow.Value > 0m) score += 5;
+            if (isLender)
+            {
+                // Under Ind AS, NBFC/Bank loan disbursements are booked as operating cash outflows (negative OCF = loan-book growth)
+            }
+            else if (input.OperatingCashFlow.Value > 0m) score += 5;
             else
             {
                 score -= 10;
@@ -1889,7 +1938,16 @@ public class StockIntelligenceService : IStockIntelligenceService
             }
         }
 
-        if (input.RocePct.HasValue)
+        if (isLender)
+        {
+            if (input.RoePct.HasValue)
+            {
+                if (input.RoePct.Value >= 15m) { score += 6; highlights.Add($"Strong lender ROE ({input.RoePct.Value:N1}%)"); }
+                else if (input.RoePct.Value >= 10m) { score += 3; }
+                else if (input.RoePct.Value < 0m) { score -= 8; }
+            }
+        }
+        else if (input.RocePct.HasValue)
         {
             if (input.RocePct.Value >= 20m) { score += 5; highlights.Add($"High capital efficiency (ROCE {input.RocePct.Value:N1}%)"); }
             else if (input.RocePct.Value < 6m) { score -= 6; }
@@ -1932,6 +1990,25 @@ public class StockIntelligenceService : IStockIntelligenceService
             DataSource = input.DataSource,
             FetchedAtUtc = DateTime.UtcNow
         };
+    }
+
+    private static bool LooksLikeFinancialInstitution(string symbol)
+    {
+        if (string.IsNullOrWhiteSpace(symbol)) return false;
+        string s = symbol.Replace(".NS", "", StringComparison.OrdinalIgnoreCase)
+            .Replace(".BO", "", StringComparison.OrdinalIgnoreCase)
+            .ToUpperInvariant();
+        return s.Contains("BANK") || s.Contains("FIN") || s.Contains("NBFC") || s.Contains("HOUSING")
+            || s is "POONAWALLA" or "BAJFINANCE" or "BAJAJFINSV" or "CHOLAFIN" or "SHRIRAMFIN"
+                or "MUTHOOTFIN" or "MANAPPURAM" or "LICHSGFIN" or "PNBHOUSING" or "AAVAS"
+                or "APTUS" or "HOMEFIRST" or "CANFINHOME" or "CGCL" or "CREDITACC" or "IIFL"
+                or "LTF" or "M&MFIN" or "SBFC" or "SUNDARMFIN" or "PFC" or "RECLTD" or "IRFC"
+                or "HUDCO" or "IREDA" or "ABCAPITAL" or "JIOFIN" or "JMFINANCIL" or "MOTILALOFS"
+                or "360ONE" or "NUVAMA" or "ANGELONE" or "HDFCBANK" or "ICICIBANK" or "KOTAKBANK"
+                or "AXISBANK" or "SBIN" or "INDUSINDBK" or "BANKBARODA" or "PNB" or "CANBK"
+                or "UNIONBANK" or "INDIANB" or "BANKINDIA" or "MAHABANK" or "CENTRALBK" or "IOB"
+                or "UCOBANK" or "IDFCFIRSTB" or "FEDERALBNK" or "RBLBANK" or "AUBANK" or "BANDHANBNK"
+                or "KARURVYSYA" or "CUB" or "YESBANK" or "IDBI";
     }
 
     private static decimal? ComputeGrowthPct(decimal? latest, decimal? prior)

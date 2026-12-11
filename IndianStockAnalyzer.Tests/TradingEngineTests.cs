@@ -731,6 +731,8 @@ public class TradingEngineTests
             ZerodhaConfig.SessionDateIst = null;
             return Task.CompletedTask;
         }
+        public WhatsAppSettingsConfig GetWhatsAppSettings() => new();
+        public Task SaveWhatsAppSettingsAsync(WhatsAppSettingsUpdateRequest req, CancellationToken ct = default) => Task.CompletedTask;
     }
 
     private sealed class TrackingHttpHandler : HttpMessageHandler

@@ -17,6 +17,7 @@ public interface INifty500RuleGaService
         UniverseHistoricalDataset dataset,
         Nifty500RuleGaConfig? config = null,
         CancellationToken ct = default);
+    Task<Nifty500RuleGaReport?> RefreshTodayPicksFromLatestDataAsync(CancellationToken ct = default);
 }
 
 /// <summary>
@@ -104,6 +105,54 @@ public class Nifty500RuleGaService : INifty500RuleGaService
     {
         var cfg = NormalizeConfig(config ?? new Nifty500RuleGaConfig());
         return Task.Run(() => ExecuteRuleGaPipeline(dataset, cfg, ct), ct);
+    }
+
+    /// <summary>
+    /// Fast daily post-EOD re-scoring of the already-evolved ChampionGenome across the latest Nifty 500 bars
+    /// (preserves the frozen out-of-sample validated 12-gene weights without re-evolving/overfitting daily).
+    /// </summary>
+    public async Task<Nifty500RuleGaReport?> RefreshTodayPicksFromLatestDataAsync(CancellationToken ct = default)
+    {
+        if (_latestReport?.ChampionGenome == null) return _latestReport;
+        await _runLock.WaitAsync(ct);
+        try
+        {
+            if (_latestReport?.ChampionGenome == null) return _latestReport;
+            IsRunning = true;
+            StatusMessage = "Re-scoring frozen 12-gene champion genome on latest Nifty 500 EOD bars...";
+
+            var dataset = await _universeDataService.LoadAndValidateUniverseAsync("2y", null, ct);
+            if (dataset == null || dataset.Stocks.Count == 0) return _latestReport;
+
+            var cfg = NormalizeConfig(_latestReport.Config ?? new Nifty500RuleGaConfig());
+            var freshPicks = await Task.Run(() =>
+            {
+                var panel = BuildPanel(dataset, ct);
+                return ScoreTodayPortfolioPicks(panel, _latestReport.ChampionGenome, cfg);
+            }, ct);
+
+            if (freshPicks.Count > 0)
+            {
+                _latestReport.TodayPortfolioPicks = freshPicks;
+                _latestReport.GeneratedAtUtc = DateTime.UtcNow;
+                try
+                {
+                    await File.WriteAllTextAsync(_reportPath, JsonSerializer.Serialize(_latestReport, JsonOpts), ct);
+                }
+                catch (Exception ioEx)
+                {
+                    _logger.LogDebug(ioEx, "Could not persist refreshed rule_ga_latest.json");
+                }
+            }
+
+            StatusMessage = $"Re-scored {freshPicks.Count} Top-K picks on latest EOD bars (frozen champion {_latestReport.ChampionGenome.Id}).";
+            return _latestReport;
+        }
+        finally
+        {
+            IsRunning = false;
+            _runLock.Release();
+        }
     }
 
     private void TryLoadPersistedReport()

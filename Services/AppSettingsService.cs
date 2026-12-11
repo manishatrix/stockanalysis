@@ -8,6 +8,7 @@ public sealed class LocalAppSettings
     public string? GeminiApiKey { get; set; }
     public string GeminiModel { get; set; } = "gemini-3-flash-preview";
     public ZerodhaSettingsConfig Zerodha { get; set; } = new();
+    public WhatsAppSettingsConfig WhatsApp { get; set; } = new();
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
@@ -23,6 +24,9 @@ public interface IAppSettingsService
     Task SaveZerodhaConfigAsync(ZerodhaConfigUpdateRequest req, CancellationToken ct = default);
     Task SaveZerodhaSessionAsync(string accessToken, string sessionDateIst, string? userId, string? userName, string? email, CancellationToken ct = default);
     Task ClearZerodhaSessionAsync(CancellationToken ct = default);
+
+    WhatsAppSettingsConfig GetWhatsAppSettings();
+    Task SaveWhatsAppSettingsAsync(WhatsAppSettingsUpdateRequest req, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -218,6 +222,61 @@ public class AppSettingsService : IAppSettingsService
             _cached.Zerodha.AccessToken = null;
             _cached.Zerodha.SessionDateIst = null;
             _cached.Zerodha.UpdatedAtUtc = DateTime.UtcNow;
+            _cached.UpdatedAtUtc = DateTime.UtcNow;
+
+            var json = JsonSerializer.Serialize(_cached, new JsonSerializerOptions { WriteIndented = true });
+            await File.WriteAllTextAsync(_settingsPath, json, ct);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public WhatsAppSettingsConfig GetWhatsAppSettings()
+    {
+        var w = _cached.WhatsApp ?? new WhatsAppSettingsConfig();
+        return new WhatsAppSettingsConfig
+        {
+            PhoneNumber = string.IsNullOrWhiteSpace(w.PhoneNumber) ? "+918008439238" : w.PhoneNumber.Trim(),
+            Provider = string.IsNullOrWhiteSpace(w.Provider) ? "CallMeBot" : w.Provider.Trim(),
+            CallMeBotApiKey = !string.IsNullOrWhiteSpace(w.CallMeBotApiKey) ? w.CallMeBotApiKey.Trim() : Environment.GetEnvironmentVariable("CALLMEBOT_API_KEY")?.Trim(),
+            MetaPhoneNumberId = !string.IsNullOrWhiteSpace(w.MetaPhoneNumberId) ? w.MetaPhoneNumberId.Trim() : Environment.GetEnvironmentVariable("META_WA_PHONE_ID")?.Trim(),
+            MetaAccessToken = !string.IsNullOrWhiteSpace(w.MetaAccessToken) ? w.MetaAccessToken.Trim() : Environment.GetEnvironmentVariable("META_WA_TOKEN")?.Trim(),
+            TwilioAccountSid = !string.IsNullOrWhiteSpace(w.TwilioAccountSid) ? w.TwilioAccountSid.Trim() : Environment.GetEnvironmentVariable("TWILIO_ACCOUNT_SID")?.Trim(),
+            TwilioAuthToken = !string.IsNullOrWhiteSpace(w.TwilioAuthToken) ? w.TwilioAuthToken.Trim() : Environment.GetEnvironmentVariable("TWILIO_AUTH_TOKEN")?.Trim(),
+            TwilioFromNumber = string.IsNullOrWhiteSpace(w.TwilioFromNumber) ? "whatsapp:+14155238886" : w.TwilioFromNumber.Trim(),
+            AutoSendBuyAlerts = w.AutoSendBuyAlerts,
+            AutoSendExitReminders = w.AutoSendExitReminders,
+            MonitorManishTradingPositions = w.MonitorManishTradingPositions,
+            MinCertaintyScore = Math.Clamp(w.MinCertaintyScore <= 0 ? 75 : w.MinCertaintyScore, 50, 95),
+            ReminderRepeatMinutes = Math.Clamp(w.ReminderRepeatMinutes <= 0 ? 15 : w.ReminderRepeatMinutes, 5, 180),
+            TradingCapitalInr = w.TradingCapitalInr >= 10_000m ? w.TradingCapitalInr : 500_000m,
+            RiskPerTradePct = Math.Clamp(w.RiskPerTradePct <= 0m ? 1.0m : w.RiskPerTradePct, 0.25m, 3.0m)
+        };
+    }
+
+    public async Task SaveWhatsAppSettingsAsync(WhatsAppSettingsUpdateRequest req, CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            _cached.WhatsApp ??= new WhatsAppSettingsConfig();
+            if (!string.IsNullOrWhiteSpace(req.PhoneNumber)) _cached.WhatsApp.PhoneNumber = WhatsAppAlertService.FormatE164(req.PhoneNumber);
+            if (!string.IsNullOrWhiteSpace(req.Provider)) _cached.WhatsApp.Provider = req.Provider.Trim();
+            if (req.CallMeBotApiKey != null && !string.IsNullOrWhiteSpace(req.CallMeBotApiKey)) _cached.WhatsApp.CallMeBotApiKey = req.CallMeBotApiKey.Trim();
+            if (req.MetaPhoneNumberId != null && !string.IsNullOrWhiteSpace(req.MetaPhoneNumberId)) _cached.WhatsApp.MetaPhoneNumberId = req.MetaPhoneNumberId.Trim();
+            if (req.MetaAccessToken != null && !string.IsNullOrWhiteSpace(req.MetaAccessToken)) _cached.WhatsApp.MetaAccessToken = req.MetaAccessToken.Trim();
+            if (req.TwilioAccountSid != null && !string.IsNullOrWhiteSpace(req.TwilioAccountSid)) _cached.WhatsApp.TwilioAccountSid = req.TwilioAccountSid.Trim();
+            if (req.TwilioAuthToken != null && !string.IsNullOrWhiteSpace(req.TwilioAuthToken)) _cached.WhatsApp.TwilioAuthToken = req.TwilioAuthToken.Trim();
+            if (!string.IsNullOrWhiteSpace(req.TwilioFromNumber)) _cached.WhatsApp.TwilioFromNumber = req.TwilioFromNumber.Trim();
+            if (req.AutoSendBuyAlerts.HasValue) _cached.WhatsApp.AutoSendBuyAlerts = req.AutoSendBuyAlerts.Value;
+            if (req.AutoSendExitReminders.HasValue) _cached.WhatsApp.AutoSendExitReminders = req.AutoSendExitReminders.Value;
+            if (req.MonitorManishTradingPositions.HasValue) _cached.WhatsApp.MonitorManishTradingPositions = req.MonitorManishTradingPositions.Value;
+            if (req.MinCertaintyScore.HasValue) _cached.WhatsApp.MinCertaintyScore = Math.Clamp(req.MinCertaintyScore.Value, 50, 95);
+            if (req.ReminderRepeatMinutes.HasValue) _cached.WhatsApp.ReminderRepeatMinutes = Math.Clamp(req.ReminderRepeatMinutes.Value, 5, 180);
+            if (req.TradingCapitalInr.HasValue) _cached.WhatsApp.TradingCapitalInr = Math.Max(10_000m, req.TradingCapitalInr.Value);
+            if (req.RiskPerTradePct.HasValue) _cached.WhatsApp.RiskPerTradePct = Math.Clamp(req.RiskPerTradePct.Value, 0.25m, 3.0m);
             _cached.UpdatedAtUtc = DateTime.UtcNow;
 
             var json = JsonSerializer.Serialize(_cached, new JsonSerializerOptions { WriteIndented = true });

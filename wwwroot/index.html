@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BharatStock AI | Quant Swing & Positional Trading Decision Desk (NSE/BSE)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230ea5e9'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-size='38' font-family='sans-serif' font-weight='bold'%3E%E2%82%B9%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/css/dashboard.css?v=20261203c">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -40,7 +41,7 @@
 
       <div class="welcome-footer-note">
         <span>💾 Saved locally on this server under <code>data/users/&lt;your-name&gt;.json</code> — accessible from phone, laptop, or any browser on the network.</span>
-        <span id="welcome-evo-bg-status" style="color:#38bdf8;">🧬 Evolution warming up in background...</span>
+        <span id="welcome-evo-bg-status" style="color:#34d399;">🤖 Quant Auto-Pilot active (Daily EOD · Weekly Walk-Forward · Monthly 20D Full Re-Evolution) — Instant Trader Login</span>
       </div>
     </div>
   </div>
@@ -216,6 +217,10 @@
           <label>Trigger Price (SL only)
             <input type="number" id="zo-trigger" min="0.05" step="0.05">
           </label>
+        </div>
+
+        <div id="zo-feed-latency-warn" style="margin-top:0.5rem; padding:0.45rem 0.65rem; border-radius:6px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.45); color:#fcd34d; font-size:0.74rem;">
+          ⚠️ <b>Feed Latency Guard:</b> Quotes use Yahoo Finance (~15m delayed when Kite is disconnected). Always use <b>LIMIT</b> orders or verify live LTP inside Kite before confirming.
         </div>
 
         <div id="zo-est-value" style="margin-top:0.55rem; font-size:0.8rem; font-weight:700; color:#38bdf8;">Est. Order Value: --</div>
@@ -427,6 +432,8 @@
 
       <button type="button" class="btn-table-action" id="btn-zerodha-broker" style="padding:0.35rem 0.65rem; font-size:0.72rem; white-space:nowrap;" onclick="openZerodhaModal()" title="Connect Zerodha Kite Free Personal Tier for live orders, OCO GTTs & holdings sync">🟠 Connect Zerodha</button>
 
+      <span id="global-feed-badge" class="badge-mini" style="border-color:rgba(56,189,248,0.45); color:#38bdf8; white-space:nowrap;" title="Active price data feed (never mixes stale EOD with live ticks)">Feed: YF Intraday</span>
+
       <div class="market-status-box" id="market-status-box">
         <div class="status-dot" id="market-status-dot"></div>
         <div>
@@ -460,7 +467,13 @@
   <!-- Primary Navigation Tabs -->
   <nav class="dashboard-tabs" aria-label="Dashboard views">
     <button class="dashboard-tab active" id="tab-analysis" type="button" aria-selected="true" onclick="switchDashboardTab('analysis')">Market Analysis</button>
+    <button class="dashboard-tab" id="tab-algotrade" type="button" aria-selected="false" onclick="switchDashboardTab('algotrade')" style="border-color:rgba(16,185,129,0.45);">⚡ AlgoTrade <span class="portfolio-count" id="algotrade-count">0</span></button>
+    <button class="dashboard-tab" id="tab-wyckoff" type="button" aria-selected="false" onclick="switchDashboardTab('wyckoff')">🏛️ Wyckoff Screener <span class="portfolio-count" id="wyckoff-count">0</span></button>
+    <button class="dashboard-tab" id="tab-movers" type="button" aria-selected="false" onclick="switchDashboardTab('movers')">📈 Gainers &amp; Losers <span class="portfolio-count" id="movers-count">0d</span></button>
     <button class="dashboard-tab" id="tab-picks" type="button" aria-selected="false" onclick="switchDashboardTab('picks')">🎯 Today's Top Picks <span class="portfolio-count" id="picks-count">0</span></button>
+    <button class="dashboard-tab" id="tab-breakouts" type="button" aria-selected="false" onclick="switchDashboardTab('breakouts')">🚀 Breakout Momentum <span class="portfolio-count" id="breakouts-count">0</span></button>
+    <button class="dashboard-tab" id="tab-support" type="button" aria-selected="false" onclick="switchDashboardTab('support')">🛡️ Support Zone Coils <span class="portfolio-count" id="support-count">0</span></button>
+    <button class="dashboard-tab" id="tab-autotrade" type="button" aria-selected="false" onclick="switchDashboardTab('autotrade')">🤖 AutoTrade Report <span class="portfolio-count" id="autotrade-count">0</span></button>
     <button class="dashboard-tab" id="tab-evolution" type="button" aria-selected="false" onclick="switchDashboardTab('evolution')">🧬 Evolution Lab <span class="portfolio-count" id="evo-status-pill">--</span></button>
     <button class="dashboard-tab" id="tab-backtest" type="button" aria-selected="false" onclick="switchDashboardTab('backtest')">Backtesting &amp; Analytics</button>
     <button class="dashboard-tab" id="tab-paper" type="button" aria-selected="false" onclick="switchDashboardTab('paper')">Paper Trading &amp; Journal <span class="portfolio-count" id="paper-count">0</span></button>
@@ -588,6 +601,7 @@
             </div>
           </div>
           <div class="chart-timeframes">
+            <button class="tf-btn" id="btn-tf-live-1m" onclick="loadLive1mIntradayChart(this)" style="color:#34d399; border-color:rgba(16,185,129,0.45);" title="Real-time 1-minute intraday candlestick &amp; volume bars">⚡ LIVE 1m</button>
             <button class="tf-btn" onclick="changeRange('3mo')">3M</button>
             <button class="tf-btn" onclick="changeRange('6mo')">6M</button>
             <button class="tf-btn active" onclick="changeRange('1y')">1Y</button>
@@ -1294,6 +1308,8 @@
       </div>
       <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
         <button class="btn-table-action" type="button" style="padding:0.55rem 0.85rem; font-size:0.8rem;" onclick="syncZerodhaHoldingsToPortfolio(this)">📥 Sync Zerodha Holdings</button>
+        <button class="btn-search" id="portfolio-audit-btn" type="button" style="background:#0284c7;" onclick="runPortfolioHoldSellAudit(true)">🧠 Audit Hold vs Sell</button>
+        <button class="btn-table-action" id="portfolio-lock-all-btn" type="button" style="padding:0.55rem 0.85rem; font-size:0.8rem; border-color:rgba(16,185,129,0.5); color:#34d399;" onclick="lockAllAdvisorStops()">🛡️ Lock All Advisor SLs</button>
         <button class="btn-search portfolio-refresh" id="portfolio-refresh" type="button" onclick="refreshPortfolio()">Refresh prices</button>
       </div>
     </div>
@@ -1355,8 +1371,39 @@
     </form>
 
     <p class="portfolio-notice" id="portfolio-notice" role="status">Positions &amp; locked trade plans are persisted on this server under your profile.</p>
+
+    <!-- Emotion-Proof Hold vs Sell Action Triage Panel (Anti-Sunk-Cost & Anti-Profit-Giveback) -->
+    <div id="portfolio-advisor-panel" class="card" style="margin-bottom:0.9rem; padding:0.85rem 1rem; border-color:rgba(56,189,248,0.35);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.55rem;">
+        <div>
+          <span class="section-head" style="color:#38bdf8;">🧠 Emotion-Proof Hold vs Sell Direction (Anti-Sunk-Cost &amp; Profit-Lock Guard)</span>
+          <div id="portfolio-advisor-sub" style="font-size:0.74rem; color:#94a3b8; margin-top:2px;">Audits every holding (including unlocked Zerodha holdings) using 1Y Stage 1–4 structure, 200/50/20-DMA, Peak-Profit Giveback %, Breakeven Climb Math, NSE Bhavcopy Delivery, Down-Day RS, Promoter Stability &amp; Fresh-Cash Test.</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+          <select id="portfolio-bucket-filter" class="signal-filter-select" style="width:auto; font-size:0.73rem;" onchange="setPortfolioBucketFilter(this.value)">
+            <option value="ALL" selected>All Buckets (Trading + Core)</option>
+            <option value="trading">⚡ Active Trading Only</option>
+            <option value="core">🏛️ Core Long-Term Demat</option>
+          </select>
+          <label style="display:flex; align-items:center; gap:0.35rem; font-size:0.75rem; color:#e2e8f0; cursor:pointer;">
+            <input type="checkbox" id="portfolio-hide-dust" onchange="togglePortfolioHideDust(this)" style="width:auto;">
+            <span>🧹 Hide Dust (&lt; ₹2,500)</span>
+          </label>
+          <label style="display:flex; align-items:center; gap:0.35rem; font-size:0.75rem; color:#e2e8f0; cursor:pointer;">
+            <input type="checkbox" id="portfolio-sort-urgency" checked onchange="togglePortfolioUrgencySort(this)" style="width:auto;">
+            <span>Sort: Urgent Sells First</span>
+          </label>
+          <button type="button" class="btn-table-action" style="padding:0.25rem 0.6rem; font-size:0.72rem;" onclick="setPortfolioAdviceFilter('ALL')">Show All</button>
+        </div>
+      </div>
+      <div id="portfolio-advisor-triage" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(195px, 1fr)); gap:0.55rem;">
+        <div style="font-size:0.78rem; color:#94a3b8;">Click <b>🧠 Audit Hold vs Sell</b> or refresh prices to generate clear Hold / Trim / Sell directives for your holdings.</div>
+      </div>
+      <div id="portfolio-advisor-rotation" style="margin-top:0.55rem; font-size:0.75rem; color:#6ee7b7;" hidden></div>
+    </div>
+
     <div class="portfolio-guidance">
-      <strong>Institutional Position Lifecycle (No Shifting Goalposts):</strong> Entry <b>Stop-Loss (1R)</b>, <b>Target 1</b>, and <b>Target 2</b> are frozen in your profile when added. Your <b>Active Stop-Loss is ratchet-only (moves UP only, never down)</b>—booking 50% at T1 automatically locks your stop to Break-Even. Today's live model signal is displayed separately as a <b>Thesis Health</b> check.
+      <strong>Institutional Position Lifecycle (No Shifting Goalposts):</strong> Entry <b>Stop-Loss (1R)</b>, <b>Target 1</b>, and <b>Target 2</b> are frozen in your profile when added. Your <b>Active Stop-Loss is ratchet-only (moves UP only, never down)</b>—click <b>🛡️ Lock Advisor SL</b> on any row to instantly lock the model's profit-lock or cut-loss floor.
     </div>
 
     <div class="table-responsive portfolio-table-wrap">
@@ -1369,7 +1416,7 @@
             <th>Unrealized P&amp;L · R</th>
             <th>Active SL (Ratchet ↑)</th>
             <th>Locked Targets (T1 / T2)</th>
-            <th>Exit Lifecycle &amp; Live Thesis</th>
+            <th>Hold / Sell Direction &amp; Bias Guard</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -1521,15 +1568,41 @@
     <div class="portfolio-heading">
       <div>
         <h1>🧬 Nifty 500 Self-Evolving Strategy Research Lab</h1>
-        <p>Multi-generation hierarchical evolutionary optimization across all 501 Nifty 500 stocks with Indian delivery charges, walk-forward folds, embargo, untouched holdout validation, and persistent checkpoints.</p>
+        <p>Runs 100% hands-free on an institutional off-market Auto-Pilot schedule — you never need to trigger daily refreshes, weekly walk-forward checks, or monthly re-evolutions manually.</p>
       </div>
-      <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-        <button class="btn-search" id="evo-btn-fast-refresh" type="button" style="background:#10b981;" onclick="refreshSavedElitesToday()" title="Re-score yesterday's saved champion elites on today's latest daily bars (~5–10 sec)">⚡ Fast Daily Elite Refresh</button>
-        <button class="btn-search" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()" title="Run full multi-generation warm-start evolution (weekly or manual)">▶ Full Re-Evolution</button>
-        <button class="btn-table-action" id="evo-btn-seeds" type="button" onclick="randomizeEvolutionSeeds()" title="Generate fresh random seeds for new strategy exploration">🎲 New Seeds</button>
-        <button class="btn-table-action" id="evo-btn-pause" type="button" onclick="pauseEvolutionExperiment()">⏸ Pause</button>
-        <button class="btn-table-action" id="evo-btn-resume" type="button" onclick="resumeEvolutionExperiment()">⏯ Resume</button>
-        <button class="btn-table-action" id="evo-btn-cancel" type="button" onclick="cancelEvolutionExperiment()">⏹ Cancel</button>
+      <div style="display:flex; gap:0.45rem; flex-wrap:wrap; opacity:0.85;">
+        <button class="btn-table-action" id="evo-btn-fast-refresh" type="button" onclick="refreshSavedElitesToday()" title="Manual override: re-score saved elites now">⚡ Manual Re-Score</button>
+        <button class="btn-table-action" id="evo-btn-start" type="button" onclick="startEvolutionExperiment()" title="Manual override: force full multi-generation walk-forward evolution now">▶ Manual Full Run</button>
+        <button class="btn-table-action" id="evo-btn-seeds" type="button" onclick="randomizeEvolutionSeeds()" title="Generate fresh random seeds">🎲 Seeds</button>
+        <button class="btn-table-action" id="evo-btn-pause" type="button" onclick="pauseEvolutionExperiment()">⏸</button>
+        <button class="btn-table-action" id="evo-btn-resume" type="button" onclick="resumeEvolutionExperiment()">⏯</button>
+        <button class="btn-table-action" id="evo-btn-cancel" type="button" onclick="cancelEvolutionExperiment()">⏹</button>
+      </div>
+    </div>
+
+    <!-- Autonomous Hands-Free Quant Auto-Pilot Schedule -->
+    <div class="card" style="margin-bottom:0.85rem; padding:0.85rem 1rem; border:1px solid rgba(16,185,129,0.45); background:rgba(16,185,129,0.07);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.55rem;">
+        <span style="font-weight:800; font-size:0.88rem; color:#34d399;">🤖 Institutional Quant Auto-Pilot Schedule (Hands-Free · Zero Login Blocking)</span>
+        <span class="badge-mini" style="color:#34d399; border-color:rgba(52,211,153,0.45);">Strictly Off-Market (Never Runs 09:10–15:40 IST)</span>
+      </div>
+      <div id="autopilot-schedule-summary" style="font-size:0.75rem; color:#cbd5e1; margin-bottom:0.6rem;">Loading autonomous schedule...</div>
+      <div class="bt-kpi-grid" style="grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));">
+        <article class="portfolio-summary-card">
+          <span>1. Daily EOD Data + Frozen-Genome Re-Score</span>
+          <strong id="autopilot-daily-val" style="font-size:0.8rem; color:#38bdf8;">16:10 IST (Mon–Fri)</strong>
+          <small style="font-size:0.68rem; color:#94a3b8;">OHLCV, 5m/15m, NSE Bhavcopy, Smart Money Early Accumulation, 12-Gene Top-24, Breakout/Support, Movers &amp; AlgoTrade</small>
+        </article>
+        <article class="portfolio-summary-card">
+          <span>2. Weekly Walk-Forward Health Check (7d)</span>
+          <strong id="autopilot-weekly-val" style="font-size:0.8rem; color:#fbbf24;">Auto every 7 days</strong>
+          <small style="font-size:0.68rem; color:#94a3b8;">Elite strategy walk-forward check on latest regime (off-market only)</small>
+        </article>
+        <article class="portfolio-summary-card">
+          <span>3. Monthly Full Re-Evolution (~20 Trading Days)</span>
+          <strong id="autopilot-monthly-val" style="font-size:0.8rem; color:#34d399;">Auto every 28 days</strong>
+          <small style="font-size:0.68rem; color:#94a3b8;">Full 12-Gene GA + DSR + Holdout Gate (matches R=19 rebalance cadence)</small>
+        </article>
       </div>
     </div>
 
@@ -1612,14 +1685,12 @@
             <option value="writeup" selected>Writeup Sec 19 (Pop 240 · 80 Gen)</option>
             <option value="heavy">Heavy RTX GPU (Pop 400 · 100 Gen)</option>
           </select>
-          <button class="btn-table-action" id="btn-hist-delta-sync" type="button" onclick="syncHistoricalMissingBars()" title="Fetches ONLY missing recent bars from Yahoo Finance (never re-downloads 27 years)">🔄 Sync Missing Bars (Delta)</button>
-          <button class="btn-table-action" id="btn-hist-reconcile" type="button" style="border-color:rgba(16,185,129,0.45); color:#34d399;" onclick="runPostMarketReconciliationNow()" title="Reconciles EOD daily bars AND appends latest 5m &amp; 15m candles into permanent local archive">📥 Reconcile EOD + 5m/15m</button>
-          <button class="btn-search" id="btn-run-rule-ga" type="button" style="background:#0284c7;" onclick="runNifty500RuleGa()" title="Runs 12-gene walk-forward GA with point-in-time liquidity mask, era costs, 20% STCG, DSR, null test, baselines &amp; untouched 3Y holdout">🧬 Run 12-Gene Walk-Forward GA</button>
+          <span class="tbl-badge strong-buy" style="font-size:0.72rem; padding:0.28rem 0.6rem;">● Auto-Reconciled Daily (16:10 IST) · 12-Gene Re-Scored Automatically</span>
         </div>
       </div>
 
       <div id="rule-ga-status-bar" class="portfolio-guidance" style="margin-bottom:0.7rem;">
-        <strong>12-Gene Rule GA Status:</strong> Ready. Click <b>🧬 Run 12-Gene Walk-Forward GA</b> to validate across 1999–2026 regimes, baselines, permutation null test &amp; untouched 3Y holdout.
+        <strong>12-Gene Rule GA Status:</strong> Auto-maintained on schedule (Daily EOD re-score · Monthly 20-trading-day full walk-forward re-evolution).
       </div>
 
       <div id="rule-ga-results-wrap" hidden>
@@ -1700,17 +1771,17 @@
         </div>
 
         <div class="bt-charts-grid">
-          <div class="table-responsive" style="max-height:320px; overflow-y:auto;">
-            <div class="section-head" style="margin-bottom:0.35rem;">🏦 Top Early Accumulation Opportunities Today (Age vs Remaining Life)</div>
+          <div class="table-responsive" style="max-height:420px; overflow-y:auto;">
+            <div class="section-head" style="margin-bottom:0.35rem;">🏦 Top Early Accumulation Opportunities Today (Wyckoff Buying Point vs Base)</div>
             <table class="stock-table">
-              <thead><tr><th>#</th><th>Symbol</th><th>Phase</th><th>Score</th><th>Age / Rem</th><th>5D Cont / Sust</th><th>From Day 0</th></tr></thead>
+              <thead><tr><th>#</th><th>Symbol</th><th>Wyckoff Rule &amp; Action</th><th>Phase</th><th>Score</th><th>Age / Rem</th><th>5D Cont / Sust</th><th>From Day 0</th></tr></thead>
               <tbody id="smga-opps-tbody"></tbody>
             </table>
           </div>
-          <div class="table-responsive" style="max-height:320px; overflow-y:auto;">
-            <div class="section-head" style="margin-bottom:0.35rem;">⚠️ High Institutional Distribution Warnings Today</div>
+          <div class="table-responsive" style="max-height:420px; overflow-y:auto;">
+            <div class="section-head" style="margin-bottom:0.35rem;">⚠️ High Institutional Distribution Warnings Today (Wyckoff Selling Point)</div>
             <table class="stock-table">
-              <thead><tr><th>#</th><th>Symbol</th><th>Phase</th><th>Dist Score</th><th>RelVol</th><th>RS 10D</th></tr></thead>
+              <thead><tr><th>#</th><th>Symbol</th><th>Wyckoff Rule &amp; Action</th><th>Phase</th><th>Dist Score</th><th>RelVol</th><th>RS 10D</th></tr></thead>
               <tbody id="smga-dist-tbody"></tbody>
             </table>
           </div>
@@ -1842,10 +1913,718 @@
     </div>
   </section>
 
-  <script src="/js/dashboard.js?v=20261205"></script>
+  <!-- TAB: FRESH BREAKOUT MOMENTUM (ANTI-FIZZLE VALIDATED) -->
+  <section id="breakouts-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>🚀 Breakout Momentum — Evo + Early Smart Money &amp; Anti-Fizzle Screener</h1>
+        <p>Prioritizes <b>Validated Evolution Lab Stage-2 Momentum + Early Smart Money Accumulation</b> (Top 26% 60D MomRank, Low Vol, Early SM Day 0–5 / Down-Day Inst / Quiet 15D Delivery) alongside fresh Day 0–3 anti-fizzle breakouts (20D/50D/60D/52W bases, NSE Bhavcopy delivery, low churn, Promoter stability).</p>
+      </div>
+      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+        <select id="bo-mode-filter" class="signal-filter-select" onchange="renderBreakoutTable()">
+          <option value="ALL" selected>All (Confirmed Breakouts &amp; Pre-Breakout Bases)</option>
+          <option value="CONFIRMED">🚀 Confirmed Breakouts Only (Close &gt;= Pivot, CLV &gt;= 0.65)</option>
+          <option value="PRE_BASE">🔥 Pre-Breakout Base (Evo + Early SM)</option>
+          <option value="EVO_SM">🔥 All Evo + Early SM Leaders</option>
+        </select>
+        <select id="bo-liq-filter" class="signal-filter-select" onchange="renderBreakoutTable()">
+          <option value="LARGE" selected>Large/Liquid Only (Validated &gt;= ₹50 Cr/d)</option>
+          <option value="ALL">All Liquid (&gt;= ₹10 Cr/d)</option>
+        </select>
+        <input type="text" id="bo-search-input" class="search-input" style="width:170px;" placeholder="Filter symbol / sector..." oninput="renderBreakoutTable()">
+        <span class="tbl-badge strong-buy" style="font-size:0.71rem; padding:0.28rem 0.6rem;">● Auto-Synced Live</span>
+      </div>
+    </div>
+    <div id="bo-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.55rem;">Auto-synced on latest EOD &amp; live quotes</div>
+
+    <div class="card" id="bo-validation-box" style="margin-bottom:1rem; padding:0.85rem 1rem;">
+      <span style="color:#94a3b8; font-size:0.82rem;">Automatically validated against 6-year out-of-sample Nifty 500 data.</span>
+    </div>
+
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Stock &amp; Quality</th>
+            <th>Breakout &amp; Carry Score</th>
+            <th>Price &amp; 52W</th>
+            <th>Technicals &amp; RS</th>
+            <th>Delivery, SEBI &amp; Checks</th>
+            <th>Stop &amp; Targets</th>
+          </tr>
+        </thead>
+        <tbody id="bo-screener-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Loading fresh breakout screener...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: LONG SUPPORT ZONE COILS (ABOUT TO RISE - VALIDATED) -->
+  <section id="support-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>🛡️ Support Zone Coils — Down-Day Institutional Floor &amp; Turn-Up</h1>
+        <p>Prioritizes <b>Validated Down-Day Institutional Support Coils</b> (<code>Down-Day RS &gt;= +0.30%</code> + <code>Deliv &gt;= 42%</code> + <code>5D Delivery &gt;= 1.15x</code> + <code>Churn &lt;= 1.0</code> — OOS <b>71.8% WR at 60D/+5%</b> &amp; <b>+2.18% Net PF 1.75 Uncapped</b>) alongside multi-month 90D support floors holding above/near 200-DMA.</p>
+      </div>
+      <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+        <select id="sup-mode-filter" class="signal-filter-select" onchange="renderSupportTable()">
+          <option value="DDRS">🔥 Validated Down-Day Inst Floor Only (Default &lt;55% Breadth)</option>
+          <option value="TURNING_UP">📈 Turning Up Only (CLV &gt;= 0.60)</option>
+          <option value="ALL" selected>All Above-200DMA Coils (Deliv &gt;= 45%, R:R &gt;= 1.8)</option>
+        </select>
+        <select id="sup-liq-filter" class="signal-filter-select" onchange="renderSupportTable()">
+          <option value="LARGE" selected>Large/Liquid Only (Validated &gt;= ₹50 Cr/d)</option>
+          <option value="ALL">All Liquid (&gt;= ₹10 Cr/d)</option>
+        </select>
+        <input type="text" id="sup-search-input" class="search-input" style="width:170px;" placeholder="Filter symbol / sector..." oninput="renderSupportTable()">
+        <span class="tbl-badge strong-buy" style="font-size:0.71rem; padding:0.28rem 0.6rem;">● Auto-Synced Live</span>
+      </div>
+    </div>
+    <div id="sup-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.55rem;">Auto-synced on latest EOD &amp; live quotes</div>
+
+    <div class="card" id="sup-validation-box" style="margin-bottom:1rem; padding:0.85rem 1rem;">
+      <span style="color:#94a3b8; font-size:0.82rem;">Automatically validated against 6-year support-hold Nifty 500 data.</span>
+    </div>
+
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Stock &amp; Quality</th>
+            <th>Support Floor &amp; Readiness</th>
+            <th>Price &amp; 200-DMA</th>
+            <th>Turn-Up Momentum</th>
+            <th>Delivery, SEBI &amp; Checks</th>
+            <th>Stop &amp; Targets</th>
+          </tr>
+        </thead>
+        <tbody id="sup-screener-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Loading support zone screener...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: AUTOTRADE USER PROFILE & 4-PROFILE 5-DAY STRATEGY ARENA -->
+  <section id="autotrade-panel" class="main-container dashboard-panel" hidden>
+    <!-- 8-PROFILE AUTONOMOUS 5-DAY STRATEGY & TIMING BENCHMARK ARENA (OPEN+30M vs CLOSE-30M) -->
+    <div class="card" style="margin-bottom:1.15rem; padding:1rem; border:1px solid rgba(16,185,129,0.45); background:rgba(15,23,42,0.72);">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.5rem;">
+        <div>
+          <h1 style="margin:0; font-size:1.15rem; color:#34d399;">🏆 8-Profile Autonomous 5-Day Strategy &amp; Timing Arena (Open+30m vs Close-30m)</h1>
+          <p style="margin:0.25rem 0 0; font-size:0.77rem; color:#cbd5e1;">4 strategies × 2 live NSE windows (<b>🌅 09:45 IST Open+30m</b> vs <b>🌇 15:00 IST Close-30m</b>) · <code>₹5,00,000</code> each · <code>₹50,000</code>/trade · <b>Max 3 buys/day, Max 10 open slots</b> · <b>ZERO off-hours trades</b> · <b>Mandatory 5-trading-day square-off</b> net of <code>0.38%</code> costs.</p>
+        </div>
+        <span class="tbl-badge strong-buy" style="font-size:0.72rem; padding:0.28rem 0.65rem;">● Live NSE Windows Only (09:45 &amp; 15:00 IST)</span>
+      </div>
+      <div id="arena-leader-banner" style="font-size:0.8rem; font-weight:700; color:#38bdf8; margin-bottom:0.25rem;">Loading 8-Profile Strategy Arena leaderboard...</div>
+      <div id="arena-timing-banner" style="font-size:0.75rem; color:#cbd5e1; margin-bottom:0.65rem;"></div>
+
+      <div style="overflow-x:auto; margin-bottom:0.85rem;">
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Strategy Profile &amp; Strict Entry Rule</th>
+              <th>Execution Window</th>
+              <th>Equity (Start ₹5L)</th>
+              <th>Total Net Return %</th>
+              <th>Realized / Unrealized</th>
+              <th>5D Closed WR &amp; Avg</th>
+              <th>Slots</th>
+              <th>Profile</th>
+            </tr>
+          </thead>
+          <tbody id="arena-leaderboard-tbody">
+            <tr><td colspan="9" class="portfolio-empty">Loading 8-Profile Arena leaderboard...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- PROFILE-BY-PROFILE NIFTY 50 REGIME ATTRIBUTION & SQUARED-OFF TRADE EXPORT -->
+      <div style="margin-bottom:0.95rem; padding:0.75rem 0.85rem; border-radius:8px; background:rgba(2,6,23,0.58); border:1px solid rgba(56,189,248,0.32);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.4rem;">
+          <div>
+            <div style="font-size:0.84rem; font-weight:800; color:#38bdf8;">🧪 Squared-Off Trade Alpha vs. Nifty 50 Regime Attribution (Profile-by-Profile)</div>
+            <div id="arena-attribution-summary" style="font-size:0.72rem; color:#94a3b8; margin-top:2px;">Tests whether each profile won only because Nifty rose (≥ +0.75%) or still generated alpha when Nifty was Sideways (±0.75%) / Down (≤ -0.75%).</div>
+          </div>
+          <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+            <select id="arena-export-profile" class="signal-filter-select" style="width:auto; font-size:0.73rem; padding:0.28rem 0.5rem;" onchange="loadArenaAttributionReport()">
+              <option value="">All 8 Profiles</option>
+              <option value="arena_wyckoff_open30m">Arena_Wyckoff_Open30m</option>
+              <option value="arena_smartmoney_wyckoff_open30m">Arena_SmartMoney_Wyckoff_Open30m</option>
+              <option value="arena_k12_gene_open30m">Arena_K12_Gene_Open30m</option>
+              <option value="arena_tomorrow_gainers_open30m">Arena_Tomorrow_Gainers_Open30m</option>
+              <option value="arena_wyckoff_close30m">Arena_Wyckoff_Close30m</option>
+              <option value="arena_smartmoney_wyckoff_close30m">Arena_SmartMoney_Wyckoff_Close30m</option>
+              <option value="arena_k12_gene_close30m">Arena_K12_Gene_Close30m</option>
+              <option value="arena_tomorrow_gainers_close30m">Arena_Tomorrow_Gainers_Close30m</option>
+            </select>
+            <label style="display:flex; align-items:center; gap:0.28rem; font-size:0.71rem; color:#cbd5e1; cursor:pointer;">
+              <input type="checkbox" id="arena-export-include-open" style="width:auto;" />
+              <span>Include Open MTM</span>
+            </label>
+            <button type="button" class="btn-table-action" style="font-size:0.72rem; padding:0.3rem 0.6rem; background:rgba(16,185,129,0.2); border-color:rgba(16,185,129,0.5); color:#34d399;" onclick="exportArenaSquaredOffReport('csv')">📊 Export CSV (Excel)</button>
+            <button type="button" class="btn-table-action" style="font-size:0.72rem; padding:0.3rem 0.6rem; background:rgba(56,189,248,0.2); border-color:rgba(56,189,248,0.5); color:#38bdf8;" onclick="exportArenaSquaredOffReport('html')">📄 Export Report (PDF/HTML)</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="scanner-table">
+            <thead>
+              <tr>
+                <th>Profile &amp; Window</th>
+                <th>All Closed (Avg · Alpha)</th>
+                <th>Nifty UP (≥ +0.75%)</th>
+                <th>Nifty Sideways (±0.75%)</th>
+                <th>Nifty DOWN (≤ -0.75%)</th>
+                <th>Sideways + Down</th>
+                <th>Alpha vs. Beta Verdict</th>
+              </tr>
+            </thead>
+            <tbody id="arena-attribution-tbody">
+              <tr><td colspan="7" class="portfolio-empty">Loading Nifty-regime attribution matrix...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(500px, 1fr)); gap:0.85rem;">
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.8rem; font-weight:800; color:#38bdf8; margin-bottom:0.35rem;">📂 Open Arena Trades (Auto 5-Trading-Day Square-Off Countdown)</div>
+          <table class="scanner-table">
+            <thead>
+              <tr><th>Profile</th><th>Stock &amp; Signal</th><th>Entry</th><th>Live</th><th>Hold</th><th>Net % / P&amp;L</th></tr>
+            </thead>
+            <tbody id="arena-open-tbody">
+              <tr><td colspan="6" class="portfolio-empty">Loading open arena trades...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.8rem; font-weight:800; color:#34d399; margin-bottom:0.35rem;">✅ Closed 5-Day Square-Off History (Net of 0.38% Costs · vs. Nifty 50)</div>
+          <table class="scanner-table">
+            <thead>
+              <tr><th>Profile</th><th>Stock</th><th>Entry → Exit</th><th>Net % / P&amp;L</th><th>Nifty % / α</th><th>Regime</th></tr>
+            </thead>
+            <tbody id="arena-closed-tbody">
+              <tr><td colspan="6" class="portfolio-empty">Closed trades appear automatically after 5 trading days.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="portfolio-heading">
+      <div>
+        <h1>🤖 Legacy AutoTrade Profile — Evo + Early SM Momentum vs Support + Down-Day Inst</h1>
+        <p>Automated paper-trading profile (<code>data/users/autotrade.json</code>): buys <b>Top 5 Evo + Early SM Momentum</b> + <b>Top 5 Support Coil + Down-Day Inst Floor</b> every trading day at Market Open (9:16 AM IST) using the active validated exit rule below (default <b>30D / +5%</b>).</p>
+      </div>
+      <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+        <select id="at-rule-preset" class="signal-filter-select" style="width:auto;" onchange="updateAutoTradeRulePreset(this)" title="Select validated holding period and upside exit target">
+          <option value="30|5" selected>30D / +5% (Validated High WR)</option>
+          <option value="60|5">60D / +5% (Max WR ~81%)</option>
+          <option value="60|15">60D / +15% (Balanced)</option>
+          <option value="60|0">60D Uncapped (Max Profit)</option>
+          <option value="5|5">5D / +5% (Short Test)</option>
+        </select>
+        <label style="display:flex; align-items:center; gap:0.35rem; font-size:0.76rem; color:#e2e8f0; cursor:pointer; padding:0.3rem 0.6rem; border-radius:6px; background:rgba(15,23,42,0.7); border:1px solid rgba(148,163,184,0.25);">
+          <input type="checkbox" id="at-auto-toggle" checked onchange="toggleAutoTradeEnabled(this)" style="width:auto;">
+          <span>Auto 9:16 AM IST</span>
+        </label>
+        <button type="button" class="btn-table-action" onclick="switchToAutoTradeProfile()">👤 Open AutoTrade Profile</button>
+      </div>
+    </div>
+    <div id="at-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.65rem;">Loading AutoTrade tracker...</div>
+
+    <div class="card" id="at-live-comparison-box" style="margin-bottom:1rem; padding:0.9rem 1rem;"></div>
+
+    <div class="card" style="margin-bottom:1rem; padding:0.9rem 1rem;">
+      <div class="section-head" id="at-bt-heading" style="margin-bottom:0.55rem;">📈 6-Year Historical Simulation of Active Rule (Buy Open → Exit +5% or 30 Trading Days, Net of 0.38% NSE Costs)</div>
+      <div id="at-backtest-box"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:1rem; padding:0; overflow-x:auto;">
+      <div style="padding:0.7rem 1rem; border-bottom:1px solid var(--border-color); font-weight:700; font-size:0.86rem;">📂 Active Open AutoTrade Positions (Auto-Synced to <code>AutoTrade</code> User Profile)</div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th>Stock</th>
+            <th>Entry / Age</th>
+            <th>Buy Price</th>
+            <th>Live / High</th>
+            <th>Target / Hold</th>
+            <th>Net Return %</th>
+            <th>Net P&amp;L</th>
+          </tr>
+        </thead>
+        <tbody id="at-open-tbody">
+          <tr><td colspan="8" class="portfolio-empty">Loading open AutoTrade positions...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <div style="padding:0.7rem 1rem; border-bottom:1px solid var(--border-color); font-weight:700; font-size:0.86rem;">✅ Closed AutoTrade History (Target Hits vs Max-Hold Time Exits)</div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th>Stock</th>
+            <th>Period (Hold)</th>
+            <th>Entry</th>
+            <th>Exit</th>
+            <th>Exit Reason</th>
+            <th>Net Return %</th>
+            <th>Net P&amp;L</th>
+          </tr>
+        </thead>
+        <tbody id="at-closed-tbody">
+          <tr><td colspan="8" class="portfolio-empty">Loading closed AutoTrade history...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: ALGOTRADE LIVE BUY-NOW & WHATSAPP (+918008439238) REMINDER ENGINE -->
+  <section id="algotrade-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>⚡ AlgoTrade — Live High-Certainty BUY NOW &amp; WhatsApp Exit Coach</h1>
+        <p>Filters only institutional-grade <b>BUY NOW</b> setups (Stage-2 Confirmed Breakout + Evo Early SM, Live T1 ≥ 1.8R, E[R] ≥ +0.15R, CLV ≥ 0.65, Deliv ≥ 42%, RSI ≤ 73, 0–2.5% pivot extension), dispatches instant WhatsApp alerts to <code>+918008439238</code> with exact Entry / SL / T1 / T2, and repeats nagging reminders every 15 min until you book profit or cut losses.</p>
+      </div>
+      <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+        <button type="button" id="algo-scan-btn" class="btn-search" style="background:#10b981;" onclick="scanAlgoTradeNow(false)">⚡ Scan Buy-Now Signals</button>
+        <button type="button" id="algo-rem-btn" class="btn-table-action" onclick="checkAlgoRemindersNow(true)">🔔 Check Exit Reminders Now</button>
+        <button type="button" id="algo-test-wa-btn" class="btn-search" style="background:#16a34a;" onclick="sendAlgoTestWhatsApp()">📲 Send Test WhatsApp</button>
+        <button type="button" class="btn-table-action" onclick="enableBrowserNotificationsForAlgo()">🔔 Browser Alerts</button>
+      </div>
+    </div>
+
+    <div id="algo-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.55rem;">Loading AlgoTrade engine...</div>
+    <div id="algo-toast-banner" class="portfolio-notice" style="margin-bottom:0.75rem; border-color:rgba(16,185,129,0.5); background:rgba(16,185,129,0.1); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;" hidden></div>
+
+    <!-- Urgent Cut-Loss / Profit-Booking Nagging Banner -->
+    <div id="algo-urgent-reminders-box" class="card" style="margin-bottom:1rem; padding:0.85rem 1rem; border:1px solid rgba(239,68,68,0.65); background:rgba(127,29,29,0.18);" hidden></div>
+
+    <!-- High-Certainty BUY NOW Candidates -->
+    <div class="card" style="margin-bottom:1rem; padding:0; overflow-x:auto;">
+      <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+        <div>
+          <span style="font-weight:800; font-size:0.88rem; color:#34d399;">🎯 High-Certainty BUY NOW Opportunities (Live Price · Instant WhatsApp Alert)</span>
+          <div style="font-size:0.72rem; color:#94a3b8;">Only stocks passing all institutional gates (Large/Liquid, 0–2.5% pivot extension, CLV ≥ 0.65, Deliv ≥ 42%, Churn ≤ 1.2, Live R:R ≥ 1.8R, Sector Cap OK) auto-fire WhatsApp Buy alerts.</div>
+        </div>
+        <button type="button" class="btn-table-action" style="font-size:0.72rem; color:#34d399; border-color:rgba(52,211,153,0.45);" onclick="scanAlgoTradeNow(true)">🚀 Scan &amp; Auto-Send WhatsApp</button>
+      </div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Stock &amp; Certainty</th>
+            <th>Live Price &amp; E[R]</th>
+            <th>SL, T1, T2 &amp; BE</th>
+            <th>Regime Sizing (w_reg)</th>
+            <th>Institutional Gate Checks</th>
+            <th>Alert Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="algo-buy-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Scanning high-certainty BUY NOW opportunities...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Active Tracked Positions & Automatic Profit / Cut-Loss Reminder Monitor -->
+    <div class="card" style="margin-bottom:1rem; padding:0; overflow-x:auto;">
+      <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+        <div>
+          <span style="font-weight:800; font-size:0.88rem; color:#38bdf8;">🛡️ Active Tracked Positions — 60s Profit &amp; Cut-Loss Nagging Monitor</span>
+          <div style="font-size:0.72rem; color:#94a3b8;">Auto-monitors every tracked AlgoTrade buy AND locked Trading positions in your portfolio. Repeats WhatsApp alerts if you don't cut a breached SL, lock breakeven at +1R, or book 50% at T1.</div>
+        </div>
+      </div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Stock &amp; Origin</th>
+            <th>Entry &amp; Qty</th>
+            <th>Live &amp; Peak</th>
+            <th>Live P&amp;L / R-Mult</th>
+            <th>Active SL &amp; Targets</th>
+            <th>Coach Verdict &amp; Reminders</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="algo-pos-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Loading tracked positions...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- WhatsApp Automation Settings (+918008439238) -->
+    <div class="card" style="margin-bottom:1rem; padding:0.9rem 1rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.65rem;">
+        <div>
+          <span class="section-head">📲 WhatsApp Instant Alert &amp; Reminder Gateway Settings</span>
+          <div id="algo-wa-cred-hint" style="font-size:0.73rem; color:#fbbf24; margin-top:2px;">Checking WhatsApp gateway status...</div>
+        </div>
+      </div>
+
+      <form class="edit-pos-form" onsubmit="saveAlgoWhatsAppConfig(event)">
+        <div class="edit-pos-grid" style="grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));">
+          <label>Target WhatsApp Number
+            <input type="text" id="algo-wa-phone" value="+918008439238" placeholder="+918008439238" required>
+          </label>
+          <label>WhatsApp Delivery Provider
+            <select id="algo-wa-provider" onchange="onAlgoProviderChange()">
+              <option value="CallMeBot" selected>CallMeBot (Free · 30s Setup · Silent Push)</option>
+              <option value="MetaCloud">Meta WhatsApp Cloud API (Official)</option>
+              <option value="Twilio">Twilio WhatsApp API</option>
+              <option value="WaMeFallback">1-Click wa.me Link Only (No API Key)</option>
+            </select>
+          </label>
+          <label>Min Certainty Score (50–95)
+            <input type="number" id="algo-min-cert" min="50" max="95" step="1" value="75">
+          </label>
+          <label>Repeat Reminder Every (min)
+            <input type="number" id="algo-repeat-min" min="5" max="120" step="5" value="15">
+          </label>
+        </div>
+
+        <!-- CallMeBot Credentials -->
+        <div id="algo-cred-callmebot" class="edit-pos-grid" style="grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top:0.5rem;">
+          <label>CallMeBot API Key (leave blank to keep saved)
+            <input type="password" id="algo-wa-cmb-key" placeholder="Paste CallMeBot apikey (e.g. 1234567)" autocomplete="off">
+          </label>
+          <div style="font-size:0.72rem; color:#cbd5e1; display:flex; align-items:center; line-height:1.45;">
+            <span><b>Free 30-sec setup:</b> Save <code>+34 644 71 98 39</code> on WhatsApp, send <code>I allow callmebot to send me messages</code>, then paste the numeric apikey it replies with here.</span>
+          </div>
+        </div>
+
+        <!-- Meta Cloud API Credentials -->
+        <div id="algo-cred-meta" class="edit-pos-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-top:0.5rem;" hidden>
+          <label>Meta Phone Number ID
+            <input type="text" id="algo-wa-meta-id" placeholder="e.g. 109876543210987" autocomplete="off">
+          </label>
+          <label>Meta Permanent Access Token
+            <input type="password" id="algo-wa-meta-token" placeholder="Paste Meta Bearer token" autocomplete="off">
+          </label>
+        </div>
+
+        <!-- Twilio Credentials -->
+        <div id="algo-cred-twilio" class="edit-pos-grid" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-top:0.5rem;" hidden>
+          <label>Twilio Account SID
+            <input type="text" id="algo-wa-tw-sid" placeholder="ACxxxxxxxxxxxxxxxx" autocomplete="off">
+          </label>
+          <label>Twilio Auth Token
+            <input type="password" id="algo-wa-tw-token" placeholder="Paste Twilio Auth Token" autocomplete="off">
+          </label>
+          <label>Twilio WhatsApp From
+            <input type="text" id="algo-wa-tw-from" placeholder="whatsapp:+14155238886" autocomplete="off">
+          </label>
+        </div>
+
+        <div style="display:flex; gap:1rem; flex-wrap:wrap; align-items:center; justify-content:space-between; margin-top:0.7rem;">
+          <div style="display:flex; gap:1rem; flex-wrap:wrap; font-size:0.76rem; color:#e2e8f0;">
+            <label style="flex-direction:row; align-items:center; gap:0.4rem; cursor:pointer;">
+              <input type="checkbox" id="algo-auto-buy" checked style="width:auto;">
+              <span>Auto-send BUY NOW alerts</span>
+            </label>
+            <label style="flex-direction:row; align-items:center; gap:0.4rem; cursor:pointer;">
+              <input type="checkbox" id="algo-auto-exit" checked style="width:auto;">
+              <span>Auto-repeat Cut-Loss / Profit reminders</span>
+            </label>
+            <label style="flex-direction:row; align-items:center; gap:0.4rem; cursor:pointer;">
+              <input type="checkbox" id="algo-mon-manish" checked style="width:auto;">
+              <span>Also watch locked Trading positions in My Portfolio</span>
+            </label>
+          </div>
+          <button type="submit" class="btn-search">💾 Save WhatsApp Settings</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- WhatsApp Dispatch Outbox / Audit Log -->
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <div style="padding:0.7rem 1rem; border-bottom:1px solid var(--border-color); font-weight:700; font-size:0.86rem;">📨 WhatsApp Alert &amp; Reminder Dispatch Log (Every message also includes a 1-click <code>wa.me</code> fallback)</div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Time (IST)</th>
+            <th>Alert Type</th>
+            <th>Stock &amp; Phone</th>
+            <th>WhatsApp Message Preview</th>
+            <th>Delivery Status</th>
+            <th>Open</th>
+          </tr>
+        </thead>
+        <tbody id="algo-log-tbody">
+          <tr><td colspan="6" class="portfolio-empty">Loading WhatsApp dispatch history...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: DAILY TOP GAINERS & LOSERS PATTERN RECORDER & TOMORROW MOVER PREDICTOR -->
+  <section id="movers-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>📈 Daily Top Gainers &amp; Losers — Pattern Recorder &amp; Tomorrow Mover Predictor</h1>
+        <p>Records Nifty 500 Top 15 Gainers &amp; Losers every trading day into <code>data/evolution/daily_movers_history.json</code> along with their exact <b>pre-move (T-1) footprints</b>. Honestly tracks when recorded days are still too few to confirm a pattern, keeps archiving automatically every day, and flags stocks right now that resemble the Gainer or Loser pre-move signature for <b>tomorrow</b>.</p>
+      </div>
+      <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+        <span class="tbl-badge strong-buy" style="font-size:0.72rem; padding:0.28rem 0.6rem;">● Auto-Recorded Daily (Live + 15:35 IST EOD)</span>
+        <a href="/api/movers/history.json" target="_blank" rel="noopener" class="btn-table-action" style="text-decoration:none; padding:0.35rem 0.65rem; font-size:0.74rem;">📥 View JSON Archive</a>
+      </div>
+    </div>
+
+    <div id="movers-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.65rem;">Loading Daily Top Gainers &amp; Losers archive...</div>
+
+    <!-- Pattern Confirmation Status Banner -->
+    <div id="movers-pattern-banner" class="card" style="margin-bottom:1rem; padding:0.9rem 1rem; border:1px solid rgba(56,189,248,0.5);"></div>
+
+    <!-- Flagged for Tomorrow: Potential Top Gainers & Potential Top Losers -->
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(520px, 1fr)); gap:1rem; margin-bottom:1rem;">
+      <div class="card" style="padding:0; overflow-x:auto; border-color:rgba(16,185,129,0.4);">
+        <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+          <div style="font-weight:800; font-size:0.88rem; color:#34d399;">🚀 Flagged: Tomorrow Potential Top Gainers</div>
+          <div style="font-size:0.71rem; color:#94a3b8;">Current Nifty 500 stocks whose T-0 setup right now matches the T-1 pre-move signature of Top Gainers.</div>
+        </div>
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>Flag &amp; Stock</th>
+              <th>Live / Today</th>
+              <th>Pattern Match</th>
+              <th>Matched Pre-Move Traits</th>
+              <th>Open</th>
+            </tr>
+          </thead>
+          <tbody id="movers-tomorrow-gainers-tbody">
+            <tr><td colspan="5" class="portfolio-empty">Scanning tomorrow's potential gainers...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card" style="padding:0; overflow-x:auto; border-color:rgba(239,68,68,0.4);">
+        <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+          <div style="font-weight:800; font-size:0.88rem; color:#f87171;">🔻 Flagged: Tomorrow Potential Top Losers</div>
+          <div style="font-size:0.71rem; color:#94a3b8;">Current Nifty 500 stocks whose T-0 setup right now matches the T-1 pre-move signature of Top Losers.</div>
+        </div>
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>Flag &amp; Stock</th>
+              <th>Live / Today</th>
+              <th>Pattern Match</th>
+              <th>Matched Warning Traits</th>
+              <th>Open</th>
+            </tr>
+          </thead>
+          <tbody id="movers-tomorrow-losers-tbody">
+            <tr><td colspan="5" class="portfolio-empty">Scanning tomorrow's potential losers...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Today's Recorded Top 15 Gainers & Top 15 Losers -->
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(520px, 1fr)); gap:1rem; margin-bottom:1rem;">
+      <div class="card" style="padding:0; overflow-x:auto;">
+        <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+          <div style="font-weight:800; font-size:0.88rem; color:#34d399;">🟢 Today's Recorded Top 15 Gainers (with Yesterday's T-1 Footprint)</div>
+          <div style="font-size:0.71rem; color:#94a3b8;">Exact T-1 pre-move traits archived so the engine learns what preceded each big rally.</div>
+        </div>
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Stock &amp; Sector</th>
+              <th>Price &amp; % Move</th>
+              <th>Today Vol / T-1</th>
+              <th>Pre-Move (T-1) Traits</th>
+            </tr>
+          </thead>
+          <tbody id="movers-today-gainers-tbody">
+            <tr><td colspan="5" class="portfolio-empty">Loading today's top gainers...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card" style="padding:0; overflow-x:auto;">
+        <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+          <div style="font-weight:800; font-size:0.88rem; color:#f87171;">🔴 Today's Recorded Top 15 Losers (with Yesterday's T-1 Footprint)</div>
+          <div style="font-size:0.71rem; color:#94a3b8;">Exact T-1 pre-move traits archived so the engine learns what preceded each sharp selloff.</div>
+        </div>
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Stock &amp; Sector</th>
+              <th>Price &amp; % Move</th>
+              <th>Today Vol / T-1</th>
+              <th>Pre-Move (T-1) Traits</th>
+            </tr>
+          </thead>
+          <tbody id="movers-today-losers-tbody">
+            <tr><td colspan="5" class="portfolio-empty">Loading today's top losers...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Pattern Discovery Stats: Recorded Live Days vs 120-Day Historical Prior + Sector Clusters -->
+    <div class="card" style="margin-bottom:1rem; padding:0.9rem 1rem;">
+      <div class="section-head" style="margin-bottom:0.5rem;">🧬 Discovered T-1 Pre-Move Patterns (Live Recorded Archive)</div>
+      <div style="display:flex; gap:1rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+        <div><span style="font-size:0.72rem; color:#94a3b8; display:block; margin-bottom:3px;">Hot Gainer Sectors (Recorded):</span><div id="movers-hot-sectors" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div></div>
+        <div><span style="font-size:0.72rem; color:#94a3b8; display:block; margin-bottom:3px;">Weak Loser Sectors (Recorded):</span><div id="movers-weak-sectors" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div></div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:1rem; margin-bottom:1rem;">
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.78rem; font-weight:700; color:#34d399; margin-bottom:0.35rem;">Recorded Top Gainers — T-1 Separation vs Rest of Market</div>
+          <table class="scanner-table">
+            <thead><tr><th>T-1 Factor</th><th>Gainer Mean</th><th>Market Base</th><th>Effect</th><th>Confirmation</th></tr></thead>
+            <tbody id="movers-rec-gainer-edges"></tbody>
+          </table>
+        </div>
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.78rem; font-weight:700; color:#f87171; margin-bottom:0.35rem;">Recorded Top Losers — T-1 Separation vs Rest of Market</div>
+          <table class="scanner-table">
+            <thead><tr><th>T-1 Factor</th><th>Loser Mean</th><th>Market Base</th><th>Effect</th><th>Confirmation</th></tr></thead>
+            <tbody id="movers-rec-loser-edges"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="movers-hist-heading" class="section-head" style="margin-bottom:0.5rem;">📚 Strictly Causal 120-Day Historical NSE Baseline</div>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:1rem;">
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.76rem; font-weight:700; color:#6ee7b7; margin-bottom:0.35rem;">Historical NSE Gainers (T-1 Baseline)</div>
+          <table class="scanner-table">
+            <thead><tr><th>T-1 Factor</th><th>Gainer Mean</th><th>Market Base</th><th>Effect</th><th>Status</th></tr></thead>
+            <tbody id="movers-hist-gainer-edges"></tbody>
+          </table>
+        </div>
+        <div style="overflow-x:auto;">
+          <div style="font-size:0.76rem; font-weight:700; color:#fca5a5; margin-bottom:0.35rem;">Historical NSE Losers (T-1 Baseline)</div>
+          <table class="scanner-table">
+            <thead><tr><th>T-1 Factor</th><th>Loser Mean</th><th>Market Base</th><th>Effect</th><th>Status</th></tr></thead>
+            <tbody id="movers-hist-loser-edges"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Persisted Daily JSON Recording History & Next-Day Grading Log -->
+    <div class="card" style="padding:0; overflow-x:auto;">
+      <div style="padding:0.7rem 1rem; border-bottom:1px solid var(--border-color); font-weight:700; font-size:0.86rem;">🗂️ Recorded Daily JSON Archive &amp; Auto-Graded Next-Day Accuracy (<code>data/evolution/daily_movers_history.json</code>)</div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Trading Date</th>
+            <th>Recorded At (IST)</th>
+            <th>Nifty 500 Median</th>
+            <th>#1 Gainer</th>
+            <th>#1 Loser</th>
+            <th>Tomorrow Flags</th>
+            <th>Prev-Day Graded Hits</th>
+          </tr>
+        </thead>
+        <tbody id="movers-timeline-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Loading archived recording history...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: STRICT CLASSICAL WYCKOFF SCREENER (BEST BUY -> LEAST READY, ZERO LOOSENED GATES) -->
+  <section id="wyckoff-panel" class="main-container dashboard-panel" hidden>
+    <div class="portfolio-heading">
+      <div>
+        <h1>🏛️ Strict Classical Wyckoff Screener — Best Buy to Least Ready</h1>
+        <p>Pure textbook Richard Wyckoff schematic rules across liquid Nifty 500 stocks (≥ ₹25 Cr/day turnover). Ranked strictly: <b>Tier 1 Phase D LPS Pullback</b> (confirmed SOS ≥1.4x vol + calm pullback -1.5%..-6.5% on dry-up ≤0.85x vol) → <b>Tier 2 Phase C True Spring</b> (undercut + reclaim CLV ≥0.65, R:R ≥2R) → <b>Tier 3 Fresh SOS</b> (strictly ≤+2.5% pivot, ≥1.5x vol, CLV ≥0.70) → <b>Tier 4 Tight Base Watchlist</b>. <b>Zero screws are ever loosened</b> just to fill the list.</p>
+      </div>
+      <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+        <span class="tbl-badge strong-buy" style="font-size:0.72rem; padding:0.28rem 0.65rem;">● Auto-Synced Live (Every View + Daily EOD)</span>
+      </div>
+    </div>
+
+    <div id="wyk-status-msg" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.65rem;">Scanning strict Wyckoff schematics across Nifty 500...</div>
+
+    <!-- Strict Gate Transparency & Rejection Audit -->
+    <div id="wyk-strict-stats-box" style="margin-bottom:0.9rem;"></div>
+
+    <!-- Tier Filter Pills -->
+    <div id="wyk-tier-filters" class="filter-pills" style="margin-bottom:0.75rem;">
+      <button type="button" class="f-pill active" onclick="setWyckoffTierFilter('ALL', this)">All Ranked (Buys → Watch)</button>
+      <button type="button" class="f-pill" onclick="setWyckoffTierFilter('BUYS_ONLY', this)">🟢 Strict Buying Points Only</button>
+      <button type="button" class="f-pill" onclick="setWyckoffTierFilter('LPS_PULLBACK', this)">🏆 Tier 1: LPS Pullbacks</button>
+      <button type="button" class="f-pill" onclick="setWyckoffTierFilter('SPRING', this)">🌱 Tier 2: True Springs</button>
+      <button type="button" class="f-pill" onclick="setWyckoffTierFilter('FRESH_SOS', this)">🚀 Tier 3: Fresh SOS (≤2.5%)</button>
+      <button type="button" class="f-pill" onclick="setWyckoffTierFilter('TIGHT_BASE_WATCH', this)">👀 Tier 4: Base Coils Watch</button>
+    </div>
+
+    <!-- Ranked Wyckoff Accumulation Table (Best Buy -> Least Ready) -->
+    <div class="card" style="margin-bottom:1rem; padding:0; overflow-x:auto;">
+      <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+        <div style="font-weight:800; font-size:0.88rem; color:#34d399;">🏆 Strict Wyckoff Accumulation Ranking (Best Buy → Watchlist)</div>
+        <div style="font-size:0.71rem; color:#94a3b8;">If 0 stocks pass strict LPS, Spring, or Fresh SOS gates today, the table honestly stays empty rather than loosening pullback or volume rules.</div>
+      </div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>Rank</th>
+            <th>Stock, Tier &amp; Stage</th>
+            <th>Live Price &amp; Trend</th>
+            <th>40D Base &amp; Pullback</th>
+            <th>Effort vs Result (Vol/CLV/Deliv)</th>
+            <th>Strict SL &amp; Target</th>
+            <th>Strict Wyckoff Rules Passed</th>
+          </tr>
+        </thead>
+        <tbody id="wyk-buy-tbody">
+          <tr><td colspan="7" class="portfolio-empty">Loading strict Wyckoff screener...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Strict Wyckoff Distribution Selling Points Table -->
+    <div class="card" style="padding:0; overflow-x:auto; border-color:rgba(239,68,68,0.4);">
+      <div style="padding:0.75rem 1rem; border-bottom:1px solid var(--border-color);">
+        <div style="font-weight:800; font-size:0.88rem; color:#f87171;">🔴 Strict Wyckoff Distribution Selling Points (UTAD Trap · SOW Breakdown · LPSY Weak Bounce)</div>
+        <div style="font-size:0.71rem; color:#94a3b8;">Stocks strictly failing 40D structure with institutional supply volume &amp; weak closes (CLV ≤ 0.32–0.38).</div>
+      </div>
+      <table class="scanner-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Stock &amp; Sell Stage</th>
+            <th>Live Price</th>
+            <th>Range, Vol &amp; CLV</th>
+            <th>Strict Distribution Proof</th>
+            <th>Chart</th>
+          </tr>
+        </thead>
+        <tbody id="wyk-sell-tbody">
+          <tr><td colspan="6" class="portfolio-empty">Scanning strict Wyckoff distribution sell points...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <script src="/js/dashboard.js?v=20261211c"></script>
   <script src="/js/trading-workbench.js?v=20261204"></script>
-  <script src="/js/evolution-lab.js?v=20261204"></script>
-  <script src="/js/top-picks.js?v=20261204"></script>
-  <script src="/js/zerodha-broker.js?v=20261204"></script>
+  <script src="/js/evolution-lab.js?v=20261211b"></script>
+  <script src="/js/top-picks.js?v=20261209i"></script>
+  <script src="/js/breakout-support.js?v=20261209i"></script>
+  <script src="/js/autotrade-tracker.js?v=20261211f"></script>
+  <script src="/js/algotrade.js?v=20261209j"></script>
+  <script src="/js/wyckoff-screener.js?v=20261211g"></script>
+  <script src="/js/daily-movers.js?v=20261209k"></script>
+  <script src="/js/zerodha-broker.js?v=20261209h"></script>
+  <script src="/js/live-ticker.js?v=20261209h"></script>
 </body>
 </html>

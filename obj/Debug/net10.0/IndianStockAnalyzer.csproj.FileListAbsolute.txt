@@ -83,6 +83,7 @@ C:\Users\admin\Desktop\antigravity project\obj\Debug\net10.0\IndianSt.2CF7CADA.U
 C:\Users\admin\Desktop\antigravity project\obj\Debug\net10.0\compressed\50g2zaup73-{0}-m0s6ty7n1w-m0s6ty7n1w.gz
 C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\appsettings.Development.json
 C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\appsettings.json
+C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\data\institutional\manifest.json
 C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\data\nifty500.csv
 C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\data\nifty50.csv
 C:\Users\admin\Desktop\github\stockanalysis\bin\Debug\net10.0\IndianStockAnalyzer.staticwebassets.runtime.json
@@ -114,10 +115,19 @@ C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\jsmodules\jsmodule
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\scopedcss\scopedcss.cache
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\scopedcss\bundle\IndianStockAnalyzer.styles.css
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\cm2qzrll6h-{0}-tchfgznwy8-tchfgznwy8.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\50g2zaup73-{0}-ghtcn0h8iy-ghtcn0h8iy.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\606b499rj0-{0}-r479l2df7h-r479l2df7h.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\agpt65spyd-{0}-4gyutkmlp3-4gyutkmlp3.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\29c5koz4hq-{0}-sl13614478-sl13614478.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\kcklm1ycdq-{0}-dx8lturkj4-dx8lturkj4.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\zwd7viap2c-{0}-osxf2eurg1-osxf2eurg1.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\djm860y76k-{0}-cgmchr0rzi-cgmchr0rzi.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\xe32tkzrmo-{0}-0w6hszpjpj-0w6hszpjpj.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\xzr6z02jbo-{0}-mx9rhjhc4a-mx9rhjhc4a.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\1xhx8m2bfb-{0}-s3vvxvvvdc-s3vvxvvvdc.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\e8bodzhgr3-{0}-qsoyobs5jj-qsoyobs5jj.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\agpt65spyd-{0}-id1wzoo4fj-id1wzoo4fj.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\al2rfxu5bm-{0}-7sr5fvluwf-7sr5fvluwf.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\hmisplid5p-{0}-klwl3oz9dw-klwl3oz9dw.gz
+C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\hmisplid5p-{0}-mgknhk9c2u-mgknhk9c2u.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\m12pr3flbo-{0}-v1vy2to33n-v1vy2to33n.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\tmfi4ncg5j-{0}-ysew0n4kjn-ysew0n4kjn.gz
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\staticwebassets.build.json
@@ -132,7 +142,3 @@ C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\refint\IndianStock
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\IndianStockAnalyzer.pdb
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\IndianStockAnalyzer.genruntimeconfig.cache
 C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\ref\IndianStockAnalyzer.dll
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\50g2zaup73-{0}-mau9ttd2i5-mau9ttd2i5.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\29c5koz4hq-{0}-pyys3zai2r-pyys3zai2r.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\xzr6z02jbo-{0}-l0pmejno45-l0pmejno45.gz
-C:\Users\admin\Desktop\github\stockanalysis\obj\Debug\net10.0\compressed\1xhx8m2bfb-{0}-e35s4tadmn-e35s4tadmn.gz

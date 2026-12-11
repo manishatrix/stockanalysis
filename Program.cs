@@ -38,10 +38,28 @@ builder.Services.AddSingleton<IEvolutionEngineService, EvolutionEngineService>()
 builder.Services.AddSingleton<INifty500RuleGaService, Nifty500RuleGaService>();
 builder.Services.AddSingleton<ISmartMoneyDetectorService, SmartMoneyDetectorService>();
 builder.Services.AddSingleton<ISmartMoneyGaService, SmartMoneyGaService>();
+builder.Services.AddSingleton<IBreakoutSupportScreenerService, BreakoutSupportScreenerService>();
+builder.Services.AddSingleton<IWyckoffScreenerService, WyckoffScreenerService>();
+builder.Services.AddSingleton<IPositionAdvisorService, PositionAdvisorService>();
+builder.Services.AddSingleton<ILiveMarketStreamService, LiveMarketStreamService>();
+builder.Services.AddSingleton<IWhatsAppAlertService, WhatsAppAlertService>();
+builder.Services.AddSingleton<AlgoTradeEngineService>();
+builder.Services.AddSingleton<IAlgoTradeEngineService>(sp => sp.GetRequiredService<AlgoTradeEngineService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AlgoTradeEngineService>());
+builder.Services.AddSingleton<DailyMoversPatternService>();
+builder.Services.AddSingleton<IDailyMoversPatternService>(sp => sp.GetRequiredService<DailyMoversPatternService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DailyMoversPatternService>());
+builder.Services.AddSingleton<AutoTradeTrackerService>();
+builder.Services.AddSingleton<IAutoTradeTrackerService>(sp => sp.GetRequiredService<AutoTradeTrackerService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AutoTradeTrackerService>());
+builder.Services.AddSingleton<StrategyArenaService>();
+builder.Services.AddSingleton<IStrategyArenaService>(sp => sp.GetRequiredService<StrategyArenaService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<StrategyArenaService>());
 builder.Services.AddSingleton<PostMarketReconciliationService>();
 builder.Services.AddSingleton<IPostMarketReconciliationService>(sp => sp.GetRequiredService<PostMarketReconciliationService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PostMarketReconciliationService>());
 
+builder.Services.AddSingleton<IInstitutionalDataScraperService, InstitutionalDataScraperService>();
 builder.Services.AddSingleton<IStockDataService, StockDataService>();
 builder.Services.AddSingleton<IBacktestService, BacktestService>();
 builder.Services.AddSingleton<IUserProfilePersistenceService, UserProfilePersistenceService>();
@@ -361,13 +379,19 @@ app.MapPost("/api/evolution/rule-ga/run", ([FromBody] Nifty500RuleGaConfig? conf
     return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started 12-Gene Nifty 500 Walk-Forward Rule GA..." });
 });
 
-app.MapGet("/api/evolution/smart-money-ga/latest", (ISmartMoneyGaService smGa) =>
+app.MapGet("/api/evolution/smart-money-ga/latest", async (
+    [FromQuery] bool? refreshLive,
+    ISmartMoneyGaService smGa,
+    CancellationToken ct) =>
 {
+    var report = (!smGa.IsRunning && (refreshLive ?? true))
+        ? await smGa.RefreshLiveOpportunitiesAsync(forceRefresh: false, ct)
+        : smGa.GetLatestReport();
     return Results.Ok(new
     {
         isRunning = smGa.IsRunning,
         statusMessage = smGa.StatusMessage,
-        report = smGa.GetLatestReport()
+        report
     });
 });
 
@@ -381,6 +405,263 @@ app.MapPost("/api/evolution/smart-money-ga/run", (
     }
     _ = Task.Run(() => smGa.RunSmartMoneyGaAsync(lifetime.ApplicationStopping));
     return Results.Ok(new { started = true, isRunning = true, statusMessage = "Started 4-Model Smart Money Early Detection GA..." });
+});
+
+app.MapGet("/api/screeners/breakout-support/latest", (IBreakoutSupportScreenerService screener) =>
+{
+    return Results.Ok(new
+    {
+        isRunning = screener.IsRunning,
+        statusMessage = screener.StatusMessage,
+        report = screener.GetLatestReport()
+    });
+});
+
+app.MapPost("/api/screeners/breakout-support/run", (
+    IBreakoutSupportScreenerService screener,
+    IHostApplicationLifetime lifetime) =>
+{
+    if (screener.IsRunning)
+    {
+        return Results.Ok(new { started = false, isRunning = true, statusMessage = screener.StatusMessage });
+    }
+    _ = Task.Run(() => screener.RunScanAndValidateAsync(lifetime.ApplicationStopping));
+    return Results.Ok(new { started = true, isRunning = true, statusMessage = "Scanning fresh anti-fizzle breakouts & long support coils across Nifty 500..." });
+});
+
+app.MapGet("/api/autotrade/report", (IAutoTradeTrackerService autoTrade) =>
+{
+    return Results.Ok(autoTrade.GetTrackingReport());
+});
+
+app.MapPost("/api/autotrade/execute-open", async (
+    [FromQuery] bool? force,
+    IAutoTradeTrackerService autoTrade,
+    CancellationToken ct) =>
+{
+    var report = await autoTrade.ExecuteMarketOpenBuyNowAsync(force == true, ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/autotrade/check-exits", async (
+    IAutoTradeTrackerService autoTrade,
+    CancellationToken ct) =>
+{
+    var report = await autoTrade.RefreshPricesAndCheckExitsAsync(ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/autotrade/run-backtest", async (
+    IAutoTradeTrackerService autoTrade,
+    CancellationToken ct) =>
+{
+    var report = await autoTrade.RunHistorical5d5PctComparisonAsync(ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/autotrade/toggle", async (
+    [FromQuery] bool enabled,
+    IAutoTradeTrackerService autoTrade,
+    CancellationToken ct) =>
+{
+    var report = await autoTrade.SetAutoEnabledAsync(enabled, ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/autotrade/config", async (
+    [FromQuery] int holdDays,
+    [FromQuery] decimal targetPct,
+    IAutoTradeTrackerService autoTrade,
+    CancellationToken ct) =>
+{
+    var report = await autoTrade.UpdateExitRuleAsync(holdDays, targetPct, ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/portfolio/advise", async (
+    [FromBody] PositionAdvisorRequest request,
+    IPositionAdvisorService advisor,
+    CancellationToken ct) =>
+{
+    var report = await advisor.AdvisePositionsAsync(request?.Positions ?? new List<PositionAdvisorInput>(), ct);
+    return Results.Ok(report);
+});
+
+app.MapGet("/api/live/quotes", async (
+    [FromQuery] string? symbols,
+    ILiveMarketStreamService liveStream,
+    CancellationToken ct) =>
+{
+    var list = (symbols ?? string.Empty)
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    var batch = await liveStream.FetchBatchQuotesAsync(list, sequence: 1, ct);
+    return Results.Ok(batch);
+});
+
+app.MapGet("/api/live/intraday/{symbol}", async (
+    string symbol,
+    ILiveMarketStreamService liveStream,
+    CancellationToken ct) =>
+{
+    var bars = await liveStream.FetchToday1mBarsAsync(symbol, ct);
+    return Results.Ok(bars);
+});
+
+// =========================================================================
+// ALGOTRADE SIGNALS + INSTANT WHATSAPP BUY/SELL/CUT-LOSS REMINDER ROUTES
+// =========================================================================
+app.MapGet("/api/algotrade/dashboard", async (
+    [FromQuery] bool? refresh,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.GetDashboardSnapshotAsync(refresh == true, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/scan", async (
+    [FromQuery] bool? autoSend,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.ScanAndAlertNowAsync(autoSend != false, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/check-reminders", async (
+    [FromQuery] bool? autoSend,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.CheckPositionRemindersNowAsync(autoSend != false, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/config", async (
+    [FromBody] WhatsAppSettingsUpdateRequest req,
+    IAppSettingsService appSettings,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    await appSettings.SaveWhatsAppSettingsAsync(req ?? new WhatsAppSettingsUpdateRequest(), ct);
+    var snap = await algo.ScanAndAlertNowAsync(allowAutoDispatch: false, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/test-whatsapp", async (
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var rec = await algo.SendTestWhatsAppAsync(ct);
+    var snap = await algo.GetDashboardSnapshotAsync(false, ct);
+    return Results.Ok(new { dispatch = rec, dashboard = snap });
+});
+
+app.MapPost("/api/algotrade/alert-buy/{symbol}", async (
+    string symbol,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var rec = await algo.SendBuyAlertForSymbolAsync(symbol, ct);
+    var snap = await algo.GetDashboardSnapshotAsync(false, ct);
+    return Results.Ok(new { dispatch = rec, dashboard = snap });
+});
+
+app.MapPost("/api/algotrade/positions/track", async (
+    [FromBody] AlgoTradeTrackRequest req,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.TrackBoughtPositionAsync(req, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/positions/{id}/book-t1", async (
+    string id,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.BookPartialT1Async(id, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/positions/{id}/lock-be", async (
+    string id,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.LockBreakevenAsync(id, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/positions/{id}/close", async (
+    string id,
+    [FromQuery] string? reason,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.CloseTrackedPositionAsync(id, reason, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/positions/{id}/snooze", async (
+    string id,
+    [FromQuery] int? minutes,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var snap = await algo.SnoozePositionRemindersAsync(id, minutes ?? 60, ct);
+    return Results.Ok(snap);
+});
+
+app.MapPost("/api/algotrade/positions/{id}/resend-whatsapp", async (
+    string id,
+    IAlgoTradeEngineService algo,
+    CancellationToken ct) =>
+{
+    var rec = await algo.ResendPositionReminderAsync(id, ct);
+    var snap = await algo.GetDashboardSnapshotAsync(false, ct);
+    return Results.Ok(new { dispatch = rec, dashboard = snap });
+});
+
+app.MapGet("/api/live/stream", async (
+    HttpContext ctx,
+    [FromQuery] string? symbols,
+    ILiveMarketStreamService liveStream,
+    CancellationToken ct) =>
+{
+    var list = (symbols ?? string.Empty)
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    ctx.Response.Headers.ContentType = "text/event-stream";
+    ctx.Response.Headers.CacheControl = "no-cache";
+    ctx.Response.Headers.Connection = "keep-alive";
+    ctx.Response.Headers["X-Accel-Buffering"] = "no";
+
+    var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+    int seq = 0;
+    while (!ct.IsCancellationRequested)
+    {
+        seq++;
+        try
+        {
+            var batch = await liveStream.FetchBatchQuotesAsync(list, seq, ct);
+            string json = System.Text.Json.JsonSerializer.Serialize(batch, jsonOpts);
+            await ctx.Response.WriteAsync($"event: tick\ndata: {json}\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
+
+            int delayMs = batch.KitePaidQuotesEnabled ? 1500 : 2800;
+            await Task.Delay(delayMs, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            break;
+        }
+        catch
+        {
+            try { await Task.Delay(3500, ct); } catch { break; }
+        }
+    }
 });
 
 app.MapPost("/api/evolution/pause", (IEvolutionEngineService evo) =>
@@ -540,6 +821,29 @@ app.MapGet("/api/market-status", () =>
 });
 
 // 5. Multi-User Local Profile Persistence (Portfolio Positions, Risk Settings, Paper Trades, Journal & Alerts)
+app.MapGet("/api/institutional-data/status", (IInstitutionalDataScraperService scraper) =>
+{
+    return Results.Ok(new
+    {
+        isSyncing = scraper.IsSyncing,
+        statusMessage = scraper.StatusMessage,
+        manifest = scraper.GetManifest()
+    });
+});
+
+app.MapPost("/api/institutional-data/sync", async ([FromQuery] int? days, IInstitutionalDataScraperService scraper, CancellationToken ct) =>
+{
+    try
+    {
+        var manifest = await scraper.SyncAsync(Math.Clamp(days ?? 1050, 5, 1600), ct);
+        return Results.Ok(manifest);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to scrape NSE institutional archives");
+    }
+});
+
 app.MapGet("/api/users", async (IUserProfilePersistenceService users, CancellationToken ct) =>
 {
     var list = await users.ListUsersAsync(ct);
@@ -734,6 +1038,145 @@ app.MapDelete("/api/zerodha/gtt/{triggerId:int}", async (int triggerId, IZerodha
     catch (Exception ex)
     {
         return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+// 8. Daily Top Gainers & Losers Recorder, Pattern Discovery & Next-Day Mover Predictor
+app.MapGet("/api/movers/dashboard", async (
+    [FromQuery] bool? refresh,
+    IDailyMoversPatternService movers,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var snap = (refresh ?? false)
+            ? await movers.RecordTodayAndAnalyzeAsync(overlayLiveQuotes: true, ct)
+            : await movers.GetDashboardAsync(recordIfMissing: true, ct);
+        return Results.Ok(snap);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to load Daily Movers dashboard");
+    }
+});
+
+app.MapPost("/api/movers/record", async (
+    [FromQuery] bool? live,
+    IDailyMoversPatternService movers,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var snap = await movers.RecordTodayAndAnalyzeAsync(overlayLiveQuotes: live ?? true, ct);
+        return Results.Ok(snap);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to record today's movers");
+    }
+});
+
+app.MapGet("/api/movers/history.json", async (IDailyMoversPatternService movers, CancellationToken ct) =>
+{
+    var history = await movers.GetPersistedHistoryAsync(ct);
+    return Results.Ok(history);
+});
+
+// 9. Strict Classical Wyckoff Screener (Best Buy -> Least Ready, zero loosened criteria)
+app.MapGet("/api/wyckoff/screener", async (
+    [FromQuery] bool? refresh,
+    IWyckoffScreenerService wyckoff,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var report = await wyckoff.ScanStrictWyckoffAsync(forceRefresh: refresh ?? false, ct);
+        return Results.Ok(report);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to run strict Wyckoff screener");
+    }
+});
+
+// 10. 8-Profile Autonomous 5-Day Strategy Arena (Wyckoff vs SmartMoney+Wyckoff vs K12 vs Tomorrow Gainers · Open+30m vs Close-30m)
+app.MapGet("/api/arena/report", async (IStrategyArenaService arena, CancellationToken ct) =>
+{
+    var report = await arena.RefreshLiveMarkToMarketAsync(ct);
+    return Results.Ok(report);
+});
+
+app.MapPost("/api/arena/cycle", async (
+    [FromQuery] bool? allowEntries,
+    IStrategyArenaService arena,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var report = await arena.RunArenaCycleAsync(allowNewEntries: allowEntries ?? true, ct);
+        return Results.Ok(report);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to run Strategy Arena cycle");
+    }
+});
+
+app.MapGet("/api/arena/attribution", async (
+    [FromQuery] string? profileId,
+    [FromQuery] bool? includeOpen,
+    IStrategyArenaService arena,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var report = await arena.BuildSquaredOffAttributionReportAsync(profileId, includeOpen ?? false, ct);
+        return Results.Ok(report);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to build Nifty-regime attribution report");
+    }
+});
+
+app.MapGet("/api/arena/export/csv", async (
+    [FromQuery] string? profileId,
+    [FromQuery] bool? includeOpen,
+    IStrategyArenaService arena,
+    CancellationToken ct) =>
+{
+    try
+    {
+        string csv = await arena.ExportSquaredOffReportCsvAsync(profileId, includeOpen ?? false, ct);
+        string slug = string.IsNullOrWhiteSpace(profileId) ? "all_profiles" : profileId.Replace(" ", "_");
+        string fileName = $"bharatstock_squared_off_nifty_report_{slug}_{YahooFinanceMarketDataProvider.GetIstNow():yyyy-MM-dd}.csv";
+        var utf8Bom = System.Text.Encoding.UTF8.GetPreamble();
+        var bodyBytes = System.Text.Encoding.UTF8.GetBytes(csv);
+        var fullBytes = new byte[utf8Bom.Length + bodyBytes.Length];
+        Buffer.BlockCopy(utf8Bom, 0, fullBytes, 0, utf8Bom.Length);
+        Buffer.BlockCopy(bodyBytes, 0, fullBytes, utf8Bom.Length, bodyBytes.Length);
+        return Results.File(fullBytes, "text/csv; charset=utf-8", fileName);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to export CSV report");
+    }
+});
+
+app.MapGet("/api/arena/export/html", async (
+    [FromQuery] string? profileId,
+    [FromQuery] bool? includeOpen,
+    IStrategyArenaService arena,
+    CancellationToken ct) =>
+{
+    try
+    {
+        string html = await arena.ExportSquaredOffReportHtmlAsync(profileId, includeOpen ?? false, ct);
+        return Results.Content(html, "text/html; charset=utf-8");
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(detail: ex.Message, title: "Failed to export HTML report");
     }
 });
 

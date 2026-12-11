@@ -167,11 +167,17 @@ async function renderCurrentEvolution(data) {
     return;
   }
 
-  const state = data.lifecycleState || 'RESEARCHING';
-  if (pill) pill.textContent = data.isRunning ? `${data.currentGeneration}/${data.totalGenerations}` : state.split(' ')[0];
+  let state = data.lifecycleState || 'RESEARCHING';
+  const holdoutSharpe = Number(data.walkForwardReport?.finalHoldoutMetrics?.portfolioSharpeRatio ?? 0);
+  // P1 Fix: Hard-gate "APPROVED" display against statistical significance (Holdout Sharpe >= 0.75) so noisy/low-DSR models show INCUBATION!
+  const lowStatConfidence = state.includes('APPROVED') && holdoutSharpe < 0.75;
+  if (lowStatConfidence) {
+    state = `⚠️ INCUBATION (Sharpe ${holdoutSharpe.toFixed(2)} < 0.75)`;
+  }
+  if (pill) pill.textContent = data.isRunning ? `${data.currentGeneration}/${data.totalGenerations}` : (lowStatConfidence ? 'INCUBATION' : state.split(' ')[0]);
   if (badge) {
     badge.textContent = state;
-    badge.className = `tbl-badge ${state.includes('APPROVED') ? 'strong-buy' : state.includes('REJECTED') ? 'sell' : state.includes('TRAINING') ? 'buy' : 'hold'}`;
+    badge.className = `tbl-badge ${lowStatConfidence ? 'hold' : state.includes('APPROVED') ? 'strong-buy' : state.includes('REJECTED') ? 'sell' : state.includes('TRAINING') ? 'buy' : 'hold'}`;
   }
   if (msg) msg.textContent = data.statusMessage || '';
   if (prog) prog.textContent = `Seed ${data.currentSeedIndex || 0} · Gen ${data.currentGeneration || 0} / ${data.totalGenerations || 0}`;
@@ -528,6 +534,23 @@ async function loadReconciliationStatus() {
         ? `⏳ ${s.statusMessage || 'Reconciling...'}`
         : `⏱ Auto Post-Market Reconciliation (Next: ${nextStr}) · Last: ${s.lastReconciledTradingDateIst || 'Pending'} · ${archiveTxt}`;
     }
+    const apDaily = document.getElementById('autopilot-daily-val');
+    const apWeekly = document.getElementById('autopilot-weekly-val');
+    const apMonthly = document.getElementById('autopilot-monthly-val');
+    const apSummary = document.getElementById('autopilot-schedule-summary');
+    if (apDaily) {
+      const nextDaily = s.nextScheduledRunIst ? String(s.nextScheduledRunIst).replace('T', ' ').slice(0, 16) + ' IST' : '16:10 IST';
+      apDaily.textContent = `Last: ${s.lastReconciledTradingDateIst || '--'} · Next: ${nextDaily}`;
+    }
+    if (apWeekly) {
+      apWeekly.textContent = `Last: ${s.lastWeeklyHealthCheckDateIst || '--'} · Next: ${s.nextWeeklyHealthCheckDateIst || '--'}`;
+    }
+    if (apMonthly) {
+      apMonthly.textContent = `Last: ${s.lastMonthlyFullEvolutionDateIst || '--'} · Next: ${s.nextMonthlyFullEvolutionDateIst || '--'}`;
+    }
+    if (apSummary && s.autoPilotSummary) {
+      apSummary.textContent = s.autoPilotSummary;
+    }
     if (s.isRunning) {
       reconPollTimer = setTimeout(loadReconciliationStatus, 2500);
     }
@@ -787,27 +810,90 @@ function renderSmartMoneyGaReport(r) {
   wrap.hidden = false;
 
   const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  set('smga-ga1-prec', `${r.ga1EarlyDetectionPrecisionPct ?? '--'}% (${r.historicalEpisodesMined || 0} OOS ep)`);
-  set('smga-ga2-cont', `${r.ga2OosContinuationAccuracyPct ?? '--'}%`);
-  set('smga-ga3-mae', `${r.ga3DurationMaeDays ?? '--'} days`);
+  const selModel = (r.selectedModelName || '').includes('GBDT') || (r.selectedModelName || '').includes('Deep')
+    ? (r.gbdtChallenger || r.logisticBaseline || {})
+    : (r.logisticBaseline || {});
+  set('smga-ga1-prec', selModel.liftOverBaseRate ? `${selModel.liftOverBaseRate}x lift (P@Top5: ${selModel.precisionAtTop5PerDayPct}%)` : `${r.ga1EarlyDetectionPrecisionPct ?? '--'}%`);
+  set('smga-ga2-cont', `${selModel.breakout60dHitRatePct ? `BO60: ${selModel.breakout60dHitRatePct}%` : `${r.ga2OosContinuationAccuracyPct ?? '--'}%`} (Brier ${selModel.brierScore ?? '--'})`);
+  set('smga-ga3-mae', `${r.oosNetVsEwNifty50060dReturnPct != null ? `${Number(r.oosNetVsEwNifty50060dReturnPct) >= 0 ? '+' : ''}${r.oosNetVsEwNifty50060dReturnPct}% vs EW500` : `${r.ga3DurationMaeDays ?? '--'}d MAE`}`);
   set('smga-ga4-dist', `${Number(r.ga4DistributionAvoidanceDropPct ?? 0) >= 0 ? '-' : '+'}${Math.abs(Number(r.ga4DistributionAvoidanceDropPct ?? 0)).toFixed(2)}% avg`);
-  set('smga-oos-ret', `${Number(r.oosAvg10dReturnAfterSignalPct ?? 0) >= 0 ? '+' : ''}${r.oosAvg10dReturnAfterSignalPct ?? '--'}%`);
+  const netRet60 = r.oosNetCostAdj60dReturnPct ?? 0;
+  const netRet10 = r.oosNetCostAdj10dReturnPct ?? r.oosAvg10dReturnAfterSignalPct ?? 0;
+  set('smga-oos-ret', netRet60 !== 0
+    ? `${Number(netRet60) >= 0 ? '+' : ''}${netRet60}% 60D (${Number(netRet10) >= 0 ? '+' : ''}${netRet10}% 10D)`
+    : `${Number(netRet10) >= 0 ? '+' : ''}${netRet10}% net`);
   set('smga-early-ext', `+${r.ga1AvgEarlyEntryExtensionPct ?? '--'}% from Day 0`);
 
   const gBox = document.getElementById('sm-ga-genome-box');
   if (gBox) {
-    const g = r.evolvedGenome || {};
+    const inst = r.institutionalData || {};
+    const logM = r.logisticBaseline || {};
+    const gbdtM = r.gbdtChallenger || {};
+    const nc = r.nullControls || {};
+    const gvr = r.gaVsRandomSearch || {};
+    const stages = Array.isArray(r.pipelineStagesCompleted) ? r.pipelineStagesCompleted : [];
+    const labels = Array.isArray(r.multiLabelModels) ? r.multiLabelModels : [];
+    const liqSegs = Array.isArray(r.liquidityBreakdown) ? r.liquidityBreakdown : [];
+    const regSegs = Array.isArray(r.regimeBreakdown) ? r.regimeBreakdown : [];
+    const dd = r.deepDiscovery || null;
+
+    const stageHtml = stages.length > 0
+      ? `<div style="margin-top:0.35rem; font-size:0.78rem; color:#94a3b8;">${stages.map(s => `<div>• ${escapeHtmlAttr(s)}</div>`).join('')}</div>`
+      : '';
+
+    const ddHtml = dd && Array.isArray(dd.discoveryRounds) && dd.discoveryRounds.length > 0
+      ? `<div style="margin-top:0.5rem; padding:0.5rem; border-radius:6px; background:rgba(15,23,42,0.55); border:1px solid rgba(56,189,248,0.22); font-size:0.76rem;">
+          <div style="color:${dd.confidenceGatePassed ? '#34d399' : '#fbbf24'}; font-weight:700;">🔬 Iterative Deep Pattern Discovery (${dd.totalDiscoveryRoundsRun} CV Rounds · ${dd.selectedFeatureCount}/${dd.totalFeaturesEngineered} Features): ${escapeHtmlAttr(dd.confidenceGateSummary || '')}</div>
+          ${Array.isArray(dd.walkForwardWindows) && dd.walkForwardWindows.length > 0
+            ? `<div style="margin-top:0.3rem; color:#e2e8f0;"><b>3-Window Unseen Walk-Forward:</b> ${dd.walkForwardWindows.map(w => `WF-${w.windowIndex} (${escapeHtmlAttr(w.dateRange)}): <b>${w.liftOverBaseRate}x lift</b>, P@Top5 ${w.precisionAtTop5PerDayPct}%, 60D ${Number(w.netCostAdj60dReturnPct ?? 0) >= 0 ? '+' : ''}${w.netCostAdj60dReturnPct ?? 0}% vs N50 (${Number(w.netVsEw60dReturnPct ?? 0) >= 0 ? '+' : ''}${w.netVsEw60dReturnPct ?? 0}% vs EW500)`).join(' · ')}</div>`
+            : ''}
+          ${Array.isArray(dd.discoveredPatterns) && dd.discoveredPatterns.length > 0
+            ? `<div style="margin-top:0.3rem; color:#cbd5e1;"><b>Discovered Institutional Patterns (Unseen OOS):</b> ${dd.discoveredPatterns.slice(0, 6).map(p => `<span style="display:inline-block; margin:2px 6px 2px 0; padding:2px 6px; border-radius:4px; background:${p.validatedOutOfSample ? 'rgba(16,185,129,0.16)' : 'rgba(100,116,139,0.18)'}; border:1px solid ${p.validatedOutOfSample ? 'rgba(16,185,129,0.4)' : 'rgba(148,163,184,0.2)'};">${p.validatedOutOfSample ? '✔ ' : ''}${escapeHtmlAttr(p.patternName)}: <b>${p.unseenLiftOverBaseRate}x</b> (${p.unseenHitRatePct}%, 60D ${Number(p.unseenNetCostAdj60dReturnPct ?? 0) >= 0 ? '+' : ''}${p.unseenNetCostAdj60dReturnPct ?? 0}% N50 / ${Number(p.unseenNetVsEw60dReturnPct ?? 0) >= 0 ? '+' : ''}${p.unseenNetVsEw60dReturnPct ?? 0}% EW500, n=${p.unseenSampleCount})</span>`).join('')}</div>`
+            : ''}
+          ${Array.isArray(dd.topFeatures) && dd.topFeatures.length > 0
+            ? `<div style="margin-top:0.25rem; color:#94a3b8;"><b>Top Discovered Drivers:</b> ${dd.topFeatures.slice(0, 6).map(f => `${escapeHtmlAttr(f.featureName)} (${f.direction}${f.importancePct}%)`).join(' · ')}</div>`
+            : ''}
+         </div>`
+      : '';
+
+    const labelRowsHtml = labels.length > 0
+      ? `<div style="margin-top:0.45rem; font-size:0.78rem;"><b>Multi-Label Models (Cross-Label Agreement: ${r.crossLabelAgreementPct ?? 0}%):</b> ${labels.map(l => `<span style="display:inline-block; margin:2px 6px 2px 0; padding:2px 6px; border-radius:4px; background:rgba(15,23,42,0.7); border:1px solid rgba(148,163,184,0.2);">${escapeHtmlAttr(l.labelName)}: ${l.testSamples > 0 ? `<b>${l.liftOverBaseRate}x lift</b> (base ${l.baseRatePct}%, Brier ${l.calibratedBrierScore}, n=${l.testSamples})` : escapeHtmlAttr(l.notes)}</span>`).join('')}</div>`
+      : '';
+
+    const segHtml = (liqSegs.length > 0 || regSegs.length > 0)
+      ? `<div style="margin-top:0.4rem; font-size:0.76rem; color:#cbd5e1;">
+          ${liqSegs.length > 0 ? `<b>Liquidity Buckets:</b> ${liqSegs.map(s => `${escapeHtmlAttr(s.segmentName)} (${s.liftOverBaseRate}x lift, 60D ${Number(s.netCostAdj60dReturnPct ?? 0) >= 0 ? '+' : ''}${s.netCostAdj60dReturnPct ?? 0}% N50 / ${Number(s.netVsEw60dReturnPct ?? 0) >= 0 ? '+' : ''}${s.netVsEw60dReturnPct ?? 0}% EW500, n=${s.sampleCount})`).join(' · ')}<br/>` : ''}
+          ${regSegs.length > 0 ? `<b>Regime Breakdown:</b> ${regSegs.map(s => `${escapeHtmlAttr(s.segmentName)} (${s.liftOverBaseRate}x lift, 60D ${Number(s.netCostAdj60dReturnPct ?? 0) >= 0 ? '+' : ''}${s.netCostAdj60dReturnPct ?? 0}% N50 / ${Number(s.netVsEw60dReturnPct ?? 0) >= 0 ? '+' : ''}${s.netVsEw60dReturnPct ?? 0}% EW500, n=${s.sampleCount})`).join(' · ')}` : ''}
+         </div>`
+      : '';
+
     gBox.innerHTML = `
-      <div><b style="color:#34d399;">${escapeHtmlAttr(r.honestVerdict || '')}</b></div>
-      <div style="margin-top:0.25rem; color:#cbd5e1;">
-        <b>Stocks Scanned:</b> ${r.stocksScanned || 0} (${r.elapsedSeconds ?? '--'}s) ·
+      <div><b style="color:${nc.passedNullControls ? '#34d399' : '#fbbf24'};">${escapeHtmlAttr(r.honestVerdict || '')}</b></div>
+      <div style="margin-top:0.3rem; color:#cbd5e1; font-size:0.82rem;">
+        <b>Stocks:</b> ${r.stocksScanned || 0} (${r.elapsedSeconds ?? '--'}s) ·
         <b>Train:</b> ${escapeHtmlAttr(r.trainPeriod || '--')} ·
-        <b>Embargoed OOS:</b> ${escapeHtmlAttr(r.outOfSamplePeriod || '--')} ·
-        <b>OOS Fitness:</b> ${r.oosFitnessScore ?? '--'}
+        <b>Calibration Fold:</b> ${escapeHtmlAttr(r.calibrationPeriod || '--')} (n=${r.calibrationFoldSamples || 0}) ·
+        <b>Final Test Fold:</b> ${escapeHtmlAttr(r.outOfSamplePeriod || '--')} (${r.uniqueTestDatesClustered || 0} clustered dates, t=${r.dateClusteredTStat ?? 0}, p=${r.dateClusteredPValue ?? 1})
       </div>
-      <div style="margin-top:0.25rem; font-family:monospace; color:#38bdf8;">
-        RelVol≥${g.relVolThreshold}x, CLV≥${g.minClvThreshold}, OBV(${g.obvLookback}D), RS(${g.rsLookback}D), Win=${g.accumWindow}D, MaxEarlyExt≤${g.maxEarlyPriceExtensionPct}%, UpDnVol≥${g.minUpDownVolRatio}x, MinSess=${g.minAccumSessions}, DistSens=${g.distributionSensitivity}, Horizon=${g.durationHorizonDays}D · Logistic Calibrated (b=${g.calibrationIntercept ?? 0})
+      <div style="margin-top:0.3rem; color:#e2e8f0; font-size:0.8rem;">
+        <b>NSE & PIT Archive:</b> ${inst.bhavcopyDaysArchived || 0} Bhavcopy delivery days (${inst.symbolsWithDelivery || 0} symbols, ${escapeHtmlAttr(inst.earliestDeliveryDate || '--')}→${escapeHtmlAttr(inst.latestDeliveryDate || '--')}) ·
+        <b>${inst.shareholdingQuartersArchived || 0} PIT FII/DII quarters</b> (${inst.shareholdingSymbolsArchived || 0} symbols, ${escapeHtmlAttr(inst.earliestShareholdingDate || '--')}→${escapeHtmlAttr(inst.latestShareholdingDate || '--')}) ·
+        ${inst.indexMembershipIntervalsArchived || 0} PIT Nifty 500 intervals · ${inst.totalBulkBlockDealsArchived || 0} Bulk/Block deals
       </div>
+      <div style="margin-top:0.3rem; color:#38bdf8; font-size:0.8rem; font-family:monospace;">
+        <b>Logistic Baseline:</b> Lift ${logM.liftOverBaseRate ?? '--'}x | Brier ${logM.brierScore ?? '--'} | P@Top5 ${logM.precisionAtTop5PerDayPct ?? '--'}% | 60D ${Number(logM.netCostAdjAvg60dReturnPct ?? 0) >= 0 ? '+' : ''}${logM.netCostAdjAvg60dReturnPct ?? 0}% N50 (${Number(logM.netVsEwNifty500Avg60dReturnPct ?? 0) >= 0 ? '+' : ''}${logM.netVsEwNifty500Avg60dReturnPct ?? 0}% EW500) | BO60 ${logM.breakout60dHitRatePct ?? '--'}%<br/>
+        <b>Challenger Model:</b> Lift ${gbdtM.liftOverBaseRate ?? '--'}x | Brier ${gbdtM.brierScore ?? '--'} | P@Top5 ${gbdtM.precisionAtTop5PerDayPct ?? '--'}% | 60D ${Number(gbdtM.netCostAdjAvg60dReturnPct ?? 0) >= 0 ? '+' : ''}${gbdtM.netCostAdjAvg60dReturnPct ?? 0}% N50 (${Number(gbdtM.netVsEwNifty500Avg60dReturnPct ?? 0) >= 0 ? '+' : ''}${gbdtM.netVsEwNifty500Avg60dReturnPct ?? 0}% EW500) | BO60 ${gbdtM.breakout60dHitRatePct ?? '--'}% → <b>Selected: ${escapeHtmlAttr(r.selectedModelName || 'Logistic')}</b>
+      </div>
+      <div style="margin-top:0.3rem; font-size:0.8rem; color:${nc.passedNullControls ? '#34d399' : '#fca5a5'};">
+        <b>Null Controls:</b> ${escapeHtmlAttr(nc.summary || 'Pending')}
+      </div>
+      <div style="margin-top:0.25rem; font-size:0.8rem; color:#94a3b8;">
+        <b>Parameters:</b> ${escapeHtmlAttr(gvr.verdict || '--')}
+      </div>
+      ${ddHtml}
+      ${labelRowsHtml}
+      ${segHtml}
+      ${stageHtml}
     `;
   }
 
@@ -828,34 +914,70 @@ function renderSmartMoneyGaReport(r) {
   if (oppsBody) {
     const opps = r.topAccumulationOpportunities || [];
     oppsBody.innerHTML = opps.length === 0
-      ? '<tr><td colspan="7" class="portfolio-empty">No qualifying early accumulation opportunities detected today.</td></tr>'
-      : opps.map(o => `
-        <tr onclick="loadStock('${o.symbol}'); switchDashboardTab('analysis');">
+      ? '<tr><td colspan="8" class="portfolio-empty">No qualifying setups consistent with early accumulation today.</td></tr>'
+      : opps.map(o => {
+        const isBuyPt = o.wyckoffActionState === 'BUY_POINT';
+        const rowStyle = isBuyPt
+          ? 'background:rgba(16,185,129,0.10); box-shadow:inset 3px 0 0 #10b981;'
+          : '';
+        const wyBadgeCls = isBuyPt ? 'strong-buy' : 'hold';
+        const wyLabel = o.wyckoffActionLabel || (isBuyPt ? '🟢 BUYING POINT' : '🟡 ACCUMULATING (WATCH)');
+        return `
+        <tr style="${rowStyle}" onclick="loadStock('${o.symbol}'); switchDashboardTab('analysis');">
           <td><b>#${o.rank}</b></td>
-          <td><b>${escapeHtmlAttr(o.symbol)}</b><div class="tbl-name">${escapeHtmlAttr(o.companyName || '')}</div></td>
-          <td><span class="tbl-badge ${o.currentPhase === 'Initial Buying' || o.currentPhase === 'Breakout After Accumulation' ? 'strong-buy' : 'buy'}">${escapeHtmlAttr(o.currentPhase)}</span></td>
-          <td><b>${o.accumulationScore}</b></td>
+          <td>
+            <b>${escapeHtmlAttr(o.symbol)}</b> <span style="font-size:0.72rem; color:#cbd5e1; font-family:monospace;">₹${Number(o.currentPrice || 0).toFixed(1)}</span>
+            <div class="tbl-name">${escapeHtmlAttr(o.companyName || '')} · ${escapeHtmlAttr(o.liquidityBucket || '')}</div>
+            ${o.evidenceSummary ? `<div style="font-size:0.7rem; color:#94a3b8;">${escapeHtmlAttr(o.evidenceSummary)}</div>` : ''}
+          </td>
+          <td>
+            <span class="tbl-badge ${wyBadgeCls}" style="font-weight:800;">${escapeHtmlAttr(wyLabel)}</span>
+            <div style="font-size:0.71rem; font-weight:700; color:${isBuyPt ? '#34d399' : '#fbbf24'}; margin-top:2px;">${escapeHtmlAttr(o.wyckoffPhase || '')}</div>
+            ${o.wyckoffRuleReason ? `<div style="font-size:0.68rem; color:#cbd5e1; max-width:240px; line-height:1.3;">${escapeHtmlAttr(o.wyckoffRuleReason)}</div>` : ''}
+          </td>
+          <td>
+            <span class="tbl-badge ${o.currentPhase === 'Initial Buying' || o.currentPhase === 'Breakout After Accumulation' ? 'strong-buy' : 'buy'}">${escapeHtmlAttr(o.headlineLabel || o.currentPhase)}</span>
+            ${o.hasRecentBulkBlockBuy ? '<div style="font-size:0.68rem; color:#34d399; font-weight:700;">★ NSE Bulk/Block BUY</div>' : ''}
+          </td>
+          <td><b>${o.bayesianAccumulatingPct || o.accumulationScore}%</b><div style="font-size:0.68rem; color:#94a3b8;">Score ${o.accumulationScore}</div></td>
           <td>Day ${o.accumulationAgeDays} · <b style="color:#38bdf8;">~${Number(o.expectedRemainingDays).toFixed(1)}d</b></td>
-          <td class="portfolio-positive">${o.continuationProb5dPct}% / <b>${o.sustainedTrendProbPct}%</b></td>
-          <td>${Number(o.priceChangeSinceDay0Pct) >= 0 ? '+' : ''}${Number(o.priceChangeSinceDay0Pct).toFixed(1)}%</td>
+          <td class="portfolio-positive">
+            <b>${o.continuationProb5dPct}%</b> ${o.probCiLowPct ? `[${o.probCiLowPct}–${o.probCiHighPct}%]` : ''}
+            <div style="font-size:0.68rem; color:#94a3b8;">n=${o.probSampleSize || 0} · Cal ${o.sustainedTrendProbPct}%</div>
+          </td>
+          <td>${Number(o.priceChangeSinceDay0Pct) >= 0 ? '+' : ''}${Number(o.priceChangeSinceDay0Pct).toFixed(1)}%${o.deliveryPct != null ? `<div style="font-size:0.68rem; color:#38bdf8;">Deliv ${Number(o.deliveryPct).toFixed(0)}%${o.deliveryQtySurgeRatio != null ? ` (${Number(o.deliveryQtySurgeRatio).toFixed(1)}x qty)` : ''}</div>` : ''}</td>
         </tr>
-      `).join('');
+      `;
+      }).join('');
   }
 
   const distBody = document.getElementById('smga-dist-tbody');
   if (distBody) {
     const dists = r.highDistributionWarnings || [];
     distBody.innerHTML = dists.length === 0
-      ? '<tr><td colspan="6" class="portfolio-empty">No high institutional distribution warnings today.</td></tr>'
-      : dists.map(d => `
-        <tr onclick="loadStock('${d.symbol}'); switchDashboardTab('analysis');">
+      ? '<tr><td colspan="7" class="portfolio-empty">No high institutional distribution warnings today.</td></tr>'
+      : dists.map(d => {
+        const isSellPt = d.wyckoffActionState === 'SELL_POINT';
+        const rowStyle = isSellPt
+          ? 'background:rgba(239,68,68,0.11); box-shadow:inset 3px 0 0 #ef4444;'
+          : 'background:rgba(245,158,11,0.06);';
+        const wyBadgeCls = isSellPt ? 'extreme-bad' : 'sell';
+        const wyLabel = d.wyckoffActionLabel || (isSellPt ? '🔴 SELLING POINT' : '🟠 DISTRIB — TIGHTEN SL');
+        return `
+        <tr style="${rowStyle}" onclick="loadStock('${d.symbol}'); switchDashboardTab('analysis');">
           <td><b>#${d.rank}</b></td>
-          <td><b>${escapeHtmlAttr(d.symbol)}</b><div class="tbl-name">${escapeHtmlAttr(d.companyName || '')}</div></td>
+          <td><b>${escapeHtmlAttr(d.symbol)}</b> <span style="font-size:0.72rem; color:#cbd5e1; font-family:monospace;">₹${Number(d.currentPrice || 0).toFixed(1)}</span><div class="tbl-name">${escapeHtmlAttr(d.companyName || '')}</div></td>
+          <td>
+            <span class="tbl-badge ${wyBadgeCls}" style="font-weight:800;">${escapeHtmlAttr(wyLabel)}</span>
+            <div style="font-size:0.71rem; font-weight:700; color:${isSellPt ? '#f87171' : '#fbbf24'}; margin-top:2px;">${escapeHtmlAttr(d.wyckoffPhase || '')}</div>
+            ${d.wyckoffRuleReason ? `<div style="font-size:0.68rem; color:#cbd5e1; max-width:220px; line-height:1.3;">${escapeHtmlAttr(d.wyckoffRuleReason)}</div>` : ''}
+          </td>
           <td><span class="tbl-badge sell">${escapeHtmlAttr(d.currentPhase)}</span></td>
           <td class="portfolio-negative"><b>${d.accumulationScore}/100</b></td>
           <td>${Number(d.relativeVolume).toFixed(2)}x</td>
           <td class="${Number(d.relativeStrength10dPct) >= 0 ? 'portfolio-positive' : 'portfolio-negative'}">${Number(d.relativeStrength10dPct) >= 0 ? '+' : ''}${Number(d.relativeStrength10dPct).toFixed(1)}%</td>
         </tr>
-      `).join('');
+      `;
+      }).join('');
   }
 }

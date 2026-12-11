@@ -22,6 +22,10 @@ public class UserPortfolioPosition
     public decimal RealizedPartialPnl { get; set; } // Realized P&L booked from T1 scale-out
     public bool PlanLocked { get; set; } // True once entry SL/T1/T2 are frozen
     public int? ZerodhaGttId { get; set; } // Optional linked Zerodha Kite OCO GTT trigger_id
+    public string Bucket { get; set; } = string.Empty; // "trading" (Active Swing/Positional) or "core" (Long-Term Demat)
+    public string StrategyTag { get; set; } = string.Empty; // "Breakout", "SupportCoil", "EvoEarlySM", "Core", "Manual"
+    public decimal StructuralFloor { get; set; } // Support floor / 1.8*ATR entry structural stop
+    public DateTime? EntryTimestampUtc { get; set; } // Exact entry UTC timestamp (enforces 3-day settling gate)
     public string Notes { get; set; } = string.Empty;
 }
 

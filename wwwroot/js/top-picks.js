@@ -43,7 +43,8 @@ async function loadUnifiedTopPicks(forceRefresh = false) {
     if (elWait) elWait.textContent = String(data.waitPullbackCount || 0);
     if (elBanner) {
       const updatedStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      elBanner.textContent = `${data.regimeDisplayName || data.marketRegime} · ${data.totalScannedStocks} stocks scored · ${data.evolutionSummary || ''} · Refreshed ${updatedStr}`;
+      const wReg = Number(window.currentRegimeWReg ?? 1.0);
+      elBanner.textContent = `${data.regimeDisplayName || data.marketRegime} · Sizing w_reg=${wReg.toFixed(2)} (${Math.round(wReg * 100)}% risk) · ${data.totalScannedStocks} stocks scored · ${data.evolutionSummary || ''} · Refreshed ${updatedStr}`;
     }
 
     renderUnifiedTopPicks();
@@ -154,10 +155,17 @@ function renderUnifiedTopPicks() {
           <div class="tbl-name">${r.companyName} · ${r.sector} (${r.sectorRating})</div>
           <div style="font-size:0.7rem; color:${isPos ? 'var(--bullish)' : 'var(--bearish)'};">LTP ₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${isPos ? '+' : ''}${Number(r.changePercent).toFixed(2)}%)</div>
         </td>
-        <td><span class="tbl-badge ${verdictClass}">${r.actionVerdict}</span></td>
+        <td>
+          <span class="tbl-badge ${verdictClass}">${r.actionVerdict}</span>
+          ${(() => {
+            const cap = window.overCapPortfolioSectors?.get(String(r.sector || '').toLowerCase());
+            return cap ? `<div style="margin-top:3px;"><span class="badge-mini" style="border-color:#ef4444; color:#f87171;">🚫 SECTOR CAP (${cap.sector} ${cap.pct}%)</span></div>` : '';
+          })()}
+        </td>
         <td>
           <div style="font-size:1rem; font-weight:800; color:${r.unifiedScore >= 70 ? 'var(--bullish)' : r.unifiedScore >= 56 ? '#38bdf8' : 'var(--text-muted)'};">${r.unifiedScore}</div>
           <div style="font-size:0.65rem; color:var(--text-dim);">/ 100</div>
+          <div style="font-size:0.66rem; font-family:monospace; color:#38bdf8; font-weight:700;">E[R] ${(() => { const p = Math.min(0.75, Math.max(0.30, Number(r.unseenProbabilityPct || 52) / 100)); const rr = Math.min(3.0, Math.max(1.0, Number(r.riskRewardRatio || 1.5))); const ev = (p * rr - (1 - p) - 0.08) * Number(window.currentRegimeWReg ?? 1.0); return `${ev >= 0 ? '+' : ''}${ev.toFixed(2)}R`; })()}</div>
         </td>
         <td>
           <div><b>${r.recommendedMode}</b> · ${r.technicalQualityScore}/100</div>

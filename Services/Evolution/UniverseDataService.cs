@@ -145,7 +145,7 @@ public class UniverseDataService : IUniverseDataService
         var effectiveNifty500 = (n500BenchQuotes != null && n500BenchQuotes.Count >= 500)
             ? n500BenchQuotes
             : BuildEqualWeightBenchmark(validatedStocks.Values);
-        var effectiveNifty50 = (benchQuotes != null && benchQuotes.Count >= 250)
+        var effectiveNifty50 = (benchQuotes != null && benchQuotes.Count >= 180)
             ? benchQuotes
             : effectiveNifty500;
 
